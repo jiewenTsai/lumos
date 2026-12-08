@@ -1,0 +1,270 @@
+# 集中化 R torch 內部函數與未匯出 R6 類別存取層（TD46 + Phase 4 PO 前置 P-K-4）。
+# 套件載入時不觸碰 libtorch：所有符號均於首次呼叫時延遲查詢並快取。
+# 若未來 R torch 匯出這些符號，torch_internal_fn() 會自動改走公開匯出路徑。
+
+.torch_internal_cache <- new.env(parent = emptyenv())
+
+# 單一內部符號查詢入口：先查 torch 是否已匯出，再回退至 utils::getFromNamespace()
+torch_internal_fn <- function(name) {
+  if (!is.character(name) || length(name) != 1L || is.na(name) || !nzchar(name)) {
+    stop("jaba.torch: `name` must be a non-empty length-1 character string", call. = FALSE)
+  }
+  if (exists(name, envir = .torch_internal_cache, inherits = FALSE)) {
+    return(get(name, envir = .torch_internal_cache, inherits = FALSE))
+  }
+  ns <- asNamespace("torch")
+  exports <- getNamespaceExports("torch")
+  obj <- if (name %in% exports) {
+    getExportedValue("torch", name)
+  } else if (exists(name, envir = ns, inherits = FALSE)) {
+    utils::getFromNamespace(name, "torch")
+  } else {
+    stop(
+      sprintf(
+        "jaba.torch: `%s` is not available in installed torch (%s)",
+        name,
+        as.character(utils::packageVersion("torch"))
+      ),
+      call. = FALSE
+    )
+  }
+  assign(name, obj, envir = .torch_internal_cache)
+  obj
+}
+
+# ---- 特殊函數封裝 ----
+
+t_log_ndtr <- function(x) {
+  torch_internal_fn("torch_special_log_ndtr")(x)
+}
+
+t_ndtr <- function(x) {
+  torch_internal_fn("torch_special_ndtr")(x)
+}
+
+t_ndtri <- function(x) {
+  torch_internal_fn("torch_special_ndtri")(x)
+}
+
+t_erfcx <- function(x) {
+  torch_internal_fn("torch_special_erfcx")(x)
+}
+
+t_xlog1py <- function(x, y) {
+  torch_internal_fn("torch_special_xlog1py")(x, y)
+}
+
+t_logit <- function(x, eps = NULL) {
+  torch_internal_fn("torch_special_logit")(x, eps = eps)
+}
+
+t_multigammaln <- function(x, p) {
+  torch_internal_fn("torch_special_multigammaln")(x, as.integer(p))
+}
+
+# ---- 線性代數分解封裝 ----
+
+t_ldl_factor <- function(x, hermitian = FALSE) {
+  torch_internal_fn("torch_linalg_ldl_factor")(x, hermitian = hermitian)
+}
+
+t_ldl_solve <- function(ld, pivots, b, hermitian = FALSE) {
+  torch_internal_fn("torch_linalg_ldl_solve")(ld, pivots, b, hermitian = hermitian)
+}
+
+t_lu_factor <- function(a, pivot = TRUE) {
+  torch_internal_fn("torch_linalg_lu_factor")(a, pivot = pivot)
+}
+
+t_lu_solve <- function(lu, pivots, b, left = TRUE, adjoint = FALSE) {
+  torch_internal_fn("torch_linalg_lu_solve")(
+    lu,
+    pivots,
+    b,
+    left = left,
+    adjoint = adjoint
+  )
+}
+
+# ---- 後驗物件 R6 基底類別存取（Phase 4 PO 前置，P-K-4）----
+
+t_distribution_class <- function() {
+  torch_internal_fn("Distribution")
+}
+
+t_mixture_same_family_class <- function() {
+  torch_internal_fn("MixtureSameFamily")
+}
+
+# 檢查本機 torch 版本是否具備所有內部函數與後驗 R6 類別介面（對應 P-K-4）
+torch_internal_check <- function(test_inherit = TRUE) {
+  fn_names <- c(
+    "torch_special_log_ndtr",
+    "torch_special_ndtr",
+    "torch_special_ndtri",
+    "torch_special_erfcx",
+    "torch_special_xlog1py",
+    "torch_special_logit",
+    "torch_special_multigammaln",
+    "torch_linalg_ldl_factor",
+    "torch_linalg_ldl_solve",
+    "torch_linalg_lu_factor",
+    "torch_linalg_lu_solve"
+  )
+
+  missing_fns <- character(0)
+  for (nm in fn_names) {
+    ok_fn <- tryCatch(
+      is.function(torch_internal_fn(nm)),
+      error = function(e) FALSE
+    )
+    if (!ok_fn) {
+      missing_fns <- c(missing_fns, nm)
+    }
+  }
+
+  check_r6 <- function(getter, expected_class, req_methods, req_fields, req_active) {
+    cls <- tryCatch(getter(), error = function(e) NULL)
+    if (is.null(cls) || !inherits(cls, "R6ClassGenerator")) {
+      return(list(ok = FALSE, missing = "R6ClassGenerator"))
+    }
+    missing <- character(0)
+    if (!identical(cls$classname, expected_class)) {
+      missing <- c(missing, paste0("classname!=", expected_class))
+    }
+    if (!isFALSE(cls$lock_objects)) {
+      missing <- c(missing, "lock_objects!=FALSE")
+    }
+    miss_m <- setdiff(req_methods, names(cls$public_methods))
+    miss_f <- setdiff(req_fields, names(cls$public_fields))
+    miss_a <- setdiff(req_active, names(cls$active))
+    if (length(miss_m) > 0L) missing <- c(missing, paste0("method:", miss_m))
+    if (length(miss_f) > 0L) missing <- c(missing, paste0("field:", miss_f))
+    if (length(miss_a) > 0L) missing <- c(missing, paste0("active:", miss_a))
+    list(ok = length(missing) == 0L, missing = missing)
+  }
+
+  dist_res <- check_r6(
+    getter = t_distribution_class,
+    expected_class = "torch_Distribution",
+    req_methods = c("initialize", "expand", "sample", "rsample", "log_prob", "cdf", "icdf"),
+    req_fields = c(".validate_args", "has_rsample"),
+    req_active = c("batch_shape", "event_shape", "support", "mean", "variance", "stddev")
+  )
+
+  msf_res <- check_r6(
+    getter = t_mixture_same_family_class,
+    expected_class = "torch_MixtureSameFamily",
+    req_methods = c("initialize", "expand", "cdf", "log_prob", "sample"),
+    req_fields = character(0),
+    req_active = c("mixture_distribution", "component_distribution")
+  )
+
+  inherit_ok <- NA
+  inherit_error <- NULL
+  lock_objects_error <- NULL
+
+  if (isTRUE(test_inherit) && dist_res$ok && msf_res$ok &&
+      requireNamespace("R6", quietly = TRUE) &&
+      torch::torch_is_installed()) {
+    inherit_res <- tryCatch({
+      dt <- torch::torch_float64()
+      sub_dist_cls <- R6::R6Class(
+        "jaba_TestSubDist",
+        inherit = t_distribution_class(),
+        lock_objects = FALSE,
+        public = list(
+          loc = NULL,
+          scale = NULL,
+          initialize = function(loc, scale) {
+            self$loc <- loc
+            self$scale <- scale
+            super$initialize(batch_shape = loc$shape, event_shape = NULL)
+          },
+          log_prob = function(value) {
+            torch::distr_normal(self$loc, self$scale)$log_prob(value)
+          }
+        )
+      )
+      sub_msf_cls <- R6::R6Class(
+        "jaba_TestSubMSF",
+        inherit = t_mixture_same_family_class(),
+        lock_objects = FALSE,
+        active = list(
+          mean = function() {
+            (self$mixture_distribution$probs * self$component_distribution$loc)$sum(-1L)
+          }
+        )
+      )
+
+      loc <- torch::torch_tensor(matrix(c(-1, 1, 0, 2), nrow = 2L, ncol = 2L), dtype = dt)$clone()
+      sc <- torch::torch_tensor(matrix(c(0.5, 1.0, 1.0, 0.5), nrow = 2L, ncol = 2L), dtype = dt)$clone()
+      pr <- torch::torch_tensor(matrix(c(0.4, 0.6, 0.3, 0.7), nrow = 2L, ncol = 2L, byrow = TRUE), dtype = dt)$clone()
+      x0 <- torch::torch_tensor(c(0, 0.5), dtype = dt)$clone()
+
+      sd_obj <- sub_dist_cls$new(loc, sc)
+      comp_msf <- torch::distr_mixture_same_family(
+        torch::distr_categorical(probs = pr),
+        sd_obj
+      )
+      lp_comp <- comp_msf$log_prob(x0)
+
+      msf_obj <- sub_msf_cls$new(
+        torch::distr_categorical(probs = pr),
+        torch::distr_normal(loc, sc)
+      )
+      lp_msf <- msf_obj$log_prob(x0)
+      cdf_msf <- msf_obj$cdf(x0)
+
+      ok_all <- inherits(sd_obj, "torch_Distribution") &&
+        inherits(msf_obj, "torch_MixtureSameFamily") &&
+        inherits(msf_obj, "torch_Distribution") &&
+        lp_comp$dtype == dt &&
+        lp_msf$dtype == dt &&
+        cdf_msf$dtype == dt &&
+        all(is.finite(as.numeric(lp_comp))) &&
+        all(is.finite(as.numeric(lp_msf))) &&
+        all(is.finite(as.numeric(cdf_msf)))
+
+      # 驗證 lock_objects = TRUE 時繼承 MixtureSameFamily 會觸發環境鎖定錯誤
+      locked_cls <- R6::R6Class(
+        "jaba_TestLockedMSF",
+        inherit = t_mixture_same_family_class(),
+        lock_objects = TRUE
+      )
+      lock_err <- tryCatch({
+        locked_cls$new(
+          torch::distr_categorical(probs = pr),
+          torch::distr_normal(loc, sc)
+        )
+        NULL
+      }, error = function(e) conditionMessage(e))
+
+      list(ok = ok_all, err = NULL, lock_err = lock_err)
+    }, error = function(e) {
+      list(ok = FALSE, err = conditionMessage(e), lock_err = NULL)
+    })
+
+    inherit_ok <- isTRUE(inherit_res$ok)
+    inherit_error <- inherit_res$err
+    lock_objects_error <- inherit_res$lock_err
+  }
+
+  overall_ok <- length(missing_fns) == 0L &&
+    isTRUE(dist_res$ok) &&
+    isTRUE(msf_res$ok) &&
+    (!isTRUE(test_inherit) || isTRUE(inherit_ok))
+
+  list(
+    ok = overall_ok,
+    torch_version = as.character(utils::packageVersion("torch")),
+    missing_fns = missing_fns,
+    dist_ok = dist_res$ok,
+    dist_missing = dist_res$missing,
+    msf_ok = msf_res$ok,
+    msf_missing = msf_res$missing,
+    inherit_ok = inherit_ok,
+    inherit_error = inherit_error,
+    lock_objects_error = lock_objects_error
+  )
+}

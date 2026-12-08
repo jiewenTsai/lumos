@@ -1,0 +1,191 @@
+test_that("torch_internal_check() passes including R6 inheritance and lock_objects = FALSE (P-K-4)", {
+  skip_if_no_torch()
+  old_th <- torch::torch_get_num_threads()
+  torch::torch_set_num_threads(1L)
+  on.exit(torch::torch_set_num_threads(old_th), add = TRUE)
+
+  chk <- torch_internal_check(test_inherit = TRUE)
+  expect_true(isTRUE(chk$ok))
+  expect_length(chk$missing_fns, 0L)
+  expect_true(isTRUE(chk$dist_ok))
+  expect_true(isTRUE(chk$msf_ok))
+  expect_true(isTRUE(chk$inherit_ok))
+  expect_null(chk$inherit_error)
+  expect_true(is.character(chk$lock_objects_error) && nzchar(chk$lock_objects_error))
+
+  # 驗證基底類別名稱與 lock_objects = FALSE
+  dist_cls <- t_distribution_class()
+  msf_cls <- t_mixture_same_family_class()
+  expect_identical(dist_cls$classname, "torch_Distribution")
+  expect_identical(msf_cls$classname, "torch_MixtureSameFamily")
+  expect_false(dist_cls$lock_objects)
+  expect_false(msf_cls$lock_objects)
+
+  # 驗證不存在的符號會給出明確錯誤
+  expect_error(torch_internal_fn("torch_nonexistent_symbol_xyz"), "not available")
+})
+
+test_that("all 7 special function wrappers return float64 and match R references", {
+  skip_if_no_torch()
+  old_th <- torch::torch_get_num_threads()
+  torch::torch_set_num_threads(1L)
+  on.exit(torch::torch_set_num_threads(old_th), add = TRUE)
+
+  dt <- torch::torch_float64()
+  f64 <- function(v) torch::torch_tensor(v, dtype = dt)$clone()
+
+  z <- c(-3.5, -0.4, 0.0, 1.2, 4.0)
+  out_lnd <- t_log_ndtr(f64(z))
+  out_nd <- t_ndtr(f64(z))
+  expect_true(out_lnd$dtype == dt)
+  expect_true(out_nd$dtype == dt)
+  expect_lt(max(abs(as.numeric(out_lnd) - stats::pnorm(z, log.p = TRUE))), 1e-13)
+  expect_lt(max(abs(as.numeric(out_nd) - stats::pnorm(z))), 1e-13)
+
+  p <- c(0.01, 0.25, 0.5, 0.85, 0.995)
+  out_ndi <- t_ndtri(f64(p))
+  out_lgt <- t_logit(f64(p))
+  expect_true(out_ndi$dtype == dt)
+  expect_true(out_lgt$dtype == dt)
+  expect_lt(max(abs(as.numeric(out_ndi) - stats::qnorm(p))), 1e-12)
+  expect_lt(max(abs(as.numeric(out_lgt) - stats::qlogis(p))), 1e-12)
+
+  x_pos <- c(0.5, 2.0, 10.0)
+  out_erfcx <- t_erfcx(f64(x_pos))
+  expect_true(out_erfcx$dtype == dt)
+  # erfcx(x) = exp(x^2) * erfc(x) = 2 * exp(x^2) * pnorm(-sqrt(2) * x)
+  ref_erfcx <- 2 * exp(x_pos^2 + stats::pnorm(-sqrt(2) * x_pos, log.p = TRUE))
+  expect_lt(max(abs(as.numeric(out_erfcx) - ref_erfcx) / ref_erfcx), 1e-12)
+
+  x_v <- c(0.0, 1.5, -2.0)
+  y_v <- c(0.0, 0.25, 1e-8)
+  out_xl <- t_xlog1py(f64(x_v), f64(y_v))
+  expect_true(out_xl$dtype == dt)
+  ref_xl <- ifelse(x_v == 0, 0, x_v * log1p(y_v))
+  expect_lt(max(abs(as.numeric(out_xl) - ref_xl)), 1e-14)
+
+  a_v <- c(3.5, 5.0, 10.0)
+  p_dim <- 3L
+  out_mg <- t_multigammaln(f64(a_v), p_dim)
+  expect_true(out_mg$dtype == dt)
+  ref_mg <- vapply(
+    a_v,
+    function(a) {
+      p_dim * (p_dim - 1) / 4 * log(pi) +
+        sum(lgamma(a + (1 - seq_len(p_dim)) / 2))
+    },
+    numeric(1)
+  )
+  expect_lt(max(abs(as.numeric(out_mg) - ref_mg) / abs(ref_mg)), 1e-13)
+})
+
+test_that("t_log_ndtr at extreme tail -40 has accurate float64 value and 1st/2nd derivatives", {
+  skip_if_no_torch()
+  old_th <- torch::torch_get_num_threads()
+  torch::torch_set_num_threads(1L)
+  on.exit(torch::torch_set_num_threads(old_th), add = TRUE)
+
+  dt <- torch::torch_float64()
+  x0 <- -40
+  xt <- torch::torch_tensor(x0, dtype = dt, requires_grad = TRUE)
+
+  val_t <- t_log_ndtr(xt)
+  g1_t <- torch::autograd_grad(val_t, xt, create_graph = TRUE)[[1L]]
+  g2_t <- torch::autograd_grad(g1_t, xt)[[1L]]
+
+  expect_true(val_t$dtype == dt)
+  expect_true(g1_t$dtype == dt)
+  expect_true(g2_t$dtype == dt)
+
+  val <- as.numeric(val_t)
+  g1 <- as.numeric(g1_t)
+  g2 <- as.numeric(g2_t)
+
+  expect_true(is.finite(val))
+  expect_true(is.finite(g1))
+  expect_true(is.finite(g2))
+
+  # 高精度參照：
+  # 1) 值：stats::pnorm(-40, log.p = TRUE)
+  # 2) 一階導數 h(x) = phi(x)/Phi(x) = exp(dnorm(x, log=TRUE) - pnorm(x, log.p=TRUE))
+  # 3) 二階導數 h'(x) = -h(x) * (h(x) + x)，並以 Laplace 連分數無消去算 d(z) = h(-z) - z
+  ref_val <- stats::pnorm(x0, log.p = TRUE)
+  ref_g1_log <- exp(stats::dnorm(x0, log = TRUE) - stats::pnorm(x0, log.p = TRUE))
+
+  z <- -x0
+  cf_tail <- 0
+  for (k in 60:2) {
+    cf_tail <- k / (z + cf_tail)
+  }
+  d_mills <- 1 / (z + cf_tail)
+  ref_g1_cf <- z + d_mills
+  ref_g2_cf <- -ref_g1_cf * d_mills
+
+  expect_lt(abs(ref_g1_log - ref_g1_cf) / abs(ref_g1_cf), 1e-13)
+
+  rel_val <- abs(val - ref_val) / abs(ref_val)
+  rel_g1 <- abs(g1 - ref_g1_cf) / abs(ref_g1_cf)
+  rel_g2 <- abs(g2 - ref_g2_cf) / abs(ref_g2_cf)
+
+  expect_lte(rel_val, 1e-10)
+  expect_lte(rel_g1, 1e-10)
+  expect_lte(rel_g2, 1e-10)
+})
+
+test_that("t_ldl_factor/solve and t_lu_factor/solve match R solve() in float64", {
+  skip_if_no_torch()
+  old_th <- torch::torch_get_num_threads()
+  torch::torch_set_num_threads(1L)
+  on.exit(torch::torch_set_num_threads(old_th), add = TRUE)
+
+  dt <- torch::torch_float64()
+  f64 <- function(v) torch::torch_tensor(v, dtype = dt)$clone()
+
+  set.seed(2026)
+  n <- 6L
+  m <- matrix(stats::rnorm(n * n), n, n)
+
+  # 1) 對稱正定矩陣（LDL）
+  a_spd <- crossprod(m) + diag(n) * 0.5
+  b_mat <- matrix(stats::rnorm(n * 3L), n, 3L)
+  fac_spd <- t_ldl_factor(f64(a_spd))
+  sol_spd <- t_ldl_solve(fac_spd[[1L]], fac_spd[[2L]], f64(b_mat))
+  expect_true(sol_spd$dtype == dt)
+  ref_spd <- solve(a_spd, b_mat)
+  expect_lte(max(abs(as.matrix(sol_spd) - ref_spd)), 1e-12)
+
+  # 2) 對稱不定矩陣（LDL）
+  a_indef <- 0.5 * (m + t(m)) + diag(c(2, -3, 1.5, -2.5, 4, -1))
+  b_vec <- matrix(stats::rnorm(n), n, 1L)
+  fac_indef <- t_ldl_factor(f64(a_indef))
+  sol_indef <- t_ldl_solve(fac_indef[[1L]], fac_indef[[2L]], f64(b_vec))
+  expect_true(sol_indef$dtype == dt)
+  ref_indef <- solve(a_indef, b_vec)
+  expect_lte(max(abs(as.matrix(sol_indef) - ref_indef)), 1e-12)
+
+  # 3) 一般非對稱矩陣（LU，單欄與多欄 RHS）
+  a_gen <- m + diag(n) * 2.0
+  fac_lu <- t_lu_factor(f64(a_gen))
+  sol_lu <- t_lu_solve(fac_lu[[1L]], fac_lu[[2L]], f64(b_mat))
+  expect_true(sol_lu$dtype == dt)
+  ref_lu <- solve(a_gen, b_mat)
+  expect_lte(max(abs(as.matrix(sol_lu) - ref_lu)), 1e-12)
+
+  # 4) 批次非對稱矩陣（LU，[3, 4, 4]）
+  b_cnt <- 3L
+  k <- 4L
+  a_arr <- array(0, dim = c(b_cnt, k, k))
+  rhs_arr <- array(0, dim = c(b_cnt, k, 2L))
+  ref_arr <- array(0, dim = c(b_cnt, k, 2L))
+  for (i in seq_len(b_cnt)) {
+    ai <- matrix(stats::rnorm(k * k), k, k) + diag(k) * 2.5
+    bi <- matrix(stats::rnorm(k * 2L), k, 2L)
+    a_arr[i, , ] <- ai
+    rhs_arr[i, , ] <- bi
+    ref_arr[i, , ] <- solve(ai, bi)
+  }
+  fac_b <- t_lu_factor(f64(a_arr))
+  sol_b <- t_lu_solve(fac_b[[1L]], fac_b[[2L]], f64(rhs_arr))
+  expect_true(sol_b$dtype == dt)
+  expect_lte(max(abs(as.array(sol_b) - ref_arr)), 1e-12)
+})

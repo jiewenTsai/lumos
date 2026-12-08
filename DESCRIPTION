@@ -1,0 +1,21 @@
+Package: torchkit
+Title: Scientific Float64 Primitives, Densities, and Differentiable Posteriors for R torch
+Version: 0.1.0
+Authors@R: person("Jie-Wen", "Tsai", email = "tsai.jiewen@gmail.com", role = c("aut", "cre", "cph"))
+Description: Provides strict float64/int64 primitives, numerically guarded
+    log-density functions, and standalone R6 differentiable posterior
+    distributions (Laplace normal with 1-step differentiable Newton rsample()
+    and 3rd-order TMC shift, signed mixtures, and outer/latent marginals)
+    built on top of R 'torch'.
+Depends:
+    R (>= 4.4.0)
+Imports:
+    torch (>= 0.16.0),
+    R6,
+    stats,
+    utils
+Suggests:
+    testthat (>= 3.0.0)
+License: MIT + file LICENSE.md
+Encoding: UTF-8
+Config/testthat/edition: 3
