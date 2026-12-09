@@ -25,7 +25,7 @@ post_norm_shape <- function(sample_shape) {
   }
   shp <- as.integer(sample_shape)
   if (anyNA(shp) || any(shp <= 0L)) {
-    stop("torchkit: `sample_shape` must contain positive integers", call. = FALSE)
+    stop("lumos: `sample_shape` must contain positive integers", call. = FALSE)
   }
   shp
 }
@@ -189,7 +189,7 @@ jaba_laplace_normal_cls <- R6::R6Class(
 
       if (!is.null(neg_log_joint)) {
         if (is.null(z_hat)) {
-          stop("torchkit: `z_hat` (initial or converged mode) is required with `neg_log_joint`", call. = FALSE)
+          stop("lumos: `z_hat` (initial or converged mode) is required with `neg_log_joint`", call. = FALSE)
         }
         z_init <- post_as_f64(z_hat)
         if (isTRUE(solve_mode)) {
@@ -304,7 +304,7 @@ jaba_laplace_normal_cls <- R6::R6Class(
       }
 
       if (is.null(loc)) {
-        stop("torchkit: either `loc` or `neg_log_joint` must be supplied", call. = FALSE)
+        stop("lumos: either `loc` or `neg_log_joint` must be supplied", call. = FALSE)
       }
       loc_t <- post_as_f64(loc)
       if (self$tmc && !is.null(tmc_shift)) {
@@ -348,9 +348,9 @@ jaba_laplace_normal_cls <- R6::R6Class(
         private$.event_shape <- d
         self$reparam <- torch::torch_ones(d, dtype = torch::torch_bool())
       } else {
-        stop("torchkit: one of `prec_tril`, `scale_tril`, or `scale` must be supplied", call. = FALSE)
+        stop("lumos: one of `prec_tril`, `scale_tril`, or `scale` must be supplied", call. = FALSE)
       }
-      class(self) <- unique(c("tk_laplace_normal", class(self)))
+      class(self) <- unique(c("lumos_laplace_normal", class(self)))
       invisible(self)
     },
 
@@ -459,7 +459,7 @@ jaba_laplace_normal_cls <- R6::R6Class(
   )
 )
 
-tk_laplace_normal <- function(
+lumos_laplace_normal <- function(
   loc = NULL,
   prec_tril = NULL,
   scale_tril = NULL,
@@ -489,7 +489,7 @@ tk_laplace_normal <- function(
   )
 }
 
-jaba_laplace_normal <- tk_laplace_normal
+jaba_laplace_normal <- lumos_laplace_normal
 
 # ---- 2. jaba_signed_mixture ----
 
@@ -547,17 +547,17 @@ jaba_signed_mixture_cls <- R6::R6Class(
         if (length(private$.batch_shape) == 0L) 1L else private$.batch_shape,
         dtype = torch::torch_bool()
       )
-      class(self) <- unique(c("tk_signed_mixture", class(self)))
+      class(self) <- unique(c("lumos_signed_mixture", class(self)))
       invisible(self)
     },
 
     rsample = function(sample_shape = integer(0)) {
-      stop("torchkit: `tk_signed_mixture` does not support `rsample()` (discrete mixture)", call. = FALSE)
+      stop("lumos: `lumos_signed_mixture` does not support `rsample()` (discrete mixture)", call. = FALSE)
     },
 
     sample = function(sample_shape = integer(0)) {
       if (is.null(private$.sir_weights)) {
-        stop("torchkit: cannot sample from a signed mixture with negative weights without `sir_weights`",
+        stop("lumos: cannot sample from a signed mixture with negative weights without `sir_weights`",
           call. = FALSE)
       }
       shp <- post_norm_shape(sample_shape)
@@ -597,7 +597,7 @@ jaba_signed_mixture_cls <- R6::R6Class(
         locs_sorted <- torch::torch_sort(private$.locs)[[1L]]
         cdf_vals <- as.numeric(torch::as_array(self$cdf(locs_sorted)))
         if (any(diff(cdf_vals) < -1e-10)) {
-          warning("torchkit: signed mixture CDF is non-monotone at component locations", call. = FALSE)
+          warning("lumos: signed mixture CDF is non-monotone at component locations", call. = FALSE)
         }
       }
       eight <- td_scalar(8)
@@ -637,7 +637,7 @@ jaba_signed_mixture_cls <- R6::R6Class(
   )
 )
 
-tk_signed_mixture <- function(
+lumos_signed_mixture <- function(
   weights,
   locs,
   scales,
@@ -655,7 +655,7 @@ tk_signed_mixture <- function(
   )
 }
 
-jaba_signed_mixture <- tk_signed_mixture
+jaba_signed_mixture <- lumos_signed_mixture
 
 # ---- 3. jaba_latent_marginal ----
 
@@ -679,17 +679,17 @@ jaba_latent_marginal_cls <- R6::R6Class(
         sir_locs = sir_locs,
         sir_scales = sir_scales
       )
-      class(self) <- unique(c("tk_latent_marginal", class(self)))
+      class(self) <- unique(c("lumos_latent_marginal", class(self)))
       invisible(self)
     },
 
     rsample = function(sample_shape = integer(0)) {
-      stop("torchkit: `tk_latent_marginal` does not support `rsample()` (discrete mixture)", call. = FALSE)
+      stop("lumos: `lumos_latent_marginal` does not support `rsample()` (discrete mixture)", call. = FALSE)
     }
   )
 )
 
-tk_latent_marginal <- function(
+lumos_latent_marginal <- function(
   weights,
   locs,
   scales,
@@ -707,7 +707,7 @@ tk_latent_marginal <- function(
   )
 }
 
-jaba_latent_marginal <- tk_latent_marginal
+jaba_latent_marginal <- lumos_latent_marginal
 
 # ---- 4. jaba_outer_marginal ----
 
@@ -769,12 +769,12 @@ jaba_outer_marginal_cls <- R6::R6Class(
       private$.batch_shape <- integer(0)
       private$.event_shape <- integer(0)
       self$reparam <- torch::torch_tensor(FALSE, dtype = torch::torch_bool())
-      class(self) <- unique(c("tk_outer_marginal", class(self)))
+      class(self) <- unique(c("lumos_outer_marginal", class(self)))
       invisible(self)
     },
 
     rsample = function(sample_shape = integer(0)) {
-      stop("torchkit: `tk_outer_marginal` does not support `rsample()`", call. = FALSE)
+      stop("lumos: `lumos_outer_marginal` does not support `rsample()`", call. = FALSE)
     },
 
     sample = function(sample_shape = integer(0)) {
@@ -782,7 +782,7 @@ jaba_outer_marginal_cls <- R6::R6Class(
         return(private$.mix$sample(sample_shape))
       }
       if (is.null(private$.sir_weights)) {
-        stop("torchkit: cannot sample from a discrete signed grid with negative weights without `sir_weights`",
+        stop("lumos: cannot sample from a discrete signed grid with negative weights without `sir_weights`",
           call. = FALSE)
       }
       shp <- post_norm_shape(sample_shape)
@@ -801,7 +801,7 @@ jaba_outer_marginal_cls <- R6::R6Class(
         return(post_ensure_f64(private$.log_pdf_fn(post_as_f64(value))))
       }
       stop(
-        "torchkit: discrete outer marginal without `scales` or `log_pdf_fn` has no continuous `log_prob()`; ",
+        "lumos: discrete outer marginal without `scales` or `log_pdf_fn` has no continuous `log_prob()`; ",
         "use `cdf()`, `sample()`, or supply `scales`",
         call. = FALSE
       )
@@ -832,7 +832,7 @@ jaba_outer_marginal_cls <- R6::R6Class(
         return(private$.mix$icdf(value))
       }
       if (private$.has_neg_weights && any(diff(private$.cdf_sorted) < -1e-10)) {
-        warning("torchkit: discrete signed grid CDF is non-monotone", call. = FALSE)
+        warning("lumos: discrete signed grid CDF is non-monotone", call. = FALSE)
       }
       p_t <- post_as_f64(value)
       xs <- private$.nodes_sorted
@@ -873,7 +873,7 @@ jaba_outer_marginal_cls <- R6::R6Class(
   )
 )
 
-tk_outer_marginal <- function(nodes, weights, scales = NULL, sir_weights = NULL, log_pdf_fn = NULL) {
+lumos_outer_marginal <- function(nodes, weights, scales = NULL, sir_weights = NULL, log_pdf_fn = NULL) {
   jaba_outer_marginal_cls$new(
     nodes = nodes,
     weights = weights,
@@ -883,7 +883,7 @@ tk_outer_marginal <- function(nodes, weights, scales = NULL, sir_weights = NULL,
   )
 }
 
-jaba_outer_marginal <- tk_outer_marginal
+jaba_outer_marginal <- lumos_outer_marginal
 
 # ---- 5. jaba_posterior ----
 
@@ -975,34 +975,34 @@ jaba_posterior_cls <- R6::R6Class(
         c(rep(FALSE, d_phi), rep(TRUE, d_psi)),
         dtype = torch::torch_bool()
       )
-      class(self) <- unique(c("tk_posterior", class(self)))
+      class(self) <- unique(c("lumos_posterior", class(self)))
       invisible(self)
     },
 
     marginal = function(name) {
       if (!name %in% names(private$.marginals)) {
-        stop(sprintf("torchkit: unknown parameter `%s` in posterior", name), call. = FALSE)
+        stop(sprintf("lumos: unknown parameter `%s` in posterior", name), call. = FALSE)
       }
       private$.marginals[[name]]
     },
 
     conditional = function(phi) {
       if (is.null(private$.cond_fn)) {
-        stop("torchkit: no `cond_fn` supplied for conditional posterior", call. = FALSE)
+        stop("lumos: no `cond_fn` supplied for conditional posterior", call. = FALSE)
       }
       private$.cond_fn(post_as_f64(phi))
     },
 
     rsample = function(sample_shape = integer(0)) {
       stop(
-        "torchkit: `tk_posterior` does not support `rsample()`; use `post$conditional(phi)$rsample()`",
+        "lumos: `lumos_posterior` does not support `rsample()`; use `post$conditional(phi)$rsample()`",
         call. = FALSE
       )
     },
 
     sample = function(sample_shape = integer(0)) {
       if (is.null(private$.sir_weights)) {
-        stop("torchkit: cannot sample from a posterior with negative weights without `sir_weights`",
+        stop("lumos: cannot sample from a posterior with negative weights without `sir_weights`",
           call. = FALSE)
       }
       shp <- post_norm_shape(sample_shape)
@@ -1058,7 +1058,7 @@ jaba_posterior_cls <- R6::R6Class(
         return(post_ensure_f64(private$.joint_log_prob_fn(val)))
       }
       stop(
-        "torchkit: joint `log_prob()` for d_phi > 1 requires `joint_log_prob_fn` ",
+        "lumos: joint `log_prob()` for d_phi > 1 requires `joint_log_prob_fn` ",
         "(outer parameters are correlated); use `post$marginal(name)$log_prob()`",
         call. = FALSE
       )
@@ -1068,14 +1068,14 @@ jaba_posterior_cls <- R6::R6Class(
       if (private$.event_shape == 1L) {
         return(private$.marginals[[1L]]$cdf(value))
       }
-      stop("torchkit: multivariate `cdf()` is not defined; use `post$marginal(name)$cdf()`", call. = FALSE)
+      stop("lumos: multivariate `cdf()` is not defined; use `post$marginal(name)$cdf()`", call. = FALSE)
     },
 
     icdf = function(value) {
       if (private$.event_shape == 1L) {
         return(private$.marginals[[1L]]$icdf(value))
       }
-      stop("torchkit: multivariate `icdf()` is not defined; use `post$marginal(name)$icdf()`", call. = FALSE)
+      stop("lumos: multivariate `icdf()` is not defined; use `post$marginal(name)$icdf()`", call. = FALSE)
     }
   ),
   active = list(
@@ -1117,7 +1117,7 @@ jaba_posterior_cls <- R6::R6Class(
   )
 )
 
-tk_posterior <- function(
+lumos_posterior <- function(
   phi_nodes,
   phi_weights,
   phi_names = NULL,
@@ -1147,32 +1147,32 @@ tk_posterior <- function(
   )
 }
 
-jaba_posterior <- tk_posterior
+jaba_posterior <- lumos_posterior
 
-# ---- S3 包裝函數（tk_* 主命名 + jaba_* 相容別名）----
+# ---- S3 包裝函數（lumos_* 主命名 + jaba_* 相容別名）----
 
-tk_dpost <- function(post, x, par = NULL, log = FALSE) {
+lumos_dpost <- function(post, x, par = NULL, log = FALSE) {
   target <- if (is.null(par)) post else post$marginal(par)
   lp <- target$log_prob(post_as_f64(x))
   torch::as_array(if (isTRUE(log)) lp else torch::torch_exp(lp))
 }
 
-tk_ppost <- function(post, q, par = NULL) {
+lumos_ppost <- function(post, q, par = NULL) {
   target <- if (is.null(par)) post else post$marginal(par)
   torch::as_array(target$cdf(post_as_f64(q)))
 }
 
-tk_qpost <- function(post, p, par = NULL) {
+lumos_qpost <- function(post, p, par = NULL) {
   target <- if (is.null(par)) post else post$marginal(par)
   torch::as_array(target$icdf(post_as_f64(p)))
 }
 
-tk_rpost <- function(post, n = 1000L, par = NULL) {
+lumos_rpost <- function(post, n = 1000L, par = NULL) {
   target <- if (is.null(par)) post else post$marginal(par)
   torch::as_array(target$sample(as.integer(n)))
 }
 
-jaba_dpost <- tk_dpost
-jaba_ppost <- tk_ppost
-jaba_qpost <- tk_qpost
-jaba_rpost <- tk_rpost
+jaba_dpost <- lumos_dpost
+jaba_ppost <- lumos_ppost
+jaba_qpost <- lumos_qpost
+jaba_rpost <- lumos_rpost

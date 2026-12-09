@@ -1,4 +1,4 @@
 library(testthat)
-library(torchkit)
+library(lumos)
 
-test_check("torchkit")
+test_check("lumos")

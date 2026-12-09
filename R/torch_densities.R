@@ -304,7 +304,7 @@ td_norm_cens <- function(x, mean, sd, lo = -Inf, hi = Inf, status) {
   if (!identical(stv$device$type, "meta")) {
     st_vals <- as.integer(as.array(stv$to(device = "cpu")))
     if (any(is.na(st_vals) | !(st_vals %in% c(-1L, 0L, 1L, 2L)))) {
-      stop("torchkit: td_norm_cens() `status` must contain only -1, 0, 1, or 2", call. = FALSE)
+      stop("lumos: td_norm_cens() `status` must contain only -1, 0, 1, or 2", call. = FALSE)
     }
   }
 
@@ -325,7 +325,7 @@ td_norm_cens <- function(x, mean, sd, lo = -Inf, hi = Inf, status) {
 
   x_fin <- torch::torch_isfinite(xv)
   if (!identical(xv$device$type, "meta") && isTRUE(as.logical((is_obs & (!x_fin))$any()$item()))) {
-    stop("torchkit: td_norm_cens() observed rows (status == 0) must have finite x", call. = FALSE)
+    stop("lumos: td_norm_cens() observed rows (status == 0) must have finite x", call. = FALSE)
   }
   anchor <- meanv$detach()
 
@@ -368,12 +368,12 @@ td_mnorm_rows <- function(x, mu, sigma_chol) {
   lv <- td_as_f64(sigma_chol, device = dev)
 
   if (lv$ndim < 2L || lv$size(-1L) != lv$size(-2L)) {
-    stop("torchkit: td_mnorm_rows() `sigma_chol` must be a square (batched) matrix [..., m, m]", call. = FALSE)
+    stop("lumos: td_mnorm_rows() `sigma_chol` must be a square (batched) matrix [..., m, m]", call. = FALSE)
   }
   r <- xv - muv
   m <- r$size(-1L)
   if (lv$size(-1L) != m) {
-    stop("torchkit: td_mnorm_rows() last dimension of `x - mu` must match `sigma_chol`", call. = FALSE)
+    stop("lumos: td_mnorm_rows() last dimension of `x - mu` must match `sigma_chol`", call. = FALSE)
   }
 
   half <- td_scalar(0.5, device = dev)
