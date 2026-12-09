@@ -7,7 +7,7 @@
 # 單一內部符號查詢入口：先查 torch 是否已匯出，再回退至 utils::getFromNamespace()
 torch_internal_fn <- function(name) {
   if (!is.character(name) || length(name) != 1L || is.na(name) || !nzchar(name)) {
-    stop("jaba.torch: `name` must be a non-empty length-1 character string", call. = FALSE)
+    stop("torchkit: `name` must be a non-empty length-1 character string", call. = FALSE)
   }
   if (exists(name, envir = .torch_internal_cache, inherits = FALSE)) {
     return(get(name, envir = .torch_internal_cache, inherits = FALSE))
@@ -21,7 +21,7 @@ torch_internal_fn <- function(name) {
   } else {
     stop(
       sprintf(
-        "jaba.torch: `%s` is not available in installed torch (%s)",
+        "torchkit: `%s` is not available in installed torch (%s)",
         name,
         as.character(utils::packageVersion("torch"))
       ),
