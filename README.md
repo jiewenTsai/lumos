@@ -12,6 +12,13 @@
   - Safe conversion and device-propagation helpers: `td_as_f64()`, `td_as_long()`, `td_scalar()`, `td_device_of()`.
 - **Numerically Guarded Log-Densities (`torch_densities.R`)**
   - Tail-stable implementations for `td_bern_probit()`, `td_bern_cloglog()`, `td_norm_core()`, `td_norm_trunc()`, `td_norm_cens()`, `td_log_ndtr_diff_safe()`, `td_log1mexp()`, `td_pois_log()`, `td_nbinom_log()`, and row-wise multivariate normal `td_mnorm_rows()`.
+- **Differentiable Tensor Bijectors (`torch_bijectors.R`)**
+  - Out-of-place `float64` parameter transforms with exact log-abs-det Jacobians: `lumos_bijector_pos()`, `lumos_bijector_unit()`, `lumos_bijector_bounds()`, `lumos_bijector_ordered()`, `lumos_bijector_simplex()`, and `lumos_bijector_pd()` (log-Cholesky positive-definite matrices).
+- **Gaussian Quadrature & Cubature Rules (`torch_quad_rules.R`)**
+  - 1D Golub–Welsch Gauss–Hermite (`lumos_ghq_1d()`), degree-7 Stroud spherical-radial cubature (`lumos_stroud7()`), and automatic multi-D wrapper (`lumos_ghq_nd()`).
+- **Standalone DSL-Free Pure-Tensor Solvers (`torch_solvers.R`)**
+  - `lumos_laplace_solve()`: damped Newton mode-finding + exact autograd Hessian + Laplace log marginal likelihood returning a `lumos_laplace_normal` posterior.
+  - `lumos_gva_solve()`: antithetic reparameterized Gaussian variational approximation returning a `lumos_laplace_normal` posterior.
 - **Standalone Differentiable R6 Posteriors (`torch_post.R`)**
   - Primary `lumos_*` API (with backward-compatible `jaba_*` aliases):
     - `lumos_laplace_normal`: Gaussian Laplace posterior with **1-step differentiable Newton `rsample()`** and **3rd-order Tierney–Kadane / TMC skew-mean shift**.

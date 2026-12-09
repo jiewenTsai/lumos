@@ -1,12 +1,12 @@
 Package: lumos
-Title: Scientific Float64 Primitives, Densities, and Differentiable Posteriors for R torch
-Version: 0.3.0
+Title: Scientific Float64 Primitives, Bijectors, Quadrature, Solvers, and Differentiable Posteriors for R torch
+Version: 0.4.0
 Authors@R: person("Jie-Wen", "Tsai", email = "tsai.jiewen@gmail.com", role = c("aut", "cre", "cph"))
 Description: Provides strict float64/int64 primitives, numerically guarded
-    log-density functions, and standalone R6 differentiable posterior
-    distributions (Laplace normal with 1-step differentiable Newton rsample()
-    and 3rd-order TMC shift, signed mixtures, and outer/latent marginals)
-    built on top of R 'torch'.
+    log-density functions, differentiable tensor bijectors with exact Jacobians,
+    Gauss-Hermite and Stroud-7 quadrature rules, standalone pure-tensor Laplace
+    and GVA solvers, and R6 differentiable posterior distributions built on top
+    of R 'torch'.
 Depends:
     R (>= 4.4.0)
 Imports:
