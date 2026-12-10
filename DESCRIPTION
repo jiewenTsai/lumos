@@ -16,6 +16,6 @@ Imports:
     utils
 Suggests:
     testthat (>= 3.0.0)
-License: MIT + file LICENSE.md
+License: MIT + file LICENSE
 Encoding: UTF-8
 Config/testthat/edition: 3

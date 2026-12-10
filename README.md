@@ -30,6 +30,10 @@
 ## Installation
 
 ```r
+# From R-universe (recommended)
+install.packages("lumos", repos = c("https://jiewentsai.r-universe.dev", "https://cloud.r-project.org"))
+
+# Or from GitHub
 # install.packages("remotes")
 remotes::install_github("jiewenTsai/lumos")
 ```
