@@ -248,3 +248,191 @@ lumos_gva_solve <- function(log_joint_fn, d_u, cov = c("full", "diag"),
     posterior = post
   )
 }
+
+#' Standalone pure-tensor bipartite Schur-Arrow Laplace solver (CCREM, no DSL required)
+#'
+#' Solves a crossed two-block Laplace approximation `argmax_{u_p, u_q} log_joint_fn(u_p, u_q)`
+#' where the large block `u_p` (length `n_p`) has a diagonal Hessian `D_p` and couples
+#' with the smaller block `u_q` (length `n_q`) through `B` (`n_p x n_q`). Uses only
+#' `O(n_q)` autograd passes per Newton step, never materializes an `(n_p + n_q) x (n_p + n_q)`
+#' dense Hessian, and computes exact dual-side marginal SDs via the Schur complement
+#' `S = H_qq - B^T D_p^{-1} B`.
+#'
+#' @param log_joint_fn Function `(u_p, u_q) -> scalar float64 torch_tensor` for `log p(y, u_p, u_q)`.
+#' @param u_p_init Numeric vector or 1D `torch_tensor` (length `n_p`, large diagonal block).
+#' @param u_q_init Numeric vector or 1D `torch_tensor` (length `n_q`, smaller dense/Schur block).
+#' @param max_iter Maximum damped Newton iterations. Default `40L`.
+#' @param tol Convergence tolerance on `max(abs(c(g_p, g_q)))`. Default `1e-10`.
+#' @param damping Initial Levenberg damping fallback if `D_p` or `S` is non-PD. Default `1e-6`.
+#' @return A list with `mode_p`, `mode_q`, `sd_p`, `sd_q`, `cov_q`, `schur`, `log_joint`,
+#'   `log_marginal`, `posterior_p`, `posterior_q` (`lumos_laplace_normal`), `converged`,
+#'   `iterations`, and `max_grad`.
+#' @export
+lumos_schur_solve <- function(log_joint_fn, u_p_init, u_q_init,
+                              max_iter = 40L, tol = 1e-10, damping = 1e-6) {
+  if (!is.function(log_joint_fn)) {
+    stop("lumos: lumos_schur_solve() `log_joint_fn` must be a function(u_p, u_q)", call. = FALSE)
+  }
+  up_cur <- td_as_f64(u_p_init)$detach()$reshape(c(-1L))
+  dev <- td_device_of(up_cur)
+  uq_cur <- td_as_f64(u_q_init, device = dev)$detach()$reshape(c(-1L))
+  n_p <- as.integer(up_cur$numel())
+  n_q <- as.integer(uq_cur$numel())
+  eye_q <- torch::torch_eye(n_q, dtype = torch::torch_float64(), device = dev)
+
+  eval_blocks <- function(up_val, uq_val) {
+    up_t <- up_val$detach()$clone()$requires_grad_(TRUE)
+    uq_t <- uq_val$detach()$clone()$requires_grad_(TRUE)
+    neg_lj <- -log_joint_fn(up_t, uq_t)
+    gs <- torch::autograd_grad(neg_lj, list(up_t, uq_t), create_graph = TRUE, allow_unused = TRUE)
+    gp <- if (is.null(gs[[1L]]) || torch::is_undefined_tensor(gs[[1L]])) torch::torch_zeros_like(up_t) else gs[[1L]]
+    gq <- if (is.null(gs[[2L]]) || torch::is_undefined_tensor(gs[[2L]])) torch::torch_zeros_like(uq_t) else gs[[2L]]
+
+    # D_p = diag(H_pp) in a single backward pass
+    dp_raw <- torch::autograd_grad(gp$sum(), up_t, retain_graph = TRUE, allow_unused = TRUE)[[1L]]
+    D_p <- if (!is.null(dp_raw) && !torch::is_undefined_tensor(dp_raw)) dp_raw$detach() else torch::torch_zeros_like(up_t)
+
+    # B (n_p x n_q) and H_qq (n_q x n_q) in n_q backward passes
+    B_cols <- vector("list", n_q)
+    Hqq_rows <- vector("list", n_q)
+    z_p <- torch::torch_zeros(n_p, dtype = torch::torch_float64(), device = dev)
+    z_q <- torch::torch_zeros(n_q, dtype = torch::torch_float64(), device = dev)
+    for (j in seq_len(n_q)) {
+      hj <- torch::autograd_grad(gq[j], list(up_t, uq_t), retain_graph = (j < n_q), allow_unused = TRUE)
+      B_cols[[j]] <- if (!is.null(hj[[1L]]) && !torch::is_undefined_tensor(hj[[1L]])) hj[[1L]]$detach() else z_p
+      Hqq_rows[[j]] <- if (!is.null(hj[[2L]]) && !torch::is_undefined_tensor(hj[[2L]])) hj[[2L]]$detach() else z_q
+    }
+    B <- torch::torch_stack(B_cols, dim = 2L)
+    Hqq <- torch::torch_stack(Hqq_rows, dim = 1L)
+    Hqq <- (Hqq + Hqq$t()) * td_scalar(0.5, device = dev)
+
+    list(
+      f = as.numeric(neg_lj$detach()$to(device = "cpu")$item()),
+      gp = gp$detach(),
+      gq = gq$detach(),
+      D_p = D_p,
+      B = B,
+      Hqq = Hqq
+    )
+  }
+
+  schur_factor <- function(bl, lam) {
+    Dp_d <- if (lam == 0) bl$D_p else bl$D_p + td_scalar(lam, device = dev)
+    if (as.numeric(Dp_d$min()$to(device = "cpu")$item()) <= 1e-12) return(NULL)
+    inv_Dp <- td_scalar(1, device = dev) / Dp_d
+    # B^T D_p^{-1} B (n_q x n_q)
+    invDp_B <- inv_Dp$unsqueeze(2L) * bl$B
+    Hqq_d <- if (lam == 0) bl$Hqq else bl$Hqq + eye_q * td_scalar(lam, device = dev)
+    S_mat <- Hqq_d - torch::torch_matmul(bl$B$t(), invDp_B)
+    S_mat <- (S_mat + S_mat$t()) * td_scalar(0.5, device = dev)
+    ch_S <- torch::linalg_cholesky_ex(S_mat)
+    if (as.integer(ch_S$info$to(device = "cpu")$item()) != 0L) return(NULL)
+    list(Dp_d = Dp_d, inv_Dp = inv_Dp, invDp_B = invDp_B, S = S_mat, L_S = ch_S$L)
+  }
+
+  conv <- FALSE
+  gmax <- Inf
+  it_used <- 0L
+  last <- NULL
+
+  for (it in seq_len(as.integer(max_iter))) {
+    it_used <- it
+    last <- eval_blocks(up_cur, uq_cur)
+    gmax <- max(
+      as.numeric(last$gp$abs()$max()$to(device = "cpu")$item()),
+      as.numeric(last$gq$abs()$max()$to(device = "cpu")$item())
+    )
+    if (is.finite(gmax) && gmax < tol) {
+      conv <- TRUE
+      break
+    }
+
+    lam <- 0
+    step_p <- NULL
+    step_q <- NULL
+    repeat {
+      sf <- schur_factor(last, lam)
+      if (!is.null(sf)) {
+        rhs_q <- last$gq - torch::torch_matmul(sf$invDp_B$t(), last$gp$unsqueeze(2L))$squeeze(2L)
+        sq <- torch::torch_cholesky_solve(rhs_q$unsqueeze(2L), sf$L_S)$squeeze(2L)
+        sp <- sf$inv_Dp * (last$gp - torch::torch_matmul(last$B, sq$unsqueeze(2L))$squeeze(2L))
+        dir_d <- as.numeric((torch::torch_sum(sp * last$gp) + torch::torch_sum(sq * last$gq))$to(device = "cpu")$item())
+        if (is.finite(dir_d) && dir_d > 0) {
+          step_p <- sp
+          step_q <- sq
+          break
+        }
+      }
+      lam <- if (lam == 0) damping else lam * 10
+      if (lam > 1e8) break
+    }
+    if (is.null(step_p)) break
+
+    alpha <- 1
+    accepted <- FALSE
+    repeat {
+      up_try <- (up_cur - step_p * td_scalar(alpha, device = dev))$detach()
+      uq_try <- (uq_cur - step_q * td_scalar(alpha, device = dev))$detach()
+      f_try <- tryCatch(
+        torch::with_no_grad(as.numeric((-log_joint_fn(up_try, uq_try))$to(device = "cpu")$item())),
+        error = function(e) Inf
+      )
+      if (is.finite(f_try) && f_try <= last$f) {
+        up_cur <- up_try
+        uq_cur <- uq_try
+        accepted <- TRUE
+        break
+      }
+      alpha <- alpha * 0.5
+      if (alpha < 1e-8) break
+    }
+    if (!accepted) break
+  }
+
+  if (!conv) {
+    last <- eval_blocks(up_cur, uq_cur)
+    gmax <- max(
+      as.numeric(last$gp$abs()$max()$to(device = "cpu")$item()),
+      as.numeric(last$gq$abs()$max()$to(device = "cpu")$item())
+    )
+    if (is.finite(gmax) && gmax < tol) conv <- TRUE
+  }
+
+  sf0 <- schur_factor(last, 0)
+  if (is.null(sf0)) {
+    stop("lumos: lumos_schur_solve() negative Hessian / Schur complement at mode is not positive definite",
+      call. = FALSE)
+  }
+
+  log_det_Dp <- as.numeric(torch::torch_sum(torch::torch_log(sf0$Dp_d))$to(device = "cpu")$item())
+  log_det_S <- 2 * as.numeric(torch::torch_sum(torch::torch_log(torch::torch_diagonal(sf0$L_S)))$to(device = "cpu")$item())
+  log_joint_hat <- -last$f
+  log_marg <- log_joint_hat - 0.5 * (log_det_Dp + log_det_S) + 0.5 * (n_p + n_q) * log(2 * pi)
+
+  # Exact dual-side marginal covariances / SDs:
+  #   Cov(u_q) = S^{-1}
+  #   diag(Cov(u_p)) = D_p^{-1} + colSums((L_S^{-1} B^T D_p^{-1})^2)
+  cov_q_t <- torch::torch_cholesky_solve(eye_q, sf0$L_S)
+  cov_q_t <- (cov_q_t + cov_q_t$t()) * td_scalar(0.5, device = dev)
+  sd_q_t <- torch::torch_sqrt(torch::torch_clamp(torch::torch_diagonal(cov_q_t), min = 1e-30))
+
+  W_t <- torch::linalg_solve_triangular(sf0$L_S, sf0$invDp_B$t(), upper = FALSE)
+  var_p_t <- sf0$inv_Dp + torch::torch_sum(W_t * W_t, dim = 1L)
+  sd_p_t <- torch::torch_sqrt(torch::torch_clamp(var_p_t, min = 1e-30))
+
+  list(
+    mode_p = as.numeric(up_cur$to(device = "cpu")),
+    mode_q = as.numeric(uq_cur$to(device = "cpu")),
+    sd_p = as.numeric(sd_p_t$to(device = "cpu")),
+    sd_q = as.numeric(sd_q_t$to(device = "cpu")),
+    cov_q = as.matrix(cov_q_t$to(device = "cpu")),
+    schur = as.matrix(sf0$S$to(device = "cpu")),
+    log_joint = log_joint_hat,
+    log_marginal = log_marg,
+    posterior_p = lumos_laplace_normal(loc = up_cur, scale = sd_p_t),
+    posterior_q = lumos_laplace_normal(loc = uq_cur, scale = sd_q_t),
+    converged = conv,
+    iterations = it_used,
+    max_grad = gmax
+  )
+}

@@ -118,3 +118,43 @@ test_that("lumos_laplace_solve and lumos_gva_solve work DSL-free on exact Gaussi
   expect_equal(gva$cov, cov2, tolerance = 0.1)
   expect_s3_class(gva$posterior, "lumos_laplace_normal")
 })
+
+test_that("lumos_schur_solve matches full dense lumos_laplace_solve on crossed logistic CCREM to 1e-10", {
+  skip_if_not_installed("torch")
+  set.seed(505)
+  n_p <- 18L
+  n_q <- 6L
+  g <- expand.grid(p = seq_len(n_p), q = seq_len(n_q))
+  up_true <- rnorm(n_p, 0, 0.9)
+  uq_true <- rnorm(n_q, 0, 0.7)
+  y <- rbinom(nrow(g), 1L, plogis(0.3 + up_true[g$p] + uq_true[g$q]))
+
+  p_t <- td_as_long(g$p)
+  q_t <- td_as_long(g$q)
+  y_t <- td_as_f64(y)
+  sig_p <- td_scalar(0.9)
+  sig_q <- td_scalar(0.7)
+  mu0 <- td_scalar(0.3)
+
+  lj_bipartite <- function(up, uq) {
+    eta <- mu0 + up$index_select(1L, p_t) + uq$index_select(1L, q_t)
+    ll <- torch::torch_sum(y_t * eta - torch::nnf_softplus(eta))
+    lp_p <- torch::torch_sum(td_norm_core(up, td_scalar(0), sig_p))
+    lp_q <- torch::torch_sum(td_norm_core(uq, td_scalar(0), sig_q))
+    ll + lp_p + lp_q
+  }
+  lj_dense <- function(u_all) {
+    lj_bipartite(u_all[1L:n_p], u_all[(n_p + 1L):(n_p + n_q)])
+  }
+
+  res_schur <- lumos_schur_solve(lj_bipartite, rep(0, n_p), rep(0, n_q))
+  res_dense <- lumos_laplace_solve(lj_dense, rep(0, n_p + n_q))
+
+  expect_true(res_schur$converged)
+  expect_equal(c(res_schur$mode_p, res_schur$mode_q), res_dense$mode, tolerance = 1e-10)
+  expect_equal(res_schur$log_marginal, res_dense$log_marginal, tolerance = 1e-10)
+  expect_equal(res_schur$sd_p, sqrt(diag(res_dense$cov)[1L:n_p]), tolerance = 1e-10)
+  expect_equal(res_schur$sd_q, sqrt(diag(res_dense$cov)[(n_p + 1L):(n_p + n_q)]), tolerance = 1e-10)
+  expect_s3_class(res_schur$posterior_p, "lumos_laplace_normal")
+  expect_s3_class(res_schur$posterior_q, "lumos_laplace_normal")
+})

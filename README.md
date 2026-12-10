@@ -18,7 +18,8 @@
   - 1D Golub–Welsch Gauss–Hermite (`lumos_ghq_1d()`), degree-7 Stroud spherical-radial cubature (`lumos_stroud7()`), and automatic multi-D wrapper (`lumos_ghq_nd()`).
 - **Standalone DSL-Free Pure-Tensor Solvers (`torch_solvers.R`)**
   - `lumos_laplace_solve()`: damped Newton mode-finding + exact autograd Hessian + Laplace log marginal likelihood returning a `lumos_laplace_normal` posterior.
-  - `lumos_gva_solve()`: antithetic reparameterized Gaussian variational approximation returning a `lumos_laplace_normal` posterior.
+  - `lumos_schur_solve()`: bipartite Schur-Arrow Laplace solver for crossed random-effects (CCREM) in `O(n_q)` autograd passes with exact dual-side marginal SDs and `lumos_laplace_normal` posteriors.
+  - `lumos_gva_solve()`: whitened antithetic reparameterized Gaussian variational approximation returning a `lumos_laplace_normal` posterior.
 - **Standalone Differentiable R6 Posteriors (`torch_post.R`)**
   - Primary `lumos_*` API (with backward-compatible `jaba_*` aliases):
     - `lumos_laplace_normal`: Gaussian Laplace posterior with **1-step differentiable Newton `rsample()`** and **3rd-order Tierney–Kadane / TMC skew-mean shift**.
