@@ -66,7 +66,7 @@ lumos_local_threads(n, envir = parent.frame())
 \item{par,p,x}{Numeric parameter vector.}
 \item{fn}{Objective \code{function(par)} returning a number.}
 \item{gr}{Gradient \code{function(par)} returning a numeric vector.}
-\item{lower,upper}{Bounds, recycled to the length of \code{par}.}
+\item{lower,upper}{Bounds, recycled to the length of the parameter vector.}
 \item{control}{List. \code{optimizer} (\code{"auto"}, \code{"qn"} or \code{"nlminb"}), \code{inv_hessian}
 (starting inverse Hessian for BFGS), \code{iter.max} (also the BFGS iteration limit, default 200); the
 remaining fields are passed to \code{nlminb}.}

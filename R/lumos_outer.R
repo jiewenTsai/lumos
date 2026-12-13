@@ -11,9 +11,11 @@ lumos_real_matrix <- function(h) {
   matrix(as.numeric(h), d[1], d[2])
 }
 
-# 前向差分 Hessian（對解析梯度差分），對稱化
+# 前向差分 Hessian（對解析梯度差分），對稱化。界展開到參數長度（以前預設長度 1，d > 1 又不給界時出錯）
 lumos_fd_hessian_forward <- function(gr, p, g0, lower = -Inf, upper = Inf) {
   d <- length(p)
+  lower <- rep_len(lower, d)
+  upper <- rep_len(upper, d)
   H <- matrix(0, d, d)
   for (j in seq_len(d)) {
     h <- 1e-4 * max(1, abs(p[j]))

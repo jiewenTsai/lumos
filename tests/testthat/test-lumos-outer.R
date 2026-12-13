@@ -56,7 +56,11 @@ test_that("pd inverse and the pd test handle non-positive-definite input", {
 test_that("finite-difference Hessians recover a quadratic", {
   probs <- outer_problems()
   g <- probs$quadratic$gr
-  expect_equal(lumos_fd_hessian_forward(g, c(0.2, 0.1, -0.3), g(c(0.2, 0.1, -0.3)), rep(-Inf, 3), rep(Inf, 3)), outer_A, tolerance = 1e-8)
+  expect_equal(lumos_fd_hessian_forward(g, c(0.2, 0.1, -0.3), g(c(0.2, 0.1, -0.3))), outer_A, tolerance = 1e-8)
+  # 界展開到參數長度：只給一個數和給完整的向量結果相同
+  p0 <- c(0.2, 0.1, -0.3)
+  expect_identical(lumos_fd_hessian_forward(g, p0, g(p0), upper = 0.2),
+    lumos_fd_hessian_forward(g, p0, g(p0), rep(-Inf, 3), rep(0.2, 3)))
   expect_equal(lumos_fd_hessian_central(g, c(0.2, 0.1, -0.3)), outer_A, tolerance = 1e-8)
 })
 
