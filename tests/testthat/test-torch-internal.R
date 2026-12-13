@@ -135,7 +135,8 @@ test_that("t_log_ndtr at extreme tail -40 has accurate float64 value and 1st/2nd
   #   但絕對誤差約 |log Phi| * eps（實測 1.3e-13），經 exp 變成 g1 的相對誤差（實測 1.27e-13）。
   # - f'' = -g1 (g1 + x)，g1 + x = 0.025 是相消：g1 的相對誤差放大 1 + g1 / (g1 + x) = 1604 倍，
   #   預測 2.04e-10，實測 2.05e-10。
-  # 所以容許值取 4 * eps * |log Phi(x)| * (1 + g1 / (g1 + x))（這裡約 1.1e-9）
+  # 所以容許值取 4 * eps * |log Phi(x)| * (1 + g1 / (g1 + x))（這裡約 1.1e-9）。
+  # 4 是兩個誤差來源（log Phi 和 log phi，各約 |log| * eps）乘上 2 倍的餘裕
   amp <- 1 + ref_g1_cf / (ref_g1_cf + x0)
   tol_g2 <- 4 * .Machine$double.eps * abs(ref_val) * amp
   expect_lte(rel_g2, tol_g2)
