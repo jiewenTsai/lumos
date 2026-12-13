@@ -170,7 +170,7 @@ torch_internal_check <- function(test_inherit = TRUE) {
     inherit_res <- tryCatch({
       dt <- torch::torch_float64()
       sub_dist_cls <- R6::R6Class(
-        "jaba_TestSubDist",
+        "lumos_TestSubDist",
         inherit = t_distribution_class(),
         lock_objects = FALSE,
         public = list(
@@ -187,7 +187,7 @@ torch_internal_check <- function(test_inherit = TRUE) {
         )
       )
       sub_msf_cls <- R6::R6Class(
-        "jaba_TestSubMSF",
+        "lumos_TestSubMSF",
         inherit = t_mixture_same_family_class(),
         lock_objects = FALSE,
         active = list(
@@ -228,7 +228,7 @@ torch_internal_check <- function(test_inherit = TRUE) {
 
       # 驗證 lock_objects = TRUE 時繼承 MixtureSameFamily 會觸發環境鎖定錯誤
       locked_cls <- R6::R6Class(
-        "jaba_TestLockedMSF",
+        "lumos_TestLockedMSF",
         inherit = t_mixture_same_family_class(),
         lock_objects = TRUE
       )

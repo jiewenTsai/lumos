@@ -1,0 +1,109 @@
+# 外層函數（0.5.0 從上層套件搬來）。fixtures/outer_old.rds 是搬之前的舊版在同一組問題上的結果
+new_impl <- list(
+  fd_fwd = lumos_fd_hessian_forward, pd_inv = lumos_pd_inverse, bfgs = lumos_bfgs,
+  optimize = lumos_outer_optimize, fd_central = lumos_fd_hessian_central,
+  recentre = lumos_recentre_loop, hess_pd = lumos_hess_pd,
+  exact = function(eval_fn, gr, par, broken) {
+    lumos_exact_hessian(eval_fn, gr, par, label = "jaba_fit",
+      perturb = if (broken) function(H) {
+        H[, 1] <- H[, 1] * 1.01
+        H
+      })
+  })
+
+test_that("outer helpers reproduce the pre-move results exactly", {
+  skip_if_no_torch()
+  old <- readRDS(test_path("fixtures", "outer_old.rds"))
+  # nlminb 在 NaN 的問題上會警告「NA/NaN function evaluation」，新舊都一樣
+  new <- suppressWarnings(outer_run_all(new_impl))
+  for (nm in names(new)) expect_identical(new[[nm]], old[[nm]], label = nm)
+  expect_identical(lumos_mem_budget(123456789), old$mem_override)
+})
+
+test_that("BFGS and the optimiser entry solve the test problems", {
+  probs <- outer_problems()
+  q <- lumos_bfgs(probs$quadratic$par, probs$quadratic$fn, probs$quadratic$gr)
+  expect_equal(q$convergence, 0L)
+  expect_lt(max(abs(q$par - outer_c)), 1e-6)
+  r <- lumos_outer_optimize(probs$rosenbrock$par, probs$rosenbrock$fn, probs$rosenbrock$gr, -Inf, Inf)
+  expect_lt(max(abs(r$par - 1)), 1e-5)
+  # 貼在界上：交給 nlminb
+  b <- lumos_outer_optimize(probs$active_bound$par, probs$active_bound$fn, probs$active_bound$gr,
+    probs$active_bound$lower, probs$active_bound$upper)
+  expect_match(b$optimizer, "^qn\\+nlminb \\(bound is active\\)")
+  expect_equal(b$par[2], -2.5)
+  # 起點是 NaN：BFGS 失敗，交給 nlminb
+  s <- lumos_bfgs(probs$nan_start$par, probs$nan_start$fn, probs$nan_start$gr)
+  expect_equal(s$convergence, 1L)
+  expect_equal(s$message, "non-finite objective at start")
+  n <- suppressWarnings(lumos_outer_optimize(probs$nan_start$par, probs$nan_start$fn, probs$nan_start$gr, -Inf, Inf))
+  expect_match(n$optimizer, "non-finite objective at start", fixed = TRUE)
+})
+
+test_that("pd inverse and the pd test handle non-positive-definite input", {
+  m <- outer_matrices()
+  Hi <- lumos_pd_inverse(m$indefinite)
+  expect_true(all(eigen(Hi, symmetric = TRUE)$values > 0))
+  expect_equal(sort(eigen(Hi, symmetric = TRUE)$values), sort(1 / c(2, 1, 0.5)), tolerance = 1e-12)
+  expect_equal(solve(lumos_pd_inverse(m$pd)), m$pd, tolerance = 1e-12)
+  expect_true(lumos_hess_pd(c(3, 2, 1)))
+  expect_false(lumos_hess_pd(c(1, 1e-11)))
+  expect_false(lumos_hess_pd(c(2, -1)))
+  expect_false(lumos_hess_pd(numeric(0)))
+  expect_false(lumos_hess_pd(c(1, NaN)))
+})
+
+test_that("finite-difference Hessians recover a quadratic", {
+  probs <- outer_problems()
+  g <- probs$quadratic$gr
+  expect_equal(lumos_fd_hessian_forward(g, c(0.2, 0.1, -0.3), g(c(0.2, 0.1, -0.3)), rep(-Inf, 3), rep(Inf, 3)), outer_A, tolerance = 1e-8)
+  expect_equal(lumos_fd_hessian_central(g, c(0.2, 0.1, -0.3)), outer_A, tolerance = 1e-8)
+})
+
+test_that("recentre loop settles or stops at the round limit", {
+  cs <- outer_recentre_case(0.3)
+  o <- lumos_recentre_loop(cs$opt, cs$refresh, cs$reoptimize, rounds = 50)
+  expect_true(o$recentre$settled)
+  expect_lt(max(abs(o$par - c(1, -1))), 1e-4)
+  cs2 <- outer_recentre_case(0.3)
+  o2 <- lumos_recentre_loop(cs2$opt, cs2$refresh, cs2$reoptimize, rounds = 2)
+  expect_false(o2$recentre$settled)
+  expect_equal(o2$recentre$rounds, 2L)
+  expect_gt(o$recentre$rounds, 2L)
+})
+
+test_that("exact Hessian matches a known Hessian and refuses a broken one", {
+  skip_if_no_torch()
+  H <- lumos_exact_hessian(outer_exact_eval, outer_exact_gr, outer_exact_par)
+  expect_lt(max(abs(H - outer_exact_H(outer_exact_par))), 1e-10)
+  expect_message(
+    Hb <- lumos_exact_hessian(outer_exact_eval, outer_exact_gr, outer_exact_par, label = "lab",
+      perturb = function(H) {
+        H[, 1] <- H[, 1] * 1.01
+        H
+      }),
+    "^lab: exact Hessian not usable \\(H v differs")
+  expect_null(Hb)
+})
+
+test_that("local threads are set for the caller and restored on exit", {
+  skip_if_no_torch()
+  old <- torch::torch_get_num_threads()
+  target <- if (old == 1L) 2L else 1L
+  inner <- NA_integer_
+  f <- function() {
+    lumos_local_threads(target)
+    inner <<- torch::torch_get_num_threads()
+  }
+  f()
+  expect_equal(inner, target)
+  expect_equal(torch::torch_get_num_threads(), old)
+  expect_null(lumos_local_threads(NULL))
+})
+
+test_that("old jaba_* posterior names are deprecated aliases", {
+  skip_if_no_torch()
+  expect_warning(ln <- jaba_laplace_normal(loc = c(0, 1), scale = c(1, 2)), "lumos_laplace_normal")
+  ref <- lumos_laplace_normal(loc = c(0, 1), scale = c(1, 2))
+  expect_identical(torch::as_array(ln$log_prob(c(0.5, 0.5))), torch::as_array(ref$log_prob(c(0.5, 0.5))))
+})
