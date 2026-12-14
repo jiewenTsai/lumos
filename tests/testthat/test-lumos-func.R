@@ -224,3 +224,109 @@ test_that("has_aux, vector argnums, and vmap chunk_size work accurately", {
   expect_lt(maxabs(chk_p$g, ref_p$g), 1e-12)
   expect_lt(maxabs(chk_p$v, ref_p$v), 1e-12)
 })
+
+test_that("3rd-order tensor, 2PL cross-Hessian, bijector Jacobians, and linalg inside vmap", {
+  skip_if_no_ad()
+  # 1) 3rd-order derivative tensor via jacfwd(hessian(f))
+  set.seed(101)
+  A3 <- f64(matrix(rnorm(6), 2, 3))
+  x3 <- f64(c(0.2, -0.5, 0.7))
+  f_t3 <- function(x) torch::torch_tanh(torch::torch_matmul(A3, x))$sum()
+  T3 <- lumos_jacfwd(lumos_hessian(f_t3))(x3)
+  expect_equal(T3$shape, c(3L, 3L, 3L))
+  t3 <- torch::torch_tanh(torch::torch_matmul(A3, x3))
+  d3 <- -2 * (1 - t3^2) * (1 - 3 * t3^2)
+  T3_ref <- torch::torch_einsum("m,mi,mj,mk->ijk", list(d3, A3, A3, A3))
+  expect_lt(maxabs(T3, T3_ref), 1e-11)
+
+  # 2) 2PL IRT cross-Hessian d^2 ell / (d u d theta) via vector argnums
+  set.seed(102)
+  N <- 30L; J <- 6L
+  Y <- f64(matrix(rbinom(N * J, 1, 0.5), N, J))
+  u0 <- f64(rnorm(N, sd = 0.5))
+  a0 <- f64(runif(J, 0.5, 1.8))
+  b0 <- f64(rnorm(J, sd = 0.5))
+  ell <- function(u, a, b) {
+    eta <- u$unsqueeze(2) * a$unsqueeze(1) - b$unsqueeze(1)
+    (Y * eta - torch::nnf_softplus(eta))$sum() - (u^2)$sum() * 0.5
+  }
+  g_u <- lumos_grad(ell, argnums = 1L)
+  H_cross <- lumos_jacrev(g_u, argnums = c(2L, 3L))(u0, a0, b0)
+  expect_equal(H_cross[[1L]]$shape, c(N, J))
+  expect_equal(H_cross[[2L]]$shape, c(N, J))
+  eps <- 1e-6
+  da <- torch::torch_zeros_like(a0); da[1] <- eps
+  fd_a1 <- (g_u(u0, a0 + da, b0) - g_u(u0, a0 - da, b0)) / (2 * eps)
+  expect_lt(maxabs(H_cross[[1L]][, 1], fd_a1), 1e-7)
+
+  # 3) Bijector log-abs-det Jacobians match t_slogdet(lumos_jacrev)
+  z4 <- f64(c(-0.8, 0.3, 1.1, -0.2))
+  for (bij in list(lumos_bijector_pos, lumos_bijector_unit, lumos_bijector_ordered)) {
+    out <- bij(z4)
+    J_b <- lumos_jacrev(function(z) bij(z)$x)(z4)
+    expect_lt(abs(as.numeric(t_slogdet(J_b)[[2L]]) - as.numeric(out$jac)), 1e-11)
+  }
+  out_s <- lumos_bijector_simplex(z4)
+  J_s <- lumos_jacrev(function(z) lumos_bijector_simplex(z)$x[1:4])(z4)
+  expect_lt(abs(as.numeric(t_slogdet(J_s)[[2L]]) - as.numeric(out_s$jac)), 1e-11)
+
+  # 4) New linalg wrappers inside lumos_vmap + lumos_grad
+  set.seed(105)
+  B <- 4L; d <- 3L
+  M <- f64(array(rnorm(B * d * d), c(B, d, d)))
+  Am <- torch::torch_matmul(M, M$transpose(2, 3)) + torch::torch_eye(d, dtype = torch::torch_float64())$unsqueeze(1) * 0.5
+  rhs <- f64(array(rnorm(B * d * 2), c(B, d, 2)))
+  fn_la <- function(Ai, bi) {
+    L <- t_cholesky_ex(Ai)[[1L]]
+    x <- t_solve_triangular(L, bi, upper = FALSE)
+    (x^2)$sum() + t_slogdet(Ai)[[2L]] + t_eigvalsh(Ai)$sum()
+  }
+  grads <- lumos_vmap(lumos_grad(fn_la, argnums = 1L), in_dims = c(1L, 1L))(Am, rhs)
+  expect_equal(grads$shape, c(B, d, d))
+  expect_true(all(is.finite(as.numeric(grads))))
+})
+
+test_that("vmap randomness, nested 2D vmap, chunk_size edge cases, d=1 unit_hessian, and nested error cleanup", {
+  skip_if_no_ad()
+  set.seed(106)
+  X4 <- f64(matrix(rnorm(12), 4, 3))
+
+  # randomness modes
+  expect_error(lumos_vmap(function(x) x + torch::torch_randn_like(x), randomness = "error")(X4))
+  r_same <- lumos_vmap(function(x) torch::torch_randn_like(x), randomness = "same")(X4)
+  expect_equal(maxabs(r_same[1, ], r_same[2, ]), 0)
+  r_diff <- lumos_vmap(function(x) torch::torch_randn_like(x), randomness = "different")(X4)
+  expect_gt(maxabs(r_diff[1, ], r_diff[2, ]), 1e-6)
+
+  # nested 2D vmap
+  P <- f64(matrix(rnorm(6), 3, 2))
+  Q <- f64(matrix(rnorm(8), 4, 2))
+  dist2 <- lumos_vmap(function(p) lumos_vmap(function(q) ((p - q)^2)$sum())(Q))(P)
+  expect_equal(dist2$shape, c(3L, 4L))
+  expect_lt(maxabs(dist2, ((P$unsqueeze(2) - Q$unsqueeze(1))^2)$sum(3)), 1e-12)
+
+  # chunk_size = 1 and chunk_size > B, plus vmap(grad(..., has_aux = TRUE))
+  g_ref <- lumos_vmap(lumos_grad(function(x) (x^2)$sum()))(X4)
+  expect_lt(maxabs(lumos_vmap(lumos_grad(function(x) (x^2)$sum()), chunk_size = 1L)(X4), g_ref), 1e-14)
+  expect_lt(maxabs(lumos_vmap(lumos_grad(function(x) (x^2)$sum()), chunk_size = 99L)(X4), g_ref), 1e-14)
+  r_va <- lumos_vmap(lumos_grad(function(x) list((x^3)$sum(), (x^2)$sum()), has_aux = TRUE))(X4)
+  expect_lt(maxabs(r_va$grad, 3 * X4^2), 1e-12)
+  expect_lt(maxabs(r_va$aux, (X4^2)$sum(2)), 1e-12)
+
+  # unit_hessian with d = 1 and N = 1
+  X1 <- f64(matrix(c(-1.0, 0.0, 1.0, 2.0), 4, 1))
+  H1 <- lumos_unit_hessian(function(X) torch::nnf_softplus(X)$sum())(X1)
+  expect_equal(H1$shape, c(4L, 1L, 1L))
+  expect_lt(maxabs(H1$squeeze(3), torch::torch_sigmoid(X1) * (1 - torch::torch_sigmoid(X1))), 1e-12)
+  H11 <- lumos_unit_hessian(function(X) (X^4)$sum())(f64(matrix(0.5, 1, 1)))
+  expect_equal(H11$shape, c(1L, 1L, 1L))
+  expect_lt(abs(as.numeric(H11) - 3.0), 1e-12)
+
+  # Error inside nested vmap(jvp(grad(...))) leaves depth and jvp_nesting clean
+  expect_error(
+    lumos_vmap(function(v) lumos_jvp(lumos_grad(function(z) stop("nested boom")), f64(c(0.1, 0.2)), v)$jvp)(f64(diag(2))),
+    "nested boom"
+  )
+  expect_equal(.Call(lumos:::C_lumos_depth), 0L)
+  expect_equal(lumos:::.lumos_state$jvp_nesting, 0L)
+})

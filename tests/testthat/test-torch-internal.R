@@ -296,3 +296,94 @@ test_that("new linalg wrappers (cholesky_ex, solve_triangular, slogdet, eigh, ei
   recon <- eg_t[[2L]]$matmul(torch::torch_diag(eg_t[[1L]]))$matmul(eg_t[[2L]]$t())
   expect_lt(max(abs(as.matrix(recon) - a_spd)), 1e-12)
 })
+
+test_that("new special and linalg wrappers handle edge cases, batched mixed PD/non-PD, and autograd", {
+  skip_if_no_torch()
+  old_th <- torch::torch_get_num_threads()
+  torch::torch_set_num_threads(1L)
+  on.exit(torch::torch_set_num_threads(old_th), add = TRUE)
+
+  dt <- torch::torch_float64()
+  f64 <- function(v) torch::torch_tensor(v, dtype = dt)$clone()
+
+  # Edge cases at 0 and 1e-300 + autograd for t_xlogy, t_entr, t_gammainc
+  x0 <- f64(c(0, 1e-300, 1e-10, 1, 1e6))
+  expect_true(all(is.finite(as.numeric(t_xlogy(x0, x0)))))
+  expect_equal(as.numeric(t_xlogy(x0, x0)[1L]), 0)
+  expect_true(all(is.finite(as.numeric(t_entr(x0)))))
+  expect_equal(as.numeric(t_entr(x0)[1L]), 0)
+
+  a_wide <- c(0.05, 0.5, 1.0, 10.0, 50.0)
+  x_wide <- c(1e-4, 0.2, 1.0, 12.0, 65.0)
+  xt <- torch::torch_tensor(x_wide, dtype = dt, requires_grad = TRUE)
+  g_gi <- torch::autograd_grad(t_gammainc(f64(a_wide), xt)$sum(), xt)[[1L]]
+  expect_lt(max(abs(as.numeric(g_gi) - stats::dgamma(x_wide, shape = a_wide))), 1e-11)
+
+  # Batched [6, 4, 4] t_cholesky_ex with mixed PD / non-PD slices + left=FALSE solve_triangular
+  set.seed(2026)
+  B <- 6L; d <- 4L
+  A_arr <- array(0, c(B, d, d))
+  for (b in seq_len(B)) {
+    m <- matrix(stats::rnorm(d * d), d, d)
+    A_arr[b, , ] <- crossprod(m) + diag(d) * 0.5
+  }
+  A_arr[2, 1, 1] <- -2.0
+  A_arr[5, , ] <- -A_arr[5, , ]
+  ch <- t_cholesky_ex(f64(A_arr))
+  expect_identical(as.integer(ch[[2L]]) > 0L, c(FALSE, TRUE, FALSE, FALSE, TRUE, FALSE))
+
+  A_t <- torch::torch_tensor(A_arr[c(1, 3, 4, 6), , ], dtype = dt, requires_grad = TRUE)
+  L_t <- t_cholesky_ex(A_t)[[1L]]
+  rhs_r <- f64(array(stats::rnorm(4 * 2 * d), c(4, 2, d)))
+  sol_r <- t_solve_triangular(L_t, rhs_r, upper = FALSE, left = FALSE)
+  expect_lt(as.numeric((torch::torch_matmul(sol_r, L_t) - rhs_r)$abs()$max()), 1e-12)
+  g_A <- torch::autograd_grad((sol_r$sum() + t_slogdet(A_t)[[2L]]$sum() + t_eigh(A_t)[[1L]]$sum()), A_t)[[1L]]
+  expect_true(all(is.finite(as.numeric(g_A))))
+})
+
+test_that("special, linalg, and solver primitives preserve CUDA float64 device and accuracy", {
+  skip_if_no_torch()
+  skip_if_not(torch::cuda_is_available(), "CUDA GPU not available")
+
+  dev <- torch::torch_device("cuda")
+  dt <- torch::torch_float64()
+  f64g <- function(v) torch::torch_tensor(v, dtype = dt, device = dev)
+
+  # Special functions on CUDA float64
+  xv <- c(0, 1e-300, 0.5, 2.0)
+  yv <- c(0, 1e-300, 1.5, 4.0)
+  ox <- t_xlogy(f64g(xv), f64g(yv))
+  oe <- t_entr(f64g(xv))
+  expect_identical(ox$device$type, "cuda")
+  expect_true(ox$dtype == dt)
+  expect_lt(max(abs(as.numeric(ox$to(device = "cpu")) - ifelse(xv == 0, 0, xv * log(yv)))), 1e-13)
+  expect_lt(max(abs(as.numeric(oe$to(device = "cpu")) - ifelse(xv == 0, 0, -xv * log(xv)))), 1e-13)
+
+  av <- c(0.5, 1.0, 5.0, 20.0)
+  qv <- c(0.1, 1.0, 6.0, 25.0)
+  gi <- t_gammainc(f64g(av), f64g(qv))
+  gic <- t_gammaincc(f64g(av), f64g(qv))
+  expect_identical(gi$device$type, "cuda")
+  expect_lt(max(abs(as.numeric(gi$to(device = "cpu")) - stats::pgamma(qv, shape = av))), 1e-12)
+  expect_lt(max(abs(as.numeric(gic$to(device = "cpu")) - stats::pgamma(qv, shape = av, lower.tail = FALSE))), 1e-12)
+
+  # Batched linalg on CUDA float64 with autograd
+  set.seed(2026)
+  B <- 4L; d <- 4L
+  A_arr <- array(0, c(B, d, d))
+  for (b in seq_len(B)) {
+    m <- matrix(stats::rnorm(d * d), d, d)
+    A_arr[b, , ] <- crossprod(m) + diag(d) * 0.6
+  }
+  A_g <- torch::torch_tensor(A_arr, dtype = dt, device = dev, requires_grad = TRUE)
+  L_g <- t_cholesky_ex(A_g)[[1L]]
+  rhs_g <- f64g(array(stats::rnorm(B * d * 2), c(B, d, 2)))
+  sol_g <- t_solve_triangular(L_g, rhs_g, upper = FALSE)
+  expect_identical(sol_g$device$type, "cuda")
+  expect_lt(as.numeric((torch::torch_matmul(L_g, sol_g) - rhs_g)$abs()$max()$to(device = "cpu")), 1e-12)
+  sd_g <- t_slogdet(A_g)
+  ev_g <- t_eigvalsh(A_g)
+  g_A <- torch::autograd_grad((sol_g$sum() + sd_g[[2L]]$sum() + ev_g$sum()), A_g)[[1L]]
+  expect_identical(g_A$device$type, "cuda")
+  expect_true(all(is.finite(as.numeric(g_A$to(device = "cpu")))))
+})
