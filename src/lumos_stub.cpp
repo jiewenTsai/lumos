@@ -22,6 +22,8 @@ SEXP lumos_pop() { return lumos_unavailable(); }
 SEXP lumos_depth() { return lumos_unavailable(); }
 SEXP lumos_wrap(SEXP, SEXP) { return lumos_unavailable(); }
 SEXP lumos_unwrap(SEXP, SEXP) { return lumos_unavailable(); }
+SEXP lumos_make_dual(SEXP, SEXP, SEXP) { return lumos_unavailable(); }
+SEXP lumos_unpack_dual(SEXP, SEXP) { return lumos_unavailable(); }
 SEXP lumos_autograd_grad(SEXP, SEXP, SEXP, SEXP, SEXP) { return lumos_unavailable(); }
 SEXP lumos_add_batch_dim(SEXP, SEXP, SEXP) { return lumos_unavailable(); }
 SEXP lumos_remove_batch_dim(SEXP, SEXP, SEXP, SEXP) { return lumos_unavailable(); }
@@ -36,6 +38,8 @@ static const R_CallMethodDef call_methods[] = {
     {"lumos_depth", (DL_FUNC)&lumos_depth, 0},
     {"lumos_wrap", (DL_FUNC)&lumos_wrap, 2},
     {"lumos_unwrap", (DL_FUNC)&lumos_unwrap, 2},
+    {"lumos_make_dual", (DL_FUNC)&lumos_make_dual, 3},
+    {"lumos_unpack_dual", (DL_FUNC)&lumos_unpack_dual, 2},
     {"lumos_autograd_grad", (DL_FUNC)&lumos_autograd_grad, 5},
     {"lumos_torch_build", (DL_FUNC)&lumos_torch_build, 0},
     {"lumos_add_batch_dim", (DL_FUNC)&lumos_add_batch_dim, 3},

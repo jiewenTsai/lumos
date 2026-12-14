@@ -20,6 +20,8 @@ void* core_add_batch_dim(void* t, int64_t bdim, int64_t level);
 void* core_remove_batch_dim(void* t, int64_t level, int64_t batch_size, int64_t out_dim);
 void* core_wrap(void* t, int64_t level);
 void* core_unwrap(void* t, int64_t level);
+void* core_make_dual(void* primal, void* tangent, int64_t fwad_level);
+std::vector<void*> core_unpack_dual(void* dual, int64_t fwad_level);
 std::vector<void*> core_grad(const std::vector<void*>& outs, const std::vector<void*>& ins,
                              const std::vector<void*>& gos, bool retain_graph, bool create_graph);
 
@@ -90,8 +92,29 @@ SEXP lumos_unwrap(SEXP x, SEXP level) {
   LUMOS_BEGIN std::vector<XPtrTorchTensor> k; r = core_unwrap(raw(x, k), (int64_t)Rf_asInteger(level)); LUMOS_END
   return XPtrTorchTensor(r);
 }
+SEXP lumos_make_dual(SEXP primal, SEXP tangent, SEXP fwad_level) {
+  void* r = nullptr;
+  LUMOS_BEGIN std::vector<XPtrTorchTensor> k;
+  r = core_make_dual(raw(primal, k), raw(tangent, k), (int64_t)Rf_asInteger(fwad_level)); LUMOS_END
+  return XPtrTorchTensor(r);
+}
+SEXP lumos_unpack_dual(SEXP dual, SEXP fwad_level) {
+  std::vector<void*> res;
+  LUMOS_BEGIN std::vector<XPtrTorchTensor> k;
+  res = core_unpack_dual(raw(dual, k), (int64_t)Rf_asInteger(fwad_level)); LUMOS_END
+  SEXP out = PROTECT(Rf_allocVector(VECSXP, 2));
+  SET_VECTOR_ELT(out, 0, XPtrTorchTensor(res[0]));
+  SET_VECTOR_ELT(out, 1, XPtrTorchTensor(res[1]));
+  UNPROTECT(1);
+  return out;
+}
 // outputs, inputs: lists of tensors; grad_outputs: list (NULL entries allowed) or NULL
 SEXP lumos_autograd_grad(SEXP outputs, SEXP inputs, SEXP grad_outputs, SEXP retain_graph, SEXP create_graph) {
+  if (TYPEOF(outputs) != VECSXP) Rf_error("lumos: `outputs` must be a list of tensors");
+  if (TYPEOF(inputs) != VECSXP) Rf_error("lumos: `inputs` must be a list of tensors");
+  if (!Rf_isNull(grad_outputs) && TYPEOF(grad_outputs) != VECSXP) {
+    Rf_error("lumos: `grad_outputs` must be NULL or a list of tensors");
+  }
   std::vector<void*> res;
   LUMOS_BEGIN
   std::vector<XPtrTorchTensor> k;
@@ -142,6 +165,8 @@ static const R_CallMethodDef call_methods[] = {
     {"lumos_depth", (DL_FUNC)&lumos_depth, 0},
     {"lumos_wrap", (DL_FUNC)&lumos_wrap, 2},
     {"lumos_unwrap", (DL_FUNC)&lumos_unwrap, 2},
+    {"lumos_make_dual", (DL_FUNC)&lumos_make_dual, 3},
+    {"lumos_unpack_dual", (DL_FUNC)&lumos_unpack_dual, 2},
     {"lumos_autograd_grad", (DL_FUNC)&lumos_autograd_grad, 5},
     {"lumos_torch_build", (DL_FUNC)&lumos_torch_build, 0},
     {"lumos_add_batch_dim", (DL_FUNC)&lumos_add_batch_dim, 3},

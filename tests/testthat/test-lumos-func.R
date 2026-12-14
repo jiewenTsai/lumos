@@ -112,3 +112,68 @@ test_that("levels are closed after an error", {
   expect_equal(.Call(lumos:::C_lumos_depth), 0L)
   expect_lt(maxabs(lumos_grad(f)(x0), g_true(x0)), 1e-12)
 })
+
+test_that("constant outputs and linear Hessians return exact zeros instead of crashing", {
+  skip_if_no_ad()
+  c0 <- f64(3.5)
+  c_vec <- f64(c(1.0, 2.0, 3.0))
+  a_lin <- f64(c(2.0, -1.0, 0.5, 4.0))
+  v <- f64(c(1, 0, -1, 2))
+  z4 <- torch::torch_zeros(4L, dtype = torch::torch_float64())
+  z44 <- torch::torch_zeros(c(4L, 4L), dtype = torch::torch_float64())
+
+  expect_lt(maxabs(lumos_grad(function(x) c0)(x0), z4), 1e-14)
+  expect_lt(maxabs(lumos_jvp(function(x) c_vec, x0, v)$jvp, torch::torch_zeros(3L, dtype = torch::torch_float64())), 1e-14)
+  expect_lt(maxabs(lumos_vjp(function(x) c_vec, x0)$vjp_fn(f64(c(1, 1, 1))), z4), 1e-14)
+  expect_lt(maxabs(lumos_jacfwd(function(x) c_vec)(x0), torch::torch_zeros(c(3L, 4L), dtype = torch::torch_float64())), 1e-14)
+  expect_lt(maxabs(lumos_jacrev(function(x) c_vec)(x0), torch::torch_zeros(c(3L, 4L), dtype = torch::torch_float64())), 1e-14)
+  expect_lt(maxabs(lumos_hessian(function(x) (a_lin * x)$sum())(x0), z44), 1e-14)
+})
+
+test_that("nested forward-mode AD (jvp of jvp and jacfwd of jacfwd) matches closed form", {
+  skip_if_no_ad()
+  v1 <- f64(c(1, -0.5, 0.25, 2))
+  v2 <- f64(c(-0.3, 1.2, 0.7, -1))
+  # d/dt2 (d/dt1 f(x + t1 v1 + t2 v2)) = v2^T H(x) v1
+  dd <- lumos_jvp(function(z) lumos_jvp(f, z, v1)$jvp, x0, v2)$jvp
+  ref_dd <- (v2 * torch::torch_matmul(H_true(x0), v1))$sum()
+  expect_lt(abs(as.numeric(dd) - as.numeric(ref_dd)), 1e-11)
+
+  # jacfwd(jacfwd(f)) == H_true(x0)
+  H_ff <- lumos_jacfwd(lumos_jacfwd(f))(x0)
+  expect_lt(maxabs(H_ff, H_true(x0)), 1e-11)
+})
+
+test_that("negative dims, NULL in_dims, multi-output jvp/vmap, 1D unit_jacobian, and with_no_grad unit_hessian", {
+  skip_if_no_ad()
+  M <- f64(matrix(c(1, 2, 3, 4), 2))
+  Z <- f64(matrix(1:6, 3, 2))
+  # Negative in_dims and NULL unbatched dim
+  g_neg <- lumos_vmap(function(z, M) torch::torch_matmul(M, z), in_dims = list(-2L, NULL), out_dims = -1L)
+  out_neg <- g_neg(Z, M)
+  expect_equal(out_neg$shape, c(2L, 3L))
+  expect_lt(maxabs(out_neg, torch::torch_matmul(M, Z$t())), 1e-12)
+
+  # in_dims length mismatch errors cleanly
+  expect_error(lumos_vmap(function(a, b) a + b, in_dims = c(1L, 1L, 1L))(Z, Z), "length")
+
+  # Multi-output jvp
+  v <- f64(c(1, 0, -1, 2))
+  r_multi <- lumos_jvp(function(x) list(a = F(x), b = (x^2)$sum()), x0, v)
+  expect_lt(maxabs(r_multi$jvp$a, torch::torch_matmul(J_true(x0), v)), 1e-12)
+  expect_lt(abs(as.numeric(r_multi$jvp$b) - as.numeric((2 * x0 * v)$sum())), 1e-12)
+
+  # 1D output [N] for lumos_unit_jacobian
+  fn1d <- function(X) (X^2)$sum(2)
+  J1d <- lumos_unit_jacobian(fn1d)(X)
+  expect_equal(J1d$shape, c(5L, 4L))
+  expect_lt(maxabs(J1d, 2 * X), 1e-12)
+
+  # lumos_unit_hessian inside with_no_grad
+  fsum_q <- function(X) (X^3)$sum()
+  H_ng <- torch::with_no_grad({
+    lumos_unit_hessian(fsum_q)(X)
+  })
+  expect_equal(H_ng$shape, c(5L, 4L, 4L))
+  expect_lt(maxabs(H_ng[, 1, 1], 6 * X[, 1]), 1e-12)
+})

@@ -57,7 +57,7 @@ lumos_torch_build <- function() {
 
 .torch_build_now <- function() {
   f <- file.path(system.file(package = "torch"), "build-version")
-  if (file.exists(f)) readLines(f, warn = FALSE)[1] else NA_character_
+  if (file.exists(f)) trimws(readLines(f, warn = FALSE)[1]) else NA_character_
 }
 
 #' @rdname lumos-func
@@ -104,7 +104,17 @@ lumos_with_vmap <- function(batch_size, f, randomness = c("error", "same", "diff
   .with_level(.LUMOS_VMAP, f, batch = batch_size, randomness = r)
 }
 
-.wrap <- function(x, lv) if (inherits(x, "torch_tensor")) .Call(C_lumos_wrap, x, as.integer(lv)) else x
+.dim0 <- function(d) {
+  d <- as.integer(d)
+  if (is.na(d) || d == 0L) stop("lumos: dimension must be a non-zero integer (1-based or negative)", call. = FALSE)
+  if (d > 0L) d - 1L else d
+}
+
+.wrap <- function(x, lv) {
+  if (inherits(x, "torch_tensor")) .Call(C_lumos_wrap, x, as.integer(lv))
+  else if (is.list(x)) lapply(x, .wrap, lv = lv)
+  else x
+}
 .unwrap <- function(x, lv) {
   if (inherits(x, "torch_tensor")) .Call(C_lumos_unwrap, x, as.integer(lv))
   else if (is.list(x)) lapply(x, .unwrap, lv = lv)
@@ -137,6 +147,9 @@ lumos_grad_and_value <- function(f, argnums = 1L) {
   function(...) {
     args <- list(...)
     a <- .argnum(argnums, length(args))
+    if (!inherits(args[[a]], "torch_tensor")) {
+      stop("lumos: argument selected by `argnums` must be a torch_tensor", call. = FALSE)
+    }
     .with_level(.LUMOS_GRAD, function(lv) {
       torch::with_enable_grad({
         args <- lapply(args, .wrap, lv = lv)
@@ -168,17 +181,33 @@ lumos_vjp <- function(f, ...) {
       args <- lapply(args, .wrap, lv = lv)
       for (k in seq_along(args)) if (inherits(args[[k]], "torch_tensor")) args[[k]]$requires_grad_(TRUE)
       y <- do.call(f, args)
-      list(y_w = y, args_w = args, value = .unwrap(y, lv))
+      list(y_w = y, args_w = args, value = .unwrap(y, lv), lv = lv)
     })
   })
   is_t <- vapply(st$args_w, inherits, logical(1), what = "torch_tensor")
   list(value = st$value, vjp_fn = function(cotangent) {
     g <- .autograd_grad(st$y_w, st$args_w[is_t], cotangent, retain_graph = TRUE, create_graph = TRUE)
+    g <- lapply(g, .unwrap, lv = st$lv)
     if (length(g) == 1L) g[[1]] else g
   })
 }
 
 # ---- forward mode ----
+
+.unpack_dual_tree <- function(y, dl, lv) {
+  if (inherits(y, "torch_tensor")) {
+    u <- .Call(C_lumos_unpack_dual, y, as.integer(dl))
+    list(value = .unwrap(u[[1]], lv), jvp = .unwrap(u[[2]], lv))
+  } else if (is.list(y)) {
+    parts <- lapply(y, .unpack_dual_tree, dl = dl, lv = lv)
+    list(
+      value = lapply(parts, `[[`, "value"),
+      jvp = lapply(parts, `[[`, "jvp")
+    )
+  } else {
+    list(value = y, jvp = NULL)
+  }
+}
 
 #' @rdname lumos-func
 #' @export
@@ -198,11 +227,13 @@ lumos_jvp <- function(f, primals, tangents) {
       dl <- as.integer(.Call(C_lumos_fwad_enter))
       on.exit(.Call(C_lumos_fwad_exit, dl), add = TRUE)
     }
-    tns <- asNamespace("torch")
-    duals <- Map(function(p, t) tns$torch__make_dual(p, t, dl), primals, tangents)
+    duals <- Map(function(p, t) {
+      pw <- .wrap(p, lv)
+      tw <- .wrap(t, lv)
+      .Call(C_lumos_make_dual, pw, tw, as.integer(dl))
+    }, primals, tangents)
     y <- do.call(f, duals)
-    u <- tns$torch__unpack_dual(y, dl)
-    list(value = .unwrap(u[[1]], lv), jvp = .unwrap(u[[2]], lv))
+    .unpack_dual_tree(y, dl, lv)
   })
 }
 
@@ -212,26 +243,49 @@ lumos_hvp <- function(f, x, v) lumos_jvp(lumos_grad(f), x, v)$jvp
 
 # ---- vmap ----
 
+.normalize_dims <- function(dims, n, name) {
+  if (is.list(dims)) {
+    if (length(dims) == 1L) dims <- rep(dims, n)
+    if (length(dims) != n) stop(sprintf("lumos: `%s` must have length 1 or %d", name, n), call. = FALSE)
+    return(vapply(dims, function(d) if (is.null(d) || is.na(d)) NA_integer_ else as.integer(d), integer(1)))
+  }
+  if (length(dims) == 1L) return(rep(as.integer(dims), n))
+  if (length(dims) != n) stop(sprintf("lumos: `%s` must have length 1 or %d", name, n), call. = FALSE)
+  as.integer(dims)
+}
+
 #' @rdname lumos-func
 #' @export
 lumos_vmap <- function(f, in_dims = 1L, out_dims = 1L, randomness = c("error", "same", "different")) {
   randomness <- match.arg(randomness)
   function(...) {
     args <- list(...)
-    dims <- rep_len(in_dims, length(args))
+    dims <- .normalize_dims(in_dims, length(args), "in_dims")
     bat <- which(!is.na(dims))
     if (length(bat) == 0L) stop("lumos: lumos_vmap() needs at least one batched argument", call. = FALSE)
+    for (j in bat) {
+      if (!inherits(args[[j]], "torch_tensor")) {
+        stop(sprintf("lumos: lumos_vmap() batched argument %d must be a torch_tensor", j), call. = FALSE)
+      }
+    }
     B <- unique(vapply(bat, \(j) args[[j]]$size(dims[j]), numeric(1)))
     if (length(B) != 1L) stop("lumos: lumos_vmap() batched arguments differ in batch size", call. = FALSE)
     lumos_with_vmap(B, function(lv) {
-      for (j in bat) args[[j]] <- .add_bdim(args[[j]], dims[j] - 1L, lv)
+      for (j in bat) args[[j]] <- .add_bdim(args[[j]], .dim0(dims[j]), lv)
       out <- do.call(f, args)
-      unb <- function(o) {
-        if (inherits(o, "torch_tensor")) .rm_bdim(o, lv, B, out_dims - 1L)
-        else if (is.list(o)) lapply(o, unb)
-        else o
+      unb <- function(o, od) {
+        if (inherits(o, "torch_tensor")) {
+          if (is.null(od) || is.na(od)) o else .rm_bdim(o, lv, B, .dim0(od))
+        } else if (is.list(o)) {
+          ods <- if (length(od) == 1L && !is.list(od)) rep(list(od), length(o))
+                 else if (length(od) == length(o)) as.list(od)
+                 else stop("lumos: `out_dims` must have length 1 or match the output list length", call. = FALSE)
+          Map(unb, o, ods)
+        } else {
+          o
+        }
       }
-      unb(out)
+      unb(out, out_dims)
     }, randomness = randomness)
   }
 }
@@ -284,12 +338,14 @@ lumos_unit_hessian <- function(fsum, create_graph = FALSE) {
   function(X) {
     if (X$dim() != 2L) stop("lumos: lumos_unit_hessian() needs X of shape [N, d]", call. = FALSE)
     N <- X$size(1); d <- X$size(2)
-    Xr <- if (X$requires_grad) X else X$detach()$requires_grad_(TRUE)
-    g <- .autograd_grad(fsum(Xr), Xr, create_graph = TRUE)[[1]]
-    E <- torch::torch_eye(d, dtype = X$dtype, device = X$device)$unsqueeze(2)$expand(c(d, N, d))$contiguous()
-    lumos_with_vmap(d, function(lv) {
-      h <- .autograd_grad(g, Xr, .add_bdim(E, 0L, lv), retain_graph = TRUE, create_graph = create_graph)[[1]]
-      .rm_bdim(h, lv, d, 2L)                             # [N, d, d]
+    torch::with_enable_grad({
+      Xr <- if (X$requires_grad) X else X$detach()$requires_grad_(TRUE)
+      g <- .autograd_grad(fsum(Xr), Xr, create_graph = TRUE)[[1]]
+      E <- torch::torch_eye(d, dtype = X$dtype, device = X$device)$unsqueeze(2)$expand(c(d, N, d))$contiguous()
+      lumos_with_vmap(d, function(lv) {
+        h <- .autograd_grad(g, Xr, .add_bdim(E, 0L, lv), retain_graph = create_graph, create_graph = create_graph)[[1]]
+        .rm_bdim(h, lv, d, 2L)                             # [N, d, d]
+      })
     })
   }
 }
@@ -301,6 +357,6 @@ lumos_unit_jacobian <- function(fn) {
     if (X$dim() != 2L) stop("lumos: lumos_unit_jacobian() needs X of shape [N, d]", call. = FALSE)
     N <- X$size(1); d <- X$size(2)
     E <- torch::torch_eye(d, dtype = X$dtype, device = X$device)$unsqueeze(2)$expand(c(d, N, d))$contiguous()
-    lumos_vmap(function(t) lumos_jvp(fn, X, t)$jvp, out_dims = 3L)(E)   # [N, m, d]
+    lumos_vmap(function(t) lumos_jvp(fn, X, t)$jvp, out_dims = -1L)(E)   # [N, ..., d]
   }
 }
