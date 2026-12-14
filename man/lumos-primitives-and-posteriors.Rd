@@ -1,13 +1,4 @@
 \name{lumos-primitives-and-posteriors}
-\alias{jaba_dpost}
-\alias{jaba_laplace_normal}
-\alias{jaba_latent_marginal}
-\alias{jaba_outer_marginal}
-\alias{jaba_posterior}
-\alias{jaba_ppost}
-\alias{jaba_qpost}
-\alias{jaba_rpost}
-\alias{jaba_signed_mixture}
 \alias{post_as_f64}
 \alias{post_cat_sample}
 \alias{post_ensure_f64}
@@ -52,6 +43,6 @@
 \alias{torch_internal_fn}
 \title{Float64 Scientific Primitives, Guarded Log-Densities, and R6 Posteriors}
 \description{
-Strict float64/int64 special functions, numerically guarded log-densities, and differentiable R6 posterior objects (\code{lumos_laplace_normal}, \code{lumos_signed_mixture}, \code{lumos_latent_marginal}, \code{lumos_outer_marginal}, \code{lumos_posterior}) with backward-compatible \code{jaba_*} aliases.
+Strict float64/int64 special functions, numerically guarded log-densities, and differentiable R6 posterior objects (\code{lumos_laplace_normal}, \code{lumos_signed_mixture}, \code{lumos_latent_marginal}, \code{lumos_outer_marginal}, \code{lumos_posterior}). The old \code{jaba_*} names are deprecated (see \link{lumos-deprecated}).
 }
 \keyword{internal}

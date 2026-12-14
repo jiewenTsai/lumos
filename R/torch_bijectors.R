@@ -128,7 +128,7 @@ lumos_bijector_pd <- function(th, p, lt_idx = NULL, dg_idx = NULL) {
   )
 }
 
-# Backward-compatible aliases for jaba.torch
+# Backward-compatible aliases (older t_* names, still used by callers)
 t_simplex_constrain <- lumos_bijector_simplex
 t_logit_constrain <- lumos_bijector_unit
 t_pd_cholesky_constrain <- lumos_bijector_pd

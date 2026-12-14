@@ -12,7 +12,7 @@ test_that("P-K-1: all distribution classes and methods return float64 tensors an
   skip_if_no_torch()
 
   # 1. jaba_laplace_normal（單變量與多變量）
-  ln1 <- jaba_laplace_normal(loc = c(-0.5, 0.2, 1.0), scale = c(0.4, 0.7, 0.5))
+  ln1 <- lumos_laplace_normal(loc = c(-0.5, 0.2, 1.0), scale = c(0.4, 0.7, 0.5))
   expect_s3_class(ln1, "jaba_laplace_normal")
   expect_true(ln1$has_rsample)
   expect_equal(ln1$batch_shape, 3L)
@@ -29,7 +29,7 @@ test_that("P-K-1: all distribution classes and methods return float64 tensors an
 
   # 多變量 prec_tril 模式
   l_mat <- matrix(c(2.0, 0.5, 0.0, 1.5), 2L, 2L)
-  ln2 <- jaba_laplace_normal(loc = c(0.3, -0.4), prec_tril = l_mat)
+  ln2 <- lumos_laplace_normal(loc = c(0.3, -0.4), prec_tril = l_mat)
   expect_equal(ln2$event_shape, 2L)
   expect_f64_tensor(ln2$mean)
   expect_f64_tensor(ln2$variance)
@@ -40,7 +40,7 @@ test_that("P-K-1: all distribution classes and methods return float64 tensors an
   expect_f64_tensor(ln2$rsample(4L))
 
   # 2. jaba_signed_mixture
-  sm <- jaba_signed_mixture(
+  sm <- lumos_signed_mixture(
     weights = c(0.6, 0.6, -0.2),
     locs = c(-1.0, 0.5, 2.0),
     scales = c(0.6, 0.8, 0.5)
@@ -55,7 +55,7 @@ test_that("P-K-1: all distribution classes and methods return float64 tensors an
   expect_f64_tensor(sm$cdf(c(-0.5, 0.2, 1.0)))
   expect_f64_tensor(sm$icdf(c(0.1, 0.5, 0.9)))
   expect_error(sm$sample(10L), "sir_weights")
-  sm_sir_1 <- jaba_signed_mixture(
+  sm_sir_1 <- lumos_signed_mixture(
     weights = c(0.6, 0.5, -0.1),
     locs = c(-1.0, 0.5, 2.0),
     scales = c(0.6, 0.8, 0.5),
@@ -68,7 +68,7 @@ test_that("P-K-1: all distribution classes and methods return float64 tensors an
   w4 <- c(0.25, 0.5, 0.25)
   locs4 <- matrix(c(-1, 0, 1, -0.5, 0.2, 0.8, 0, 0.5, 1.2, -0.2, 0.1, 0.4), nrow = 4L, ncol = 3L, byrow = TRUE)
   sds4 <- matrix(0.4, nrow = 4L, ncol = 3L)
-  lm <- jaba_latent_marginal(weights = w4, locs = locs4, scales = sds4)
+  lm <- lumos_latent_marginal(weights = w4, locs = locs4, scales = sds4)
   expect_s3_class(lm, "jaba_latent_marginal")
   expect_equal(lm$batch_shape, 4L)
   expect_f64_tensor(lm$mean)
@@ -80,7 +80,7 @@ test_that("P-K-1: all distribution classes and methods return float64 tensors an
   expect_f64_tensor(lm$sample(6L))
 
   # 4. jaba_outer_marginal
-  om <- jaba_outer_marginal(nodes = c(-1.0, 0.0, 1.0), weights = c(0.25, 0.5, 0.25))
+  om <- lumos_outer_marginal(nodes = c(-1.0, 0.0, 1.0), weights = c(0.25, 0.5, 0.25))
   expect_s3_class(om, "jaba_outer_marginal")
   expect_f64_tensor(om$mean)
   expect_f64_tensor(om$variance)
@@ -91,7 +91,7 @@ test_that("P-K-1: all distribution classes and methods return float64 tensors an
   expect_f64_tensor(om$sample(10L))
 
   # 5. jaba_posterior 與四個 S3 包裝
-  post <- jaba_posterior(
+  post <- lumos_posterior(
     phi_nodes = matrix(c(-1.0, 0.0, 1.0, 0.2, 0.5, 0.8), nrow = 3L, ncol = 2L),
     phi_weights = c(0.25, 0.5, 0.25),
     phi_names = c("mu", "tau"),
@@ -99,7 +99,7 @@ test_that("P-K-1: all distribution classes and methods return float64 tensors an
     psi_names = "theta",
     psi_locs = list(theta = locs4),
     psi_scales = list(theta = sds4),
-    cond_fn = function(phi) jaba_laplace_normal(loc = phi[1L]$expand(4L), scale = rep(0.5, 4L))
+    cond_fn = function(phi) lumos_laplace_normal(loc = phi[1L]$expand(4L), scale = rep(0.5, 4L))
   )
   expect_s3_class(post, "jaba_posterior")
   expect_false(post$has_rsample)
@@ -117,10 +117,10 @@ test_that("P-K-1: all distribution classes and methods return float64 tensors an
   expect_s3_class(post$conditional(c(0.1, 0.5)), "jaba_laplace_normal")
 
   # S3 包裝：jaba_dpost / jaba_ppost / jaba_qpost / jaba_rpost
-  expect_true(is.numeric(jaba_dpost(post, c(-0.2, 0.3), par = "mu")))
-  expect_true(is.numeric(jaba_ppost(post, c(-0.2, 0.3), par = "mu")))
-  expect_true(is.numeric(jaba_qpost(post, c(0.25, 0.75), par = "mu")))
-  expect_equal(dim(jaba_rpost(post, n = 12L)), c(12L, 6L))
+  expect_true(is.numeric(lumos_dpost(post, c(-0.2, 0.3), par = "mu")))
+  expect_true(is.numeric(lumos_ppost(post, c(-0.2, 0.3), par = "mu")))
+  expect_true(is.numeric(lumos_qpost(post, c(0.25, 0.75), par = "mu")))
+  expect_equal(dim(lumos_rpost(post, n = 12L)), c(12L, 6L))
 })
 
 test_that("K-SM-1: jaba_signed_mixture handles negative weights accurately with cdf/icdf roundtrip < 1e-6", {
@@ -128,7 +128,7 @@ test_that("K-SM-1: jaba_signed_mixture handles negative weights accurately with 
   w <- c(0.6, 0.6, -0.2)
   locs <- c(-0.8, 0.6, 1.8)
   sds <- c(0.7, 0.8, 0.6)
-  sm <- jaba_signed_mixture(weights = w, locs = locs, scales = sds)
+  sm <- lumos_signed_mixture(weights = w, locs = locs, scales = sds)
 
   # 解析動差比對
   ref_mean <- sum(w * locs)
@@ -153,7 +153,7 @@ test_that("K-SM-1: jaba_signed_mixture handles negative weights accurately with 
   # K-PO-4: 含負權重且未提供 sir_weights 時 sample() 必須明確報錯，不得靜默 clamp(min = 0)
   expect_error(sm$sample(200L), "sir_weights")
 
-  sm_sir <- jaba_signed_mixture(
+  sm_sir <- lumos_signed_mixture(
     weights = w, locs = locs, scales = sds,
     sir_weights = c(0.5, 0.5, 0.0)
   )
@@ -191,7 +191,7 @@ test_that("P-K-2: jaba_laplace_normal$rsample() autograd matches central finite 
 
   eval_objective <- function(phi_val) {
     phi_t <- td_as_f64(phi_val)$requires_grad_(TRUE)
-    cond <- jaba_laplace_normal(
+    cond <- lumos_laplace_normal(
       phi = phi_t,
       neg_log_joint = neg_log_joint,
       z_hat = rep(0, n_u),
@@ -268,7 +268,7 @@ test_that("B+C PoC (a): deterministic cut posterior on normal toy satisfies P-J1
     bk_raw <- mu_b + sqrt(2) * gh$x[k] * sqrt(e_b$values[1L]) * e_b$vectors[, 1L]
     bk_det <- td_as_f64(bk_raw)$detach()
     b_nodes[k, ] <- torch::as_array(bk_det)
-    cond_k <- jaba_laplace_normal(
+    cond_k <- lumos_laplace_normal(
       phi = bk_det,
       neg_log_joint = mod2_neg_log_joint,
       z_hat = 0,
@@ -277,7 +277,7 @@ test_that("B+C PoC (a): deterministic cut posterior on normal toy satisfies P-J1
     loc_k[k] <- as.numeric(cond_k$mean$item())
     sd_k[k] <- as.numeric(cond_k$stddev$item())
   }
-  cut_mix <- jaba_latent_marginal(weights = w_gh, locs = loc_k, scales = sd_k)
+  cut_mix <- lumos_latent_marginal(weights = w_gh, locs = loc_k, scales = sd_k)
   beta_mean_mix <- as.numeric(cut_mix$mean$item())
   beta_sd_mix <- as.numeric(cut_mix$stddev$item())
 
@@ -286,7 +286,7 @@ test_that("B+C PoC (a): deterministic cut posterior on normal toy satisfies P-J1
 
   # 2. 梯度版 cut 變異數（P-K-3）：E Var + J Sigma_bb J^T，J 由一步帶梯度 Newton 算得
   b_hat_t <- td_as_f64(mu_b)$requires_grad_(TRUE)
-  cond_hat <- jaba_laplace_normal(
+  cond_hat <- lumos_laplace_normal(
     phi = b_hat_t,
     neg_log_joint = mod2_neg_log_joint,
     z_hat = 0,
@@ -356,7 +356,7 @@ test_that("B+C PoC (b): SMI eta path reproduces cut at eta = 0 and joint at eta 
     lw <- lp1 + eta * lp2
     lw <- lw - max(lw)
     w_norm <- exp(lw) / sum(exp(lw))
-    mix <- jaba_latent_marginal(weights = w_norm, locs = mu_b_grid, scales = sd_b_grid)
+    mix <- lumos_latent_marginal(weights = w_norm, locs = mu_b_grid, scales = sd_b_grid)
     c(mean = as.numeric(mix$mean$item()), sd = as.numeric(mix$stddev$item()))
   }
 
@@ -366,10 +366,10 @@ test_that("B+C PoC (b): SMI eta path reproduces cut at eta = 0 and joint at eta 
   # 驗證 eta = 0 等於確定性 cut（只用 lp1），eta = 1 等於聯合模式（lp1 + lp2）
   w_cut <- exp(lp1 - max(lp1))
   w_cut <- w_cut / sum(w_cut)
-  cut_ref <- jaba_latent_marginal(weights = w_cut, locs = mu_b_grid, scales = sd_b_grid)
+  cut_ref <- lumos_latent_marginal(weights = w_cut, locs = mu_b_grid, scales = sd_b_grid)
   w_joint <- exp((lp1 + lp2) - max(lp1 + lp2))
   w_joint <- w_joint / sum(w_joint)
-  joint_ref <- jaba_latent_marginal(weights = w_joint, locs = mu_b_grid, scales = sd_b_grid)
+  joint_ref <- lumos_latent_marginal(weights = w_joint, locs = mu_b_grid, scales = sd_b_grid)
 
   expect_lt(abs(path[1L, "mean"] - as.numeric(cut_ref$mean$item())), 1e-12)
   expect_lt(abs(path[1L, "sd"] - as.numeric(cut_ref$stddev$item())), 1e-12)
@@ -407,14 +407,14 @@ test_that("B+C PoC (c) / K-TMC-1: free third-order mean correction (-v) improves
     -(ll_y + ll_prior)
   }
 
-  lap_raw <- jaba_laplace_normal(
+  lap_raw <- lumos_laplace_normal(
     phi = td_as_f64(0),
     neg_log_joint = neg_log_joint,
     z_hat = rep(0, n_u),
     solve_mode = TRUE,
     tmc = FALSE
   )
-  lap_tmc <- jaba_laplace_normal(
+  lap_tmc <- lumos_laplace_normal(
     phi = td_as_f64(0),
     neg_log_joint = neg_log_joint,
     z_hat = rep(0, n_u),
@@ -461,7 +461,7 @@ test_that("Phase 4 (K-PO-1..K-PO-5): discrete outer sample SD, psi_tril cov, jab
   gh <- elgm_gh(5L)
   w_gh <- gh$w / sqrt(pi)
   x_gh <- sqrt(2) * gh$x
-  om_k5 <- jaba_outer_marginal(nodes = x_gh, weights = w_gh)
+  om_k5 <- lumos_outer_marginal(nodes = x_gh, weights = w_gh)
   sd_target <- as.numeric(om_k5$stddev$item())
   samp_k5 <- torch::as_array(om_k5$sample(4000L))
   expect_lt(abs(stats::sd(samp_k5) - sd_target) / sd_target, 0.05)
@@ -471,7 +471,7 @@ test_that("Phase 4 (K-PO-1..K-PO-5): discrete outer sample SD, psi_tril cov, jab
   l_mat <- matrix(c(1.0, rho, 0.0, sqrt(1 - rho^2)), nrow = 2L, ncol = 2L)
   tril_arr <- array(l_mat, dim = c(2L, 2L, 1L))
   tril_arr <- aperm(tril_arr, c(3L, 1L, 2L)) # [G=1, d=2, d=2]
-  post_cov <- jaba_posterior(
+  post_cov <- lumos_posterior(
     phi_nodes = matrix(0.0, nrow = 1L, ncol = 1L),
     phi_weights = 1.0,
     phi_names = "mu",

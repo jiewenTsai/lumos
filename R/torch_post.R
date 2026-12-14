@@ -160,9 +160,9 @@ post_solve_mode_newton <- function(neg_log_joint, z_init, phi, tol = 1e-10, max_
   if (was_1d) z$squeeze(2L) else z
 }
 
-# ---- 1. jaba_laplace_normal ----
+# ---- 1. lumos_laplace_normal ----
 
-jaba_laplace_normal_cls <- R6::R6Class(
+lumos_laplace_normal_cls <- R6::R6Class(
   classname = "jaba_laplace_normal",
   public = list(
     has_rsample = TRUE,
@@ -473,7 +473,7 @@ lumos_laplace_normal <- function(
   newton_tol = 1e-10,
   newton_max_iter = 50L
 ) {
-  jaba_laplace_normal_cls$new(
+  lumos_laplace_normal_cls$new(
     loc = loc,
     prec_tril = prec_tril,
     scale_tril = scale_tril,
@@ -489,11 +489,10 @@ lumos_laplace_normal <- function(
   )
 }
 
-jaba_laplace_normal <- lumos_laplace_normal
 
-# ---- 2. jaba_signed_mixture ----
+# ---- 2. lumos_signed_mixture ----
 
-jaba_signed_mixture_cls <- R6::R6Class(
+lumos_signed_mixture_cls <- R6::R6Class(
   classname = "jaba_signed_mixture",
   public = list(
     has_rsample = FALSE,
@@ -645,7 +644,7 @@ lumos_signed_mixture <- function(
   sir_locs = NULL,
   sir_scales = NULL
 ) {
-  jaba_signed_mixture_cls$new(
+  lumos_signed_mixture_cls$new(
     weights = weights,
     locs = locs,
     scales = scales,
@@ -655,13 +654,12 @@ lumos_signed_mixture <- function(
   )
 }
 
-jaba_signed_mixture <- lumos_signed_mixture
 
-# ---- 3. jaba_latent_marginal ----
+# ---- 3. lumos_latent_marginal ----
 
-jaba_latent_marginal_cls <- R6::R6Class(
+lumos_latent_marginal_cls <- R6::R6Class(
   classname = "jaba_latent_marginal",
-  inherit = jaba_signed_mixture_cls,
+  inherit = lumos_signed_mixture_cls,
   public = list(
     initialize = function(
       weights,
@@ -697,7 +695,7 @@ lumos_latent_marginal <- function(
   sir_locs = NULL,
   sir_scales = NULL
 ) {
-  jaba_latent_marginal_cls$new(
+  lumos_latent_marginal_cls$new(
     weights = weights,
     locs = locs,
     scales = scales,
@@ -707,11 +705,10 @@ lumos_latent_marginal <- function(
   )
 }
 
-jaba_latent_marginal <- lumos_latent_marginal
 
-# ---- 4. jaba_outer_marginal ----
+# ---- 4. lumos_outer_marginal ----
 
-jaba_outer_marginal_cls <- R6::R6Class(
+lumos_outer_marginal_cls <- R6::R6Class(
   classname = "jaba_outer_marginal",
   public = list(
     has_rsample = FALSE,
@@ -728,7 +725,7 @@ jaba_outer_marginal_cls <- R6::R6Class(
 
       if (!is.null(scales)) {
         sc_t <- post_as_f64(scales)$expand_as(x_t)
-        private$.mix <- jaba_signed_mixture(
+        private$.mix <- lumos_signed_mixture(
           weights = w_t,
           locs = x_t,
           scales = sc_t,
@@ -874,7 +871,7 @@ jaba_outer_marginal_cls <- R6::R6Class(
 )
 
 lumos_outer_marginal <- function(nodes, weights, scales = NULL, sir_weights = NULL, log_pdf_fn = NULL) {
-  jaba_outer_marginal_cls$new(
+  lumos_outer_marginal_cls$new(
     nodes = nodes,
     weights = weights,
     scales = scales,
@@ -883,11 +880,10 @@ lumos_outer_marginal <- function(nodes, weights, scales = NULL, sir_weights = NU
   )
 }
 
-jaba_outer_marginal <- lumos_outer_marginal
 
-# ---- 5. jaba_posterior ----
+# ---- 5. lumos_posterior ----
 
-jaba_posterior_cls <- R6::R6Class(
+lumos_posterior_cls <- R6::R6Class(
   classname = "jaba_posterior",
   public = list(
     has_rsample = FALSE,
@@ -943,7 +939,7 @@ jaba_posterior_cls <- R6::R6Class(
       for (j in seq_len(d_phi)) {
         sc_j <- if (!is.null(phi_scales) && length(phi_scales) >= j) phi_scales[[j]] else NULL
         lp_j <- if (!is.null(outer_log_pdfs) && length(outer_log_pdfs) >= j) outer_log_pdfs[[j]] else NULL
-        private$.marginals[[self$phi_names[j]]] <- jaba_outer_marginal(
+        private$.marginals[[self$phi_names[j]]] <- lumos_outer_marginal(
           nodes = pn[, j],
           weights = pw,
           scales = sc_j,
@@ -958,7 +954,7 @@ jaba_posterior_cls <- R6::R6Class(
         sc_v <- post_as_f64(psi_scales[[nm]])
         n_el <- if (loc_v$dim() == 1L) 1L else as.integer(loc_v$shape[1L])
         d_psi <- d_psi + n_el
-        ctor <- if (has_neg) jaba_signed_mixture else jaba_latent_marginal
+        ctor <- if (has_neg) lumos_signed_mixture else lumos_latent_marginal
         private$.marginals[[nm]] <- ctor(
           weights = pw,
           locs = loc_v,
@@ -1131,7 +1127,7 @@ lumos_posterior <- function(
   joint_log_prob_fn = NULL,
   outer_log_pdfs = NULL
 ) {
-  jaba_posterior_cls$new(
+  lumos_posterior_cls$new(
     phi_nodes = phi_nodes,
     phi_weights = phi_weights,
     phi_names = phi_names,
@@ -1147,9 +1143,8 @@ lumos_posterior <- function(
   )
 }
 
-jaba_posterior <- lumos_posterior
 
-# ---- S3 包裝函數（lumos_* 主命名 + jaba_* 相容別名）----
+# ---- S3 包裝函數 ----
 
 lumos_dpost <- function(post, x, par = NULL, log = FALSE) {
   target <- if (is.null(par)) post else post$marginal(par)
@@ -1172,7 +1167,3 @@ lumos_rpost <- function(post, n = 1000L, par = NULL) {
   torch::as_array(target$sample(as.integer(n)))
 }
 
-jaba_dpost <- lumos_dpost
-jaba_ppost <- lumos_ppost
-jaba_qpost <- lumos_qpost
-jaba_rpost <- lumos_rpost

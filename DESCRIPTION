@@ -1,10 +1,11 @@
 Package: lumos
 Title: Scientific Float64 Primitives, Bijectors, Quadrature, Solvers, and Differentiable Posteriors for R torch
-Version: 0.4.2
+Version: 0.5.0
 Authors@R: person("Jie-Wen", "Tsai", email = "tsai.jiewen@gmail.com", role = c("aut", "cre", "cph"))
 Description: Provides strict float64/int64 primitives, numerically guarded
     log-density functions, differentiable tensor bijectors with exact Jacobians,
-    Gauss-Hermite and Stroud-7 quadrature rules, standalone pure-tensor Laplace
+    Gauss-Hermite and Stroud-7 quadrature rules, outer optimisation and
+    finite-difference Hessian helpers, standalone pure-tensor Laplace
     and GVA solvers, and R6 differentiable posterior distributions built on top
     of R 'torch'.
 Depends:
