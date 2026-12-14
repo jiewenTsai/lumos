@@ -330,3 +330,23 @@ test_that("vmap randomness, nested 2D vmap, chunk_size edge cases, d=1 unit_hess
   expect_equal(.Call(lumos:::C_lumos_depth), 0L)
   expect_equal(lumos:::.lumos_state$jvp_nesting, 0L)
 })
+
+test_that("lumos_batched_grad matches a loop of autograd_grad (Hessian rows, with and without create_graph)", {
+  skip_if_not_installed("torch")
+  x <- torch::torch_tensor(c(0.3, -0.2, 0.5, 1.1), dtype = torch::torch_float64(), requires_grad = TRUE)
+  f <- torch::torch_sum(torch::torch_exp(x) * torch::torch_sin(x$flip(1L))) + torch::torch_sum(x^3)
+  g <- torch::autograd_grad(f, x, create_graph = TRUE)[[1]]
+  E <- torch::torch_eye(4, dtype = torch::torch_float64())[c(1, 3), ]
+  hb <- lumos_batched_grad(g, x, E)
+  hl <- torch::torch_stack(lapply(1:2, function(b) torch::autograd_grad(g, x, E[b, ], retain_graph = TRUE)[[1]]))
+  expect_equal(as.matrix(hb), as.matrix(hl), tolerance = 1e-13)
+  # create_graph：結果還能再求導（三階）
+  hc <- lumos_batched_grad(g, x, E, create_graph = TRUE)
+  t3 <- torch::autograd_grad(torch::torch_sum(hc), x, retain_graph = TRUE)[[1]]
+  t3_loop <- Reduce(`+`, lapply(1:2, function(b) {
+    h_b <- torch::autograd_grad(g, x, E[b, ], retain_graph = TRUE, create_graph = TRUE)[[1]]
+    torch::autograd_grad(torch::torch_sum(h_b), x, retain_graph = TRUE)[[1]]
+  }))
+  expect_equal(as.numeric(t3), as.numeric(t3_loop), tolerance = 1e-12)
+  expect_equal(dim(as.matrix(lumos_batched_grad(g, x, E[1, , drop = FALSE]))), c(1L, 4L))
+})

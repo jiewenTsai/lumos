@@ -410,6 +410,27 @@ lumos_jacfwd <- function(f, argnums = 1L) {
   }
 }
 
+# 批次 VJP（is_grads_batched）：一次反傳給 B 組餘切向量；說明見 man/lumos-func.Rd
+#' @rdname lumos-func
+#' @export
+lumos_batched_grad <- function(output, input, cotangents, retain_graph = TRUE, create_graph = FALSE,
+                               fallback = TRUE) {
+  B <- cotangents$size(1)
+  loop <- function() {
+    torch::torch_stack(lapply(seq_len(B), function(b) {
+      .autograd_grad(output, input, cotangents[b, ..], retain_graph = TRUE, create_graph = create_graph)[[1]]
+    }), dim = 1L)
+  }
+  if (B == 1L) return(loop())
+  res <- tryCatch(lumos_with_vmap(B, function(lv) {
+    h <- .autograd_grad(output, input, .add_bdim(cotangents, 0L, lv),
+      retain_graph = TRUE, create_graph = create_graph)[[1]]
+    .rm_bdim(h, lv, B, 0L)
+  }), error = function(e) if (isTRUE(fallback)) NULL else stop(e))
+  if (is.null(res)) res <- loop()
+  res
+}
+
 #' @rdname lumos-func
 #' @export
 lumos_hessian <- function(f, argnums = 1L) lumos_jacfwd(lumos_jacrev(f, argnums), argnums)

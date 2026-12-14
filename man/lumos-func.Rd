@@ -9,6 +9,7 @@
 \alias{lumos_hvp}
 \alias{lumos_vmap}
 \alias{lumos_with_vmap}
+\alias{lumos_batched_grad}
 \alias{lumos_jacrev}
 \alias{lumos_jacfwd}
 \alias{lumos_hessian}
@@ -30,6 +31,7 @@ lumos_jacfwd(f, argnums = 1L)
 lumos_hessian(f, argnums = 1L)
 lumos_unit_hessian(fsum, create_graph = FALSE)
 lumos_unit_jacobian(fn)
+lumos_batched_grad(output, input, cotangents, retain_graph = TRUE, create_graph = FALSE, fallback = TRUE)
 }
 \arguments{
 \item{f}{A function of tensors.}
@@ -45,6 +47,10 @@ lumos_unit_jacobian(fn)
 \item{batch_size}{Size of the vmap batch.}
 \item{fsum}{Function of \code{X} (\code{[N, d]}) returning a scalar, the sum of independent unit terms.}
 \item{create_graph}{Keep the graph of the result so that it can be differentiated again.}
+\item{output, input}{A tensor and the tensor (with \code{requires_grad}) it depends on.}
+\item{cotangents}{Tensor of shape \code{c(B, output$shape)}: one cotangent per row.}
+\item{retain_graph}{Keep the graph of \code{output} for later backward passes.}
+\item{fallback}{If the batched pass fails (an operation without a batching rule), loop over the rows instead.}
 \item{fn}{Function of \code{X} returning \code{[N, m]}, row \code{i} depending on \code{X[i, ]} only.}
 }
 \value{
@@ -54,6 +60,9 @@ that returns \code{list(grad, value)}; \code{lumos_jvp()} returns \code{list(val
 \code{lumos_vjp()} returns \code{list(value, vjp_fn)}; \code{lumos_hvp()} a tensor.
 A Jacobian has the output dimensions followed by the input dimensions; \code{lumos_unit_hessian()}
 returns \code{[N, d, d]} and \code{lumos_unit_jacobian()} \code{[N, m, d]}.
+\code{lumos_batched_grad()} is \code{autograd_grad(..., is_grads_batched = TRUE)}: one backward pass for
+all rows of \code{cotangents}, returning \code{c(B, input$shape)} (row \code{b} = the vector-Jacobian product
+with \code{cotangents[b, ]}; with \code{output} a gradient and one-hot rows, rows of the Hessian).
 }
 \description{
 Composable function transforms in the style of PyTorch's \code{torch.func}: \code{vmap(grad(f))},
