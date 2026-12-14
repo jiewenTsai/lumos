@@ -3,8 +3,14 @@
 \alias{post_cat_sample}
 \alias{post_ensure_f64}
 \alias{post_norm_shape}
+\alias{t_cholesky_ex}
 \alias{t_distribution_class}
+\alias{t_eigh}
+\alias{t_eigvalsh}
+\alias{t_entr}
 \alias{t_erfcx}
+\alias{t_gammainc}
+\alias{t_gammaincc}
 \alias{t_ldl_factor}
 \alias{t_ldl_solve}
 \alias{t_log_ndtr}
@@ -15,7 +21,10 @@
 \alias{t_multigammaln}
 \alias{t_ndtr}
 \alias{t_ndtri}
+\alias{t_slogdet}
+\alias{t_solve_triangular}
 \alias{t_xlog1py}
+\alias{t_xlogy}
 \alias{td_as_f64}
 \alias{td_as_long}
 \alias{td_bern_cloglog}

@@ -199,3 +199,100 @@ test_that("t_ldl_factor/solve and t_lu_factor/solve match R solve() in float64",
   expect_true(sol_b$dtype == dt)
   expect_lte(max(abs(as.array(sol_b) - ref_arr)), 1e-12)
 })
+
+test_that("new special wrappers (t_xlogy, t_entr, t_gammainc, t_gammaincc) match R in float64", {
+  skip_if_no_torch()
+  old_th <- torch::torch_get_num_threads()
+  torch::torch_set_num_threads(1L)
+  on.exit(torch::torch_set_num_threads(old_th), add = TRUE)
+
+  dt <- torch::torch_float64()
+  f64 <- function(v) torch::torch_tensor(v, dtype = dt)$clone()
+
+  # t_xlogy: 0 * log(0) == 0 without NaN
+  xv <- c(0.0, 0.0, 1.5, 3.0)
+  yv <- c(0.0, 2.0, 0.5, 4.0)
+  out_xly <- t_xlogy(f64(xv), f64(yv))
+  expect_true(out_xly$dtype == dt)
+  ref_xly <- ifelse(xv == 0, 0, xv * log(yv))
+  expect_lt(max(abs(as.numeric(out_xly) - ref_xly)), 1e-14)
+
+  # t_entr: -x * log(x) with entr(0) == 0
+  pv <- c(0.0, 0.1, 0.5, 1.0, 2.5)
+  out_ent <- t_entr(f64(pv))
+  expect_true(out_ent$dtype == dt)
+  ref_ent <- ifelse(pv == 0, 0, -pv * log(pv))
+  expect_lt(max(abs(as.numeric(out_ent) - ref_ent)), 1e-14)
+
+  # t_gammainc / t_gammaincc vs stats::pgamma
+  av <- c(0.5, 1.0, 2.5, 5.0)
+  qv <- c(0.1, 1.0, 3.5, 8.0)
+  out_gi <- t_gammainc(f64(av), f64(qv))
+  out_gic <- t_gammaincc(f64(av), f64(qv))
+  expect_true(out_gi$dtype == dt)
+  expect_true(out_gic$dtype == dt)
+  expect_lt(max(abs(as.numeric(out_gi) - stats::pgamma(qv, shape = av))), 1e-12)
+  expect_lt(max(abs(as.numeric(out_gic) - stats::pgamma(qv, shape = av, lower.tail = FALSE))), 1e-12)
+  expect_lt(max(abs(as.numeric(out_gi + out_gic) - 1)), 1e-13)
+})
+
+test_that("new linalg wrappers (cholesky_ex, solve_triangular, slogdet, eigh, eigvalsh) match R and support autograd", {
+  skip_if_no_torch()
+  old_th <- torch::torch_get_num_threads()
+  torch::torch_set_num_threads(1L)
+  on.exit(torch::torch_set_num_threads(old_th), add = TRUE)
+
+  dt <- torch::torch_float64()
+  f64 <- function(v) torch::torch_tensor(v, dtype = dt)$clone()
+
+  set.seed(20261214)
+  n <- 5L
+  m <- matrix(stats::rnorm(n * n), n, n)
+  a_spd <- crossprod(m) + diag(n) * 0.8
+  b_mat <- matrix(stats::rnorm(n * 2L), n, 2L)
+
+  # 1) t_cholesky_ex: PD succeeds with info == 0; non-PD returns info > 0 without throwing
+  ch_ok <- t_cholesky_ex(f64(a_spd))
+  expect_true(ch_ok[[1L]]$dtype == dt)
+  expect_equal(as.integer(ch_ok[[2L]]), 0L)
+  L_ref <- t(chol(a_spd))
+  expect_lt(max(abs(as.matrix(ch_ok[[1L]]) - L_ref)), 1e-12)
+
+  a_bad <- a_spd
+  a_bad[1, 1] <- -1.0
+  ch_bad <- t_cholesky_ex(f64(a_bad))
+  expect_gt(as.integer(ch_bad[[2L]]), 0L)
+
+  # 2) t_solve_triangular: lower & upper, plus autograd through solve
+  a_t <- torch::torch_tensor(a_spd, dtype = dt, requires_grad = TRUE)
+  L_t <- t_cholesky_ex(a_t)[[1L]]
+  sol_y <- t_solve_triangular(L_t, f64(b_mat), upper = FALSE)
+  sol_x <- t_solve_triangular(L_t$t(), sol_y, upper = TRUE)
+  expect_true(sol_x$dtype == dt)
+  expect_lt(max(abs(as.matrix(sol_x) - solve(a_spd, b_mat))), 1e-12)
+  g_a <- torch::autograd_grad(sol_x$sum(), a_t)[[1L]]
+  expect_true(all(is.finite(as.numeric(g_a))))
+
+  # 3) t_slogdet: positive and negative determinant
+  sd_pos <- t_slogdet(f64(a_spd))
+  det_ref <- determinant(a_spd, logarithm = TRUE)
+  expect_equal(as.numeric(sd_pos[[1L]]), as.numeric(det_ref$sign))
+  expect_lt(abs(as.numeric(sd_pos[[2L]]) - as.numeric(det_ref$modulus)), 1e-12)
+
+  a_neg <- a_spd
+  a_neg[1, ] <- -a_neg[1, ]
+  sd_neg <- t_slogdet(f64(a_neg))
+  expect_equal(as.numeric(sd_neg[[1L]]), -1)
+  expect_lt(abs(as.numeric(sd_neg[[2L]]) - as.numeric(det_ref$modulus)), 1e-12)
+
+  # 4) t_eigh & t_eigvalsh: match R eigen(symmetric = TRUE)
+  eg_ref <- eigen(a_spd, symmetric = TRUE)
+  eg_t <- t_eigh(f64(a_spd))
+  ev_t <- t_eigvalsh(f64(a_spd))
+  expect_true(eg_t[[1L]]$dtype == dt)
+  expect_true(ev_t$dtype == dt)
+  expect_lt(max(abs(as.numeric(eg_t[[1L]]) - rev(eg_ref$values))), 1e-12)
+  expect_lt(max(abs(as.numeric(ev_t) - rev(eg_ref$values))), 1e-12)
+  recon <- eg_t[[2L]]$matmul(torch::torch_diag(eg_t[[1L]]))$matmul(eg_t[[2L]]$t())
+  expect_lt(max(abs(as.matrix(recon) - a_spd)), 1e-12)
+})
