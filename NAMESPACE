@@ -106,5 +106,9 @@ export(lumos_unit_hessian)
 export(lumos_unit_jacobian)
 export(lumos_vmap)
 export(lumos_with_vmap)
+# 先載入 torch（lantern 啟動）再載入 lumos.so。Imports 有 torch 但 NAMESPACE 沒有匯入時，
+# lumos 先於 torch 載入會讓 lumos.so 先帶進 libtorch 與 libgomp，之後 torch 的執行緒池空轉
+# （300 x 300 矩陣乘法 3000 次：系統時間 0.3 → 10.9 秒；jaba.torch 旗艦 CCREM 型 b 23 → 49 秒）
+importFrom(torch, torch_tensor)
 useDynLib(lumos, .registration = TRUE, .fixes = "C_")
 importFrom(Rcpp, evalCpp)
