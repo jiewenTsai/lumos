@@ -1,0 +1,53 @@
+// Stub build of lumos (no libtorch found at install time, or LUMOS_NO_AD=1):
+// registers the same entry points; lumos_torch_build() returns "" so that
+// lumos_ad_available() is FALSE and the transforms stop with an explanation.
+#include <R.h>
+#include <Rinternals.h>
+#include <R_ext/Rdynload.h>
+
+extern "C" {
+
+static SEXP lumos_unavailable() {
+  Rf_error("lumos: lumos was installed without the function transforms; install torch, run "
+           "torch::install_torch(), then reinstall lumos from source");
+  return R_NilValue;
+}
+SEXP lumos_torch_build() { return Rf_mkString(""); }
+SEXP lumos_fwad_enter() { return lumos_unavailable(); }
+SEXP lumos_fwad_exit(SEXP) { return lumos_unavailable(); }
+SEXP lumos_fwd_grad_enabled() { return lumos_unavailable(); }
+SEXP lumos_set_fwd_grad_enabled(SEXP) { return lumos_unavailable(); }
+SEXP lumos_push(SEXP, SEXP, SEXP) { return lumos_unavailable(); }
+SEXP lumos_pop() { return lumos_unavailable(); }
+SEXP lumos_depth() { return lumos_unavailable(); }
+SEXP lumos_wrap(SEXP, SEXP) { return lumos_unavailable(); }
+SEXP lumos_unwrap(SEXP, SEXP) { return lumos_unavailable(); }
+SEXP lumos_make_dual(SEXP, SEXP, SEXP) { return lumos_unavailable(); }
+SEXP lumos_unpack_dual(SEXP, SEXP) { return lumos_unavailable(); }
+SEXP lumos_autograd_grad(SEXP, SEXP, SEXP, SEXP, SEXP) { return lumos_unavailable(); }
+SEXP lumos_add_batch_dim(SEXP, SEXP, SEXP) { return lumos_unavailable(); }
+SEXP lumos_remove_batch_dim(SEXP, SEXP, SEXP, SEXP) { return lumos_unavailable(); }
+
+static const R_CallMethodDef call_methods[] = {
+    {"lumos_fwad_enter", (DL_FUNC)&lumos_fwad_enter, 0},
+    {"lumos_fwad_exit", (DL_FUNC)&lumos_fwad_exit, 1},
+    {"lumos_fwd_grad_enabled", (DL_FUNC)&lumos_fwd_grad_enabled, 0},
+    {"lumos_set_fwd_grad_enabled", (DL_FUNC)&lumos_set_fwd_grad_enabled, 1},
+    {"lumos_push", (DL_FUNC)&lumos_push, 3},
+    {"lumos_pop", (DL_FUNC)&lumos_pop, 0},
+    {"lumos_depth", (DL_FUNC)&lumos_depth, 0},
+    {"lumos_wrap", (DL_FUNC)&lumos_wrap, 2},
+    {"lumos_unwrap", (DL_FUNC)&lumos_unwrap, 2},
+    {"lumos_make_dual", (DL_FUNC)&lumos_make_dual, 3},
+    {"lumos_unpack_dual", (DL_FUNC)&lumos_unpack_dual, 2},
+    {"lumos_autograd_grad", (DL_FUNC)&lumos_autograd_grad, 5},
+    {"lumos_torch_build", (DL_FUNC)&lumos_torch_build, 0},
+    {"lumos_add_batch_dim", (DL_FUNC)&lumos_add_batch_dim, 3},
+    {"lumos_remove_batch_dim", (DL_FUNC)&lumos_remove_batch_dim, 4},
+    {NULL, NULL, 0}};
+
+void R_init_lumos(DllInfo* dll) {
+  R_registerRoutines(dll, NULL, call_methods, NULL, NULL);
+  R_useDynamicSymbols(dll, FALSE);
+}
+}

@@ -10,7 +10,10 @@ Description: Provides strict float64/int64 primitives, numerically guarded
     of R 'torch'.
 Depends:
     R (>= 4.4.0)
+LinkingTo:
+    Rcpp
 Imports:
+    Rcpp,
     torch (>= 0.16.0),
     R6,
     stats,
@@ -18,5 +21,6 @@ Imports:
 Suggests:
     testthat (>= 3.0.0)
 License: MIT + file LICENSE
+SystemRequirements: GNU make, C++17
 Encoding: UTF-8
 Config/testthat/edition: 3
