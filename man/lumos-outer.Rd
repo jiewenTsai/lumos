@@ -9,6 +9,9 @@
 \alias{lumos_recentre_loop}
 \alias{lumos_mem_budget}
 \alias{lumos_local_threads}
+\alias{lumos_auto_threads}
+\alias{lumos_device}
+\alias{lumos_cuda_f64_available}
 \title{Outer Optimisation, Hessians, Re-centring Loop, and Resource Helpers}
 \description{
 Pure numerical helpers for the outer (hyper)parameter layer of a fitted model. They take closures
@@ -57,10 +60,13 @@ lumos_fd_hessian_forward(gr, p, g0, lower = -Inf, upper = Inf)
 lumos_fd_hessian_central(gr, x, start = 1e-3, max_shrink = 8, rel_tol = 0.01, se_frac = 0.1)
 lumos_pd_inverse(H)
 lumos_hess_pd(ev, tol = 1e-10)
-lumos_exact_hessian(eval_fn, gr, par, tol = 1e-4, label = "lumos_exact_hessian", perturb = NULL)
+lumos_exact_hessian(eval_fn, gr, par, tol = 1e-4, label = "lumos_exact_hessian", perturb = NULL, device = NULL)
 lumos_recentre_loop(opt, refresh, reoptimize, rounds, tol = 1e-5)
 lumos_mem_budget(override = NULL)
 lumos_local_threads(n, envir = parent.frame())
+lumos_auto_threads(workload = c("default", "dense", "worker"), workers = 1L)
+lumos_device(device = "auto")
+lumos_cuda_f64_available()
 }
 \arguments{
 \item{par,p,x}{Numeric parameter vector.}
@@ -87,8 +93,11 @@ and the fraction of the conditional SE below which the start step is kept.}
 \item{reoptimize}{\code{function(par, opt)} returning a new optimiser result.}
 \item{rounds}{Maximum number of rounds.}
 \item{override}{Optional budget in bytes.}
-\item{n}{Thread count or \code{NULL}.}
+\item{n}{Thread count, \code{"auto"}/\code{"default"}/\code{"dense"}/\code{"worker"}, or \code{NULL}.}
 \item{envir}{Frame whose exit restores the thread count.}
+\item{device}{Optional device (\code{"auto"}, \code{"cpu"}, \code{"cuda"}, a \code{torch_device}, or \code{NULL}).}
+\item{workload}{CPU workload profile: \code{"default"} (capped at 4), \code{"dense"} (capped at 16), or \code{"worker"} (for parallel workers).}
+\item{workers}{Number of parallel R workers when \code{workload = "worker"}.}
 }
 \value{
 \code{lumos_outer_optimize()} and \code{lumos_bfgs()}: a list with \code{par}, \code{objective},

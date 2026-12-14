@@ -15,11 +15,12 @@
 #' @return A list with `mode`, `hessian`, `cov`, `chol_cov`, `log_joint`, `log_marginal`,
 #'   `posterior` (`lumos_laplace_normal`), `converged`, `iterations`, and `max_grad`.
 #' @export
-lumos_laplace_solve <- function(log_joint_fn, u_init, max_iter = 40L, tol = 1e-10, damping = 1e-6) {
+lumos_laplace_solve <- function(log_joint_fn, u_init, max_iter = 40L, tol = 1e-10, damping = 1e-6, device = NULL) {
   if (!is.function(log_joint_fn)) {
     stop("lumos: lumos_laplace_solve() `log_joint_fn` must be a function", call. = FALSE)
   }
-  u_cur <- td_as_f64(u_init)$detach()$reshape(c(-1L))
+  dev_req <- if (is.null(device)) NULL else lumos_device(device)
+  u_cur <- td_as_f64(u_init, device = dev_req)$detach()$reshape(c(-1L))
   dev <- td_device_of(u_cur)
   d <- as.integer(u_cur$numel())
   eye_d <- torch::torch_eye(d, dtype = torch::torch_float64(), device = dev)
@@ -170,6 +171,7 @@ lumos_gva_solve <- function(log_joint_fn, d_u, cov = c("full", "diag"),
   cov <- match.arg(cov)
   use_full <- (cov == "full" && d_u > 1L)
 
+  if (!is.null(device)) device <- lumos_device(device)
   n_half <- max(1L, as.integer(ceiling(n_mc / 2L)))
   old_seed <- if (exists(".Random.seed", envir = .GlobalEnv, inherits = FALSE)) {
     get(".Random.seed", envir = .GlobalEnv, inherits = FALSE)
@@ -279,11 +281,12 @@ lumos_gva_solve <- function(log_joint_fn, d_u, cov = c("full", "diag"),
 #'   `iterations`, and `max_grad`.
 #' @export
 lumos_schur_solve <- function(log_joint_fn, u_p_init, u_q_init,
-                              max_iter = 40L, tol = 1e-10, damping = 1e-6) {
+                              max_iter = 40L, tol = 1e-10, damping = 1e-6, device = NULL) {
   if (!is.function(log_joint_fn)) {
     stop("lumos: lumos_schur_solve() `log_joint_fn` must be a function(u_p, u_q)", call. = FALSE)
   }
-  up_cur <- td_as_f64(u_p_init)$detach()$reshape(c(-1L))
+  dev_req <- if (is.null(device)) NULL else lumos_device(device)
+  up_cur <- td_as_f64(u_p_init, device = dev_req)$detach()$reshape(c(-1L))
   dev <- td_device_of(up_cur)
   uq_cur <- td_as_f64(u_q_init, device = dev)$detach()$reshape(c(-1L))
   n_p <- as.integer(up_cur$numel())
