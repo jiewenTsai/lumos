@@ -24,16 +24,22 @@
 #' `lumos_ad_available()` checks this; reinstall lumos after upgrading torch.
 #'
 #' @param f A function of tensors.
-#' @param argnums Position (1-based) of the argument to differentiate.
+#' @param argnums Position(s) (1-based integer scalar or vector) of the argument(s)
+#'   to differentiate. When a vector of length > 1 is given, gradients/Jacobians are
+#'   returned as a list matching `argnums`.
+#' @param has_aux If `TRUE`, `f` returns `list(value, aux)` where `value` is a
+#'   scalar tensor to differentiate and `aux` is returned untouched (unwrapped).
 #' @param primals,tangents A tensor or a list of tensors, matched in order.
 #' @param x,v Tensors of the same shape.
 #' @param ... Arguments of `f`.
 #' @param X Tensor `[N, d]` with independent units in rows.
 #' @param fsum Function of `X` returning a scalar, the sum of unit terms.
-#' @param fn Function of `X` returning `[N, m]`, row `i` depending on `X[i, ]` only.
-#' @param in_dims Batched dimension of each argument (1-based; `NA` = not batched).
-#' @param out_dims Dimension of the result that holds the batch (1-based).
+#' @param fn Function of `X` returning `[N, m]` (or `[N]`), row `i` depending on `X[i, ]` only.
+#' @param in_dims Batched dimension of each argument (1-based or negative; `NA`/`NULL` = not batched).
+#' @param out_dims Dimension of the result that holds the batch (1-based or negative).
 #' @param randomness Random calls inside vmap: `"error"`, `"same"` or `"different"`.
+#' @param chunk_size Optional positive integer batch chunk size for `lumos_vmap()`
+#'   to bound peak memory on large batches.
 #' @param create_graph Keep the graph of the result so that it can be differentiated
 #'   again outside the transforms.
 #' @param batch_size Size of the vmap batch.
@@ -131,10 +137,10 @@ lumos_with_vmap <- function(batch_size, f, randomness = c("error", "same", "diff
   .Call(C_lumos_autograd_grad, outputs, inputs, grad_outputs, retain_graph, create_graph)
 }
 
-.argnum <- function(argnums, n) {
+.argnums <- function(argnums, n) {
   a <- as.integer(argnums)
-  if (length(a) != 1L || is.na(a) || a < 1L || a > n) {
-    stop("lumos: `argnums` must be one argument position (1-based)", call. = FALSE)
+  if (length(a) < 1L || anyNA(a) || any(a < 1L) || any(a > n) || anyDuplicated(a)) {
+    stop("lumos: `argnums` must be unique 1-based argument position(s) in 1..nargs", call. = FALSE)
   }
   a
 }
@@ -143,23 +149,40 @@ lumos_with_vmap <- function(batch_size, f, randomness = c("error", "same", "diff
 
 #' @rdname lumos-func
 #' @export
-lumos_grad_and_value <- function(f, argnums = 1L) {
+lumos_grad_and_value <- function(f, argnums = 1L, has_aux = FALSE) {
+  has_aux <- isTRUE(has_aux)
   function(...) {
     args <- list(...)
-    a <- .argnum(argnums, length(args))
-    if (!inherits(args[[a]], "torch_tensor")) {
-      stop("lumos: argument selected by `argnums` must be a torch_tensor", call. = FALSE)
+    a <- .argnums(argnums, length(args))
+    for (idx in a) {
+      if (!inherits(args[[idx]], "torch_tensor")) {
+        stop(sprintf("lumos: argument %d selected by `argnums` must be a torch_tensor", idx), call. = FALSE)
+      }
     }
     .with_level(.LUMOS_GRAD, function(lv) {
       torch::with_enable_grad({
         args <- lapply(args, .wrap, lv = lv)
-        args[[a]]$requires_grad_(TRUE)
-        y <- do.call(f, args)
+        for (idx in a) args[[idx]]$requires_grad_(TRUE)
+        res <- do.call(f, args)
+        if (has_aux) {
+          if (!is.list(res) || length(res) != 2L) {
+            stop("lumos: with `has_aux = TRUE`, `f` must return a length-2 list `list(value, aux)`", call. = FALSE)
+          }
+          y <- res[[1L]]
+          aux <- res[[2L]]
+        } else {
+          y <- res
+        }
         if (!inherits(y, "torch_tensor") || y$numel() != 1L) {
           stop("lumos: lumos_grad() needs `f` to return a scalar tensor", call. = FALSE)
         }
-        g <- .autograd_grad(y, args[[a]], retain_graph = FALSE, create_graph = TRUE)[[1]]
-        list(grad = .unwrap(g, lv), value = .unwrap(y, lv))
+        gs <- .autograd_grad(y, args[a], retain_graph = FALSE, create_graph = TRUE)
+        grad_out <- if (length(a) == 1L) .unwrap(gs[[1L]], lv) else lapply(gs, .unwrap, lv = lv)
+        if (has_aux) {
+          list(grad = grad_out, value = .unwrap(y, lv), aux = .unwrap(aux, lv))
+        } else {
+          list(grad = grad_out, value = .unwrap(y, lv))
+        }
       })
     })
   }
@@ -167,9 +190,17 @@ lumos_grad_and_value <- function(f, argnums = 1L) {
 
 #' @rdname lumos-func
 #' @export
-lumos_grad <- function(f, argnums = 1L) {
-  gv <- lumos_grad_and_value(f, argnums)
-  function(...) gv(...)$grad
+lumos_grad <- function(f, argnums = 1L, has_aux = FALSE) {
+  has_aux <- isTRUE(has_aux)
+  gv <- lumos_grad_and_value(f, argnums, has_aux = has_aux)
+  if (has_aux) {
+    function(...) {
+      r <- gv(...)
+      list(grad = r$grad, aux = r$aux)
+    }
+  } else {
+    function(...) gv(...)$grad
+  }
 }
 
 #' @rdname lumos-func
@@ -254,10 +285,32 @@ lumos_hvp <- function(f, x, v) lumos_jvp(lumos_grad(f), x, v)$jvp
   as.integer(dims)
 }
 
+.cat_chunks <- function(chunks, od) {
+  first <- chunks[[1L]]
+  if (inherits(first, "torch_tensor")) {
+    if (is.null(od) || is.na(od)) first else torch::torch_cat(chunks, dim = as.integer(od))
+  } else if (is.list(first)) {
+    ods <- if (length(od) == 1L && !is.list(od)) rep(list(od), length(first))
+           else if (length(od) == length(first)) as.list(od)
+           else stop("lumos: `out_dims` must have length 1 or match the output list length", call. = FALSE)
+    res <- lapply(seq_along(first), function(k) .cat_chunks(lapply(chunks, `[[`, k), ods[[k]]))
+    names(res) <- names(first)
+    res
+  } else {
+    first
+  }
+}
+
 #' @rdname lumos-func
 #' @export
-lumos_vmap <- function(f, in_dims = 1L, out_dims = 1L, randomness = c("error", "same", "different")) {
+lumos_vmap <- function(f, in_dims = 1L, out_dims = 1L, randomness = c("error", "same", "different"), chunk_size = NULL) {
   randomness <- match.arg(randomness)
+  if (!is.null(chunk_size)) {
+    chunk_size <- as.integer(chunk_size)
+    if (length(chunk_size) != 1L || is.na(chunk_size) || chunk_size < 1L) {
+      stop("lumos: `chunk_size` must be NULL or a positive integer", call. = FALSE)
+    }
+  }
   function(...) {
     args <- list(...)
     dims <- .normalize_dims(in_dims, length(args), "in_dims")
@@ -270,23 +323,42 @@ lumos_vmap <- function(f, in_dims = 1L, out_dims = 1L, randomness = c("error", "
     }
     B <- unique(vapply(bat, \(j) args[[j]]$size(dims[j]), numeric(1)))
     if (length(B) != 1L) stop("lumos: lumos_vmap() batched arguments differ in batch size", call. = FALSE)
-    lumos_with_vmap(B, function(lv) {
-      for (j in bat) args[[j]] <- .add_bdim(args[[j]], .dim0(dims[j]), lv)
-      out <- do.call(f, args)
-      unb <- function(o, od) {
-        if (inherits(o, "torch_tensor")) {
-          if (is.null(od) || is.na(od)) o else .rm_bdim(o, lv, B, .dim0(od))
-        } else if (is.list(o)) {
-          ods <- if (length(od) == 1L && !is.list(od)) rep(list(od), length(o))
-                 else if (length(od) == length(o)) as.list(od)
-                 else stop("lumos: `out_dims` must have length 1 or match the output list length", call. = FALSE)
-          Map(unb, o, ods)
-        } else {
-          o
+
+    run_one <- function(cur_args, B_cur) {
+      lumos_with_vmap(B_cur, function(lv) {
+        for (j in bat) cur_args[[j]] <- .add_bdim(cur_args[[j]], .dim0(dims[j]), lv)
+        out <- do.call(f, cur_args)
+        unb <- function(o, od) {
+          if (inherits(o, "torch_tensor")) {
+            if (is.null(od) || is.na(od)) o else .rm_bdim(o, lv, B_cur, .dim0(od))
+          } else if (is.list(o)) {
+            ods <- if (length(od) == 1L && !is.list(od)) rep(list(od), length(o))
+                   else if (length(od) == length(o)) as.list(od)
+                   else stop("lumos: `out_dims` must have length 1 or match the output list length", call. = FALSE)
+            res <- Map(unb, o, ods)
+            names(res) <- names(o)
+            res
+          } else {
+            o
+          }
         }
-      }
-      unb(out, out_dims)
-    }, randomness = randomness)
+        unb(out, out_dims)
+      }, randomness = randomness)
+    }
+
+    if (is.null(chunk_size) || chunk_size >= B) {
+      return(run_one(args, B))
+    }
+    splits <- lapply(bat, function(j) torch::torch_split(args[[j]], split_size = chunk_size, dim = dims[j]))
+    n_chunks <- length(splits[[1L]])
+    chunks_out <- vector("list", n_chunks)
+    for (c_idx in seq_len(n_chunks)) {
+      c_args <- args
+      for (k in seq_along(bat)) c_args[[bat[k]]] <- splits[[k]][[c_idx]]
+      B_cur <- c_args[[bat[1L]]]$size(dims[bat[1L]])
+      chunks_out[[c_idx]] <- run_one(c_args, B_cur)
+    }
+    .cat_chunks(chunks_out, out_dims)
   }
 }
 
@@ -302,12 +374,21 @@ lumos_vmap <- function(f, in_dims = 1L, out_dims = 1L, randomness = c("error", "
 lumos_jacrev <- function(f, argnums = 1L) {
   function(...) {
     args <- list(...)
-    a <- .argnum(argnums, length(args))
-    g <- function(z) { args[[a]] <- z; do.call(f, args) }
-    vj <- lumos_vjp(g, args[[a]])
+    a <- .argnums(argnums, length(args))
+    g <- function(...) {
+      zs <- list(...)
+      cur <- args
+      for (k in seq_along(a)) cur[[a[k]]] <- zs[[k]]
+      do.call(f, cur)
+    }
+    vj <- do.call(lumos_vjp, c(list(g), args[a]))
     E <- .basis(vj$value)
-    J <- lumos_vmap(vj$vjp_fn)(E)                      # [m, x...]
-    J$reshape(c(vj$value$shape, args[[a]]$shape))
+    J <- lumos_vmap(vj$vjp_fn)(E)                      # [m, x...] or list of [m, x_k...]
+    if (length(a) == 1L) {
+      J$reshape(c(vj$value$shape, args[[a]]$shape))
+    } else {
+      Map(function(jk, xk) jk$reshape(c(vj$value$shape, xk$shape)), J, args[a])
+    }
   }
 }
 
@@ -316,13 +397,16 @@ lumos_jacrev <- function(f, argnums = 1L) {
 lumos_jacfwd <- function(f, argnums = 1L) {
   function(...) {
     args <- list(...)
-    a <- .argnum(argnums, length(args))
-    x <- args[[a]]
-    g <- function(z) { args[[a]] <- z; do.call(f, args) }
-    J <- lumos_vmap(function(t) lumos_jvp(g, x, t)$jvp, out_dims = 1L)(.basis(x))   # [n, out...]
-    out_shape <- J$shape[-1]
-    J <- J$reshape(c(x$numel(), -1))$t()                # [out, n]
-    J$reshape(c(out_shape, x$shape))
+    a <- .argnums(argnums, length(args))
+    one <- function(idx) {
+      x <- args[[idx]]
+      g <- function(z) { cur <- args; cur[[idx]] <- z; do.call(f, cur) }
+      J <- lumos_vmap(function(t) lumos_jvp(g, x, t)$jvp, out_dims = 1L)(.basis(x))   # [n, out...]
+      out_shape <- J$shape[-1]
+      J <- J$reshape(c(x$numel(), -1))$t()                # [out, n]
+      J$reshape(c(out_shape, x$shape))
+    }
+    if (length(a) == 1L) one(a) else lapply(a, one)
   }
 }
 

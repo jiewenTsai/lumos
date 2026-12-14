@@ -177,3 +177,50 @@ test_that("negative dims, NULL in_dims, multi-output jvp/vmap, 1D unit_jacobian,
   expect_equal(H_ng$shape, c(5L, 4L, 4L))
   expect_lt(maxabs(H_ng[, 1, 1], 6 * X[, 1]), 1e-12)
 })
+
+test_that("has_aux, vector argnums, and vmap chunk_size work accurately", {
+  skip_if_no_ad()
+  a0 <- f64(c(1.0, -2.0, 0.5))
+  b0 <- f64(c(0.3, 1.5, -0.7))
+
+  # 1) has_aux = TRUE in grad and grad_and_value
+  f_aux <- function(a, b) {
+    s <- (a * b)$sum()
+    list(s^2, list(dot = s, norm_a = (a^2)$sum()))
+  }
+  r_gv <- lumos_grad_and_value(f_aux, argnums = c(1L, 2L), has_aux = TRUE)(a0, b0)
+  s_ref <- (a0 * b0)$sum()
+  expect_equal(as.numeric(r_gv$value), as.numeric(s_ref^2), tolerance = 1e-12)
+  expect_equal(as.numeric(r_gv$aux$dot), as.numeric(s_ref), tolerance = 1e-12)
+  expect_lt(maxabs(r_gv$grad[[1L]], s_ref * b0 * 2), 1e-12)
+  expect_lt(maxabs(r_gv$grad[[2L]], s_ref * a0 * 2), 1e-12)
+
+  r_g <- lumos_grad(f_aux, argnums = 1L, has_aux = TRUE)(a0, b0)
+  expect_lt(maxabs(r_g$grad, s_ref * b0 * 2), 1e-12)
+  expect_equal(as.numeric(r_g$aux$norm_a), as.numeric((a0^2)$sum()), tolerance = 1e-12)
+
+  # 2) Vector argnums in jacrev and jacfwd (2-block cross Jacobian)
+  g2 <- function(a, b) torch::torch_tanh(a * b + a^2)
+  jr <- lumos_jacrev(g2, argnums = c(1L, 2L))(a0, b0)
+  jf <- lumos_jacfwd(g2, argnums = c(1L, 2L))(a0, b0)
+  expect_length(jr, 2L)
+  expect_length(jf, 2L)
+  expect_lt(maxabs(jr[[1L]], jf[[1L]]), 1e-12)
+  expect_lt(maxabs(jr[[2L]], jf[[2L]]), 1e-12)
+  expect_lt(maxabs(jr[[1L]], lumos_jacrev(g2, argnums = 1L)(a0, b0)), 1e-12)
+  expect_lt(maxabs(jr[[2L]], lumos_jacrev(g2, argnums = 2L)(a0, b0)), 1e-12)
+
+  # 3) lumos_vmap chunk_size matches unchunked on non-divisible batch (B = 7, chunk_size = 3)
+  set.seed(14)
+  X7 <- f64(matrix(rnorm(28), 7, 4))
+  ref_v <- lumos_vmap(lumos_grad(f))(X7)
+  chk_v <- lumos_vmap(lumos_grad(f), chunk_size = 3L)(X7)
+  expect_lt(maxabs(chk_v, ref_v), 1e-12)
+
+  # chunk_size with named list output and out_dims = -1L
+  f_pair <- function(x) list(g = lumos_grad(f)(x), v = f(x))
+  ref_p <- lumos_vmap(f_pair, out_dims = list(1L, 1L))(X7)
+  chk_p <- lumos_vmap(f_pair, out_dims = list(1L, 1L), chunk_size = 2L)(X7)
+  expect_lt(maxabs(chk_p$g, ref_p$g), 1e-12)
+  expect_lt(maxabs(chk_p$v, ref_p$v), 1e-12)
+})

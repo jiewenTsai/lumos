@@ -24,21 +24,31 @@ lumos_laplace_solve <- function(log_joint_fn, u_init, max_iter = 40L, tol = 1e-1
   d <- as.integer(u_cur$numel())
   eye_d <- torch::torch_eye(d, dtype = torch::torch_float64(), device = dev)
 
+  use_vmap <- lumos_ad_available()
+
   eval_fgh <- function(u_val) {
     u_t <- u_val$detach()$clone()$requires_grad_(TRUE)
     lj <- log_joint_fn(u_t)
     neg_lj <- -lj
-    g <- torch::autograd_grad(neg_lj, u_t, create_graph = TRUE)[[1L]]
-    H_rows <- vector("list", d)
-    for (k in seq_len(d)) {
-      hk <- torch::autograd_grad(g[k], u_t, retain_graph = (k < d), allow_unused = TRUE)[[1L]]
-      H_rows[[k]] <- if (!is.null(hk) && !torch::is_undefined_tensor(hk)) {
-        hk$detach()
-      } else {
-        torch::torch_zeros(d, dtype = torch::torch_float64(), device = dev)
+    if (use_vmap) {
+      g <- .autograd_grad(neg_lj, u_t, create_graph = TRUE)[[1L]]
+      H <- lumos_with_vmap(d, function(lv) {
+        h <- .autograd_grad(g, u_t, .add_bdim(eye_d, 0L, lv), retain_graph = FALSE, create_graph = FALSE)[[1L]]
+        .rm_bdim(h, lv, d, 0L)
+      })$detach()
+    } else {
+      g <- torch::autograd_grad(neg_lj, u_t, create_graph = TRUE)[[1L]]
+      H_rows <- vector("list", d)
+      for (k in seq_len(d)) {
+        hk <- torch::autograd_grad(g[k], u_t, retain_graph = (k < d), allow_unused = TRUE)[[1L]]
+        H_rows[[k]] <- if (!is.null(hk) && !torch::is_undefined_tensor(hk)) {
+          hk$detach()
+        } else {
+          torch::torch_zeros(d, dtype = torch::torch_float64(), device = dev)
+        }
       }
+      H <- torch::torch_stack(H_rows, dim = 1L)
     }
-    H <- torch::torch_stack(H_rows, dim = 1L)
     H <- (H + H$t()) * td_scalar(0.5, device = dev)
     list(
       f = as.numeric(neg_lj$detach()$to(device = "cpu")$item()),
@@ -280,30 +290,50 @@ lumos_schur_solve <- function(log_joint_fn, u_p_init, u_q_init,
   n_q <- as.integer(uq_cur$numel())
   eye_q <- torch::torch_eye(n_q, dtype = torch::torch_float64(), device = dev)
 
+  use_vmap <- lumos_ad_available()
+
   eval_blocks <- function(up_val, uq_val) {
     up_t <- up_val$detach()$clone()$requires_grad_(TRUE)
     uq_t <- uq_val$detach()$clone()$requires_grad_(TRUE)
     neg_lj <- -log_joint_fn(up_t, uq_t)
-    gs <- torch::autograd_grad(neg_lj, list(up_t, uq_t), create_graph = TRUE, allow_unused = TRUE)
-    gp <- if (is.null(gs[[1L]]) || torch::is_undefined_tensor(gs[[1L]])) torch::torch_zeros_like(up_t) else gs[[1L]]
-    gq <- if (is.null(gs[[2L]]) || torch::is_undefined_tensor(gs[[2L]])) torch::torch_zeros_like(uq_t) else gs[[2L]]
+    if (use_vmap) {
+      gs <- .autograd_grad(neg_lj, list(up_t, uq_t), create_graph = TRUE)
+      gp <- gs[[1L]]
+      gq <- gs[[2L]]
+      # D_p = diag(H_pp) in a single backward pass
+      D_p <- .autograd_grad(gp$sum(), up_t, retain_graph = TRUE, create_graph = FALSE)[[1L]]$detach()
+      # B (n_p x n_q) and H_qq (n_q x n_q) in one batched backward pass
+      blk <- lumos_with_vmap(n_q, function(lv) {
+        hs <- .autograd_grad(gq, list(up_t, uq_t), .add_bdim(eye_q, 0L, lv), retain_graph = FALSE, create_graph = FALSE)
+        list(
+          B = .rm_bdim(hs[[1L]], lv, n_q, 1L),
+          Hqq = .rm_bdim(hs[[2L]], lv, n_q, 0L)
+        )
+      })
+      B <- blk$B$detach()
+      Hqq <- blk$Hqq$detach()
+    } else {
+      gs <- torch::autograd_grad(neg_lj, list(up_t, uq_t), create_graph = TRUE, allow_unused = TRUE)
+      gp <- if (is.null(gs[[1L]]) || torch::is_undefined_tensor(gs[[1L]])) torch::torch_zeros_like(up_t) else gs[[1L]]
+      gq <- if (is.null(gs[[2L]]) || torch::is_undefined_tensor(gs[[2L]])) torch::torch_zeros_like(uq_t) else gs[[2L]]
 
-    # D_p = diag(H_pp) in a single backward pass
-    dp_raw <- torch::autograd_grad(gp$sum(), up_t, retain_graph = TRUE, allow_unused = TRUE)[[1L]]
-    D_p <- if (!is.null(dp_raw) && !torch::is_undefined_tensor(dp_raw)) dp_raw$detach() else torch::torch_zeros_like(up_t)
+      # D_p = diag(H_pp) in a single backward pass
+      dp_raw <- torch::autograd_grad(gp$sum(), up_t, retain_graph = TRUE, allow_unused = TRUE)[[1L]]
+      D_p <- if (!is.null(dp_raw) && !torch::is_undefined_tensor(dp_raw)) dp_raw$detach() else torch::torch_zeros_like(up_t)
 
-    # B (n_p x n_q) and H_qq (n_q x n_q) in n_q backward passes
-    B_cols <- vector("list", n_q)
-    Hqq_rows <- vector("list", n_q)
-    z_p <- torch::torch_zeros(n_p, dtype = torch::torch_float64(), device = dev)
-    z_q <- torch::torch_zeros(n_q, dtype = torch::torch_float64(), device = dev)
-    for (j in seq_len(n_q)) {
-      hj <- torch::autograd_grad(gq[j], list(up_t, uq_t), retain_graph = (j < n_q), allow_unused = TRUE)
-      B_cols[[j]] <- if (!is.null(hj[[1L]]) && !torch::is_undefined_tensor(hj[[1L]])) hj[[1L]]$detach() else z_p
-      Hqq_rows[[j]] <- if (!is.null(hj[[2L]]) && !torch::is_undefined_tensor(hj[[2L]])) hj[[2L]]$detach() else z_q
+      # B (n_p x n_q) and H_qq (n_q x n_q) in n_q backward passes
+      B_cols <- vector("list", n_q)
+      Hqq_rows <- vector("list", n_q)
+      z_p <- torch::torch_zeros(n_p, dtype = torch::torch_float64(), device = dev)
+      z_q <- torch::torch_zeros(n_q, dtype = torch::torch_float64(), device = dev)
+      for (j in seq_len(n_q)) {
+        hj <- torch::autograd_grad(gq[j], list(up_t, uq_t), retain_graph = (j < n_q), allow_unused = TRUE)
+        B_cols[[j]] <- if (!is.null(hj[[1L]]) && !torch::is_undefined_tensor(hj[[1L]])) hj[[1L]]$detach() else z_p
+        Hqq_rows[[j]] <- if (!is.null(hj[[2L]]) && !torch::is_undefined_tensor(hj[[2L]])) hj[[2L]]$detach() else z_q
+      }
+      B <- torch::torch_stack(B_cols, dim = 2L)
+      Hqq <- torch::torch_stack(Hqq_rows, dim = 1L)
     }
-    B <- torch::torch_stack(B_cols, dim = 2L)
-    Hqq <- torch::torch_stack(Hqq_rows, dim = 1L)
     Hqq <- (Hqq + Hqq$t()) * td_scalar(0.5, device = dev)
 
     list(

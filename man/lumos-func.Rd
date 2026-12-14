@@ -18,12 +18,12 @@
 \usage{
 lumos_ad_available()
 lumos_torch_build()
-lumos_grad(f, argnums = 1L)
-lumos_grad_and_value(f, argnums = 1L)
+lumos_grad(f, argnums = 1L, has_aux = FALSE)
+lumos_grad_and_value(f, argnums = 1L, has_aux = FALSE)
 lumos_vjp(f, ...)
 lumos_jvp(f, primals, tangents)
 lumos_hvp(f, x, v)
-lumos_vmap(f, in_dims = 1L, out_dims = 1L, randomness = c("error", "same", "different"))
+lumos_vmap(f, in_dims = 1L, out_dims = 1L, randomness = c("error", "same", "different"), chunk_size = NULL)
 lumos_with_vmap(batch_size, f, randomness = c("error", "same", "different"))
 lumos_jacrev(f, argnums = 1L)
 lumos_jacfwd(f, argnums = 1L)
@@ -33,13 +33,15 @@ lumos_unit_jacobian(fn)
 }
 \arguments{
 \item{f}{A function of tensors.}
-\item{argnums}{Position (1-based) of the argument to differentiate.}
+\item{argnums}{Position(s) (1-based integer scalar or vector) of the argument(s) to differentiate.}
+\item{has_aux}{If \code{TRUE}, \code{f} returns \code{list(value, aux)} where \code{value} is differentiated and \code{aux} is returned unwrapped.}
 \item{...}{Arguments of \code{f}.}
 \item{primals, tangents}{A tensor or a list of tensors, matched in order.}
 \item{x, v}{Tensors of the same shape.}
-\item{in_dims}{Batched dimension of each argument (1-based; \code{NA} = not batched), recycled over the arguments.}
-\item{out_dims}{Dimension of the result that holds the batch (1-based).}
+\item{in_dims}{Batched dimension of each argument (1-based or negative; \code{NA}/\code{NULL} = not batched).}
+\item{out_dims}{Dimension of the result that holds the batch (1-based or negative).}
 \item{randomness}{Random calls inside vmap: \code{"error"}, \code{"same"} or \code{"different"}.}
+\item{chunk_size}{Optional positive integer chunk size for \code{lumos_vmap()} to bound peak memory on large batches.}
 \item{batch_size}{Size of the vmap batch.}
 \item{fsum}{Function of \code{X} (\code{[N, d]}) returning a scalar, the sum of independent unit terms.}
 \item{create_graph}{Keep the graph of the result so that it can be differentiated again.}

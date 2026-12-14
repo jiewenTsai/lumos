@@ -227,10 +227,20 @@ lumos_exact_hessian <- function(eval_fn, gr, par, tol = 1e-4, label = "lumos_exa
   H <- tryCatch({
     p_t <- torch::torch_tensor(unname(as.numeric(par)), dtype = torch::torch_float64())$clone()$requires_grad_(TRUE)
     val <- eval_fn(p_t)
-    g_t <- torch::autograd_grad(val, p_t, create_graph = TRUE)[[1L]]
-    do.call(cbind, lapply(seq_len(d), \(j) {
-      as.numeric(torch::autograd_grad(g_t[j], p_t, retain_graph = j < d)[[1L]]$to(device = "cpu"))
-    }))
+    if (lumos_ad_available()) {
+      g_t <- .autograd_grad(val, p_t, create_graph = TRUE)[[1L]]
+      eye_d <- torch::torch_eye(d, dtype = p_t$dtype, device = p_t$device)
+      H_t <- lumos_with_vmap(d, function(lv) {
+        h <- .autograd_grad(g_t, p_t, .add_bdim(eye_d, 0L, lv), retain_graph = FALSE, create_graph = FALSE)[[1L]]
+        .rm_bdim(h, lv, d, 0L)
+      })
+      as.matrix(H_t$detach()$to(device = "cpu"))
+    } else {
+      g_t <- torch::autograd_grad(val, p_t, create_graph = TRUE)[[1L]]
+      do.call(cbind, lapply(seq_len(d), \(j) {
+        as.numeric(torch::autograd_grad(g_t[j], p_t, retain_graph = j < d)[[1L]]$to(device = "cpu"))
+      }))
+    }
   }, error = function(e) e)
   why <- NULL
   if (inherits(H, "error")) {
