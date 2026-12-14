@@ -222,10 +222,15 @@ lumos_hess_pd <- function(ev, tol = 1e-10) {
 
 # 精確 Hessian：eval_fn(p_t) 是 torch 的純量目標函數，對梯度再反傳一次。再用兩個固定方向的中央差分 H v
 # （用 gr）逐分量比對，相對差超過 tol 就回傳 NULL 並發 message（前綴 label）。perturb(H) 只給測試用
-lumos_exact_hessian <- function(eval_fn, gr, par, tol = 1e-4, label = "lumos_exact_hessian", perturb = NULL) {
+lumos_exact_hessian <- function(eval_fn, gr, par, tol = 1e-4, label = "lumos_exact_hessian", perturb = NULL, device = NULL) {
   d <- length(par)
+  dev <- if (is.null(device)) NULL else lumos_device(device)
   H <- tryCatch({
-    p_t <- torch::torch_tensor(unname(as.numeric(par)), dtype = torch::torch_float64())$clone()$requires_grad_(TRUE)
+    p_t <- if (is.null(dev)) {
+      torch::torch_tensor(unname(as.numeric(par)), dtype = torch::torch_float64())$clone()$requires_grad_(TRUE)
+    } else {
+      torch::torch_tensor(unname(as.numeric(par)), dtype = torch::torch_float64(), device = dev)$clone()$requires_grad_(TRUE)
+    }
     val <- eval_fn(p_t)
     if (lumos_ad_available()) {
       g_t <- .autograd_grad(val, p_t, create_graph = TRUE)[[1L]]
@@ -294,10 +299,106 @@ lumos_mem_budget <- function(override = NULL) {
   max(2.5e8, 0.25 * avail)
 }
 
+.lumos_hw_cache <- new.env(parent = emptyenv())
+
+# Windows CUDA 執行 NVRTC（如 special_log_ndtr）時需能在 PATH 找到 torch/lib 下的 nvrtc64_*.dll
+.lumos_ensure_cuda_path <- function() {
+  if (!identical(.Platform$OS.type, "windows")) return(invisible(FALSE))
+  if (isTRUE(.lumos_hw_cache$cuda_path_set)) return(invisible(TRUE))
+  lib_dir <- file.path(system.file(package = "torch"), "lib")
+  if (nzchar(lib_dir) && dir.exists(lib_dir)) {
+    cur <- Sys.getenv("PATH", unset = "")
+    norm_lib <- normalizePath(lib_dir, winslash = "\\", mustWork = FALSE)
+    parts <- strsplit(cur, ";", fixed = TRUE)[[1L]]
+    if (!any(tolower(parts) == tolower(norm_lib))) {
+      Sys.setenv(PATH = paste(norm_lib, cur, sep = ";"))
+    }
+    .lumos_hw_cache$cuda_path_set <- TRUE
+    return(invisible(TRUE))
+  }
+  invisible(FALSE)
+}
+
+# 檢查本機 CUDA GPU 是否可用且支援 strict float64（結果快取；Apple MPS 不支援 float64，回傳 FALSE）
+lumos_cuda_f64_available <- function() {
+  if (exists("cuda_f64", envir = .lumos_hw_cache, inherits = FALSE)) {
+    return(get("cuda_f64", envir = .lumos_hw_cache, inherits = FALSE))
+  }
+  ok <- tryCatch({
+    if (!torch::torch_is_installed() || !torch::cuda_is_available()) return(FALSE)
+    .lumos_ensure_cuda_path()
+    x <- torch::torch_tensor(1.0, dtype = torch::torch_float64(), device = torch::torch_device("cuda"))
+    y <- (x + x)$to(device = "cpu")
+    isTRUE(x$device$type == "cuda" && x$dtype == torch::torch_float64() && as.numeric(y) == 2.0)
+  }, error = function(e) FALSE)
+  assign("cuda_f64", isTRUE(ok), envir = .lumos_hw_cache)
+  isTRUE(ok)
+}
+
+# 選擇或驗證 float64 計算裝置："auto" 優先選支援 float64 的 CUDA GPU，否則回落 "cpu"
+lumos_device <- function(device = "auto") {
+  if (is.null(device)) return(NULL)
+  if (inherits(device, "torch_device")) {
+    if (identical(device$type, "cuda")) .lumos_ensure_cuda_path()
+    return(device)
+  }
+  if (!is.character(device) || length(device) != 1L || is.na(device) || !nzchar(device)) {
+    stop("lumos: `device` must be NULL, a torch_device, or a length-1 character string", call. = FALSE)
+  }
+  if (identical(device, "auto")) {
+    if (lumos_cuda_f64_available()) return(torch::torch_device("cuda"))
+    return(torch::torch_device("cpu"))
+  }
+  if (identical(device, "cpu")) {
+    return(torch::torch_device("cpu"))
+  }
+  if (grepl("^cuda(:[0-9]+)?$", device)) {
+    if (!lumos_cuda_f64_available()) {
+      stop("lumos: CUDA float64 device requested but CUDA GPU is not available", call. = FALSE)
+    }
+    .lumos_ensure_cuda_path()
+    return(torch::torch_device(device))
+  }
+  if (identical(device, "mps")) {
+    stop("lumos: Apple MPS does not support strict float64; use device = \"cpu\" or \"auto\"", call. = FALSE)
+  }
+  torch::torch_device(device)
+}
+
+# 依工作負載給出 CPU torch 建議執行緒數：
+# - "default"（IRT / GLMM / CCREM / 中小批次）：上限 4 緒，避免 OpenMP 同步反拖慢
+# - "dense"（大型稠密矩陣 d >= 500）：上限 16 緒
+# - "worker"（平行模擬如 SimDesign 內部的單一 worker）：依 workers 均分實體核心，多 worker 時自然降到 1 緒
+lumos_auto_threads <- function(workload = c("default", "dense", "worker"), workers = 1L) {
+  workload <- match.arg(workload)
+  workers <- max(1L, as.integer(workers))
+  n_phys <- tryCatch({
+    p <- parallel::detectCores(logical = FALSE)
+    if (is.na(p) || p < 1L) parallel::detectCores(logical = TRUE) else p
+  }, error = function(e) 1L)
+  if (is.na(n_phys) || n_phys < 1L) n_phys <- 1L
+  n_phys <- as.integer(n_phys)
+  switch(
+    workload,
+    default = min(4L, n_phys),
+    dense = min(16L, n_phys),
+    worker = {
+      per <- max(1L, as.integer(floor(n_phys / workers)))
+      if (workers > 1L) min(2L, per) else min(4L, per)
+    }
+  )
+}
+
 # 在呼叫者的函數裡設 torch 的執行緒數，離開時用 on.exit 還原（不改全域設定）。
+# n 可以是整數、NULL，或 "auto"/"default"/"dense"/"worker"。
 # n 是 NULL 或已經是 n 時什麼都不做，所以巢狀呼叫只在最外層設、最外層還原
 lumos_local_threads <- function(n, envir = parent.frame()) {
   if (is.null(n)) return(invisible(NULL))
+  if (is.character(n) && length(n) == 1L) {
+    wl <- if (identical(n, "auto")) "default" else n
+    n <- lumos_auto_threads(wl)
+  }
+  n <- as.integer(n)
   old <- torch::torch_get_num_threads()
   if (old == n) return(invisible(NULL))
   torch::torch_set_num_threads(n)

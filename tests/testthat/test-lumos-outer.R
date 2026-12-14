@@ -105,6 +105,48 @@ test_that("local threads are set for the caller and restored on exit", {
   expect_null(lumos_local_threads(NULL))
 })
 
+test_that("lumos_auto_threads and lumos_device work cleanly across CPU and CUDA float64", {
+  skip_if_no_torch()
+  th_def <- lumos_auto_threads("default")
+  th_den <- lumos_auto_threads("dense")
+  th_wrk <- lumos_auto_threads("worker", workers = 8L)
+  expect_true(is.integer(th_def) && th_def >= 1L && th_def <= 4L)
+  expect_true(is.integer(th_den) && th_den >= th_def && th_den <= 16L)
+  expect_true(is.integer(th_wrk) && th_wrk >= 1L && th_wrk <= 2L)
+
+  old <- torch::torch_get_num_threads()
+  inner_auto <- NA_integer_
+  f_auto <- function() {
+    lumos_local_threads("auto")
+    inner_auto <<- torch::torch_get_num_threads()
+  }
+  f_auto()
+  expect_equal(inner_auto, th_def)
+  expect_equal(torch::torch_get_num_threads(), old)
+
+  expect_null(lumos_device(NULL))
+  expect_identical(lumos_device("cpu")$type, "cpu")
+  expect_error(lumos_device("mps"), "float64")
+  dev_auto <- lumos_device("auto")
+  expect_true(dev_auto$type %in% c("cpu", "cuda"))
+  expect_identical(dev_auto$type == "cuda", lumos_cuda_f64_available())
+
+  if (lumos_cuda_f64_available()) {
+    dev_g <- lumos_device("cuda")
+    # Verify Windows NVRTC PATH fix: t_log_ndtr on CUDA works without manual PATH setup
+    z_g <- torch::torch_tensor(c(-15, 0, 5), dtype = torch::torch_float64(), device = dev_g)
+    expect_true(all(is.finite(as.numeric(t_log_ndtr(z_g)$to(device = "cpu")))))
+    # Verify lumos_exact_hessian and lumos_laplace_solve with device = "cuda"
+    A_g <- torch::torch_tensor(diag(c(2, 3, 4)), dtype = torch::torch_float64(), device = dev_g)
+    eval_g <- function(p) 0.5 * (p * torch::torch_matmul(A_g, p))$sum()
+    gr_g <- function(p) c(2, 3, 4) * p
+    H_g <- lumos_exact_hessian(eval_g, gr_g, c(1, -1, 0.5), device = dev_g)
+    expect_lt(max(abs(H_g - diag(c(2, 3, 4)))), 1e-12)
+    lap_g <- lumos_laplace_solve(function(u) -eval_g(u), c(1, -1, 0.5), device = "cuda")
+    expect_lt(max(abs(lap_g$mode)), 1e-11)
+  }
+})
+
 test_that("old jaba_* posterior names are deprecated aliases", {
   skip_if_no_torch()
   expect_warning(ln <- jaba_laplace_normal(loc = c(0, 1), scale = c(1, 2)), "lumos_laplace_normal")

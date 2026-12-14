@@ -10,8 +10,8 @@ DSL-free pure R \pkg{torch} inference solvers returning \code{lumos_laplace_norm
 \code{lumos_gva_solve()} (whitened antithetic Gaussian variational approximation).
 }
 \usage{
-lumos_laplace_solve(log_joint_fn, u_init, max_iter = 40L, tol = 1e-10, damping = 1e-6)
-lumos_schur_solve(log_joint_fn, u_p_init, u_q_init, max_iter = 40L, tol = 1e-10, damping = 1e-6)
+lumos_laplace_solve(log_joint_fn, u_init, max_iter = 40L, tol = 1e-10, damping = 1e-6, device = NULL)
+lumos_schur_solve(log_joint_fn, u_p_init, u_q_init, max_iter = 40L, tol = 1e-10, damping = 1e-6, device = NULL)
 lumos_gva_solve(log_joint_fn, d_u, cov = c("full", "diag"), n_mc = 16L, max_iter = 300L, lr = 0.05, seed = 1L, device = NULL)
 }
 \arguments{
