@@ -62,7 +62,49 @@ t_multigammaln <- function(x, p) {
   torch_internal_fn("torch_special_multigammaln")(x, as.integer(p))
 }
 
+t_xlogy <- function(x, y) {
+  torch_internal_fn("torch_special_xlogy")(x, y)
+}
+
+t_entr <- function(x) {
+  torch_internal_fn("torch_special_entr")(x)
+}
+
+t_gammainc <- function(a, x) {
+  torch_internal_fn("torch_special_gammainc")(a, x)
+}
+
+t_gammaincc <- function(a, x) {
+  torch_internal_fn("torch_special_gammaincc")(a, x)
+}
+
 # ---- 線性代數分解封裝 ----
+
+t_cholesky_ex <- function(a, upper = FALSE, check_errors = FALSE) {
+  torch_internal_fn("torch_linalg_cholesky_ex")(a, upper = upper, check_errors = check_errors)
+}
+
+t_solve_triangular <- function(a, b, upper = FALSE, left = TRUE, unitriangular = FALSE) {
+  torch_internal_fn("torch_linalg_solve_triangular")(
+    a,
+    b,
+    upper = upper,
+    left = left,
+    unitriangular = unitriangular
+  )
+}
+
+t_slogdet <- function(a) {
+  torch_internal_fn("torch_linalg_slogdet")(a)
+}
+
+t_eigh <- function(a, UPLO = "L") {
+  torch_internal_fn("torch_linalg_eigh")(a, UPLO = UPLO)
+}
+
+t_eigvalsh <- function(a, UPLO = "L") {
+  torch_internal_fn("torch_linalg_eigvalsh")(a, UPLO = UPLO)
+}
 
 t_ldl_factor <- function(x, hermitian = FALSE) {
   torch_internal_fn("torch_linalg_ldl_factor")(x, hermitian = hermitian)
@@ -106,6 +148,15 @@ torch_internal_check <- function(test_inherit = TRUE) {
     "torch_special_xlog1py",
     "torch_special_logit",
     "torch_special_multigammaln",
+    "torch_special_xlogy",
+    "torch_special_entr",
+    "torch_special_gammainc",
+    "torch_special_gammaincc",
+    "torch_linalg_cholesky_ex",
+    "torch_linalg_solve_triangular",
+    "torch_linalg_slogdet",
+    "torch_linalg_eigh",
+    "torch_linalg_eigvalsh",
     "torch_linalg_ldl_factor",
     "torch_linalg_ldl_solve",
     "torch_linalg_lu_factor",
