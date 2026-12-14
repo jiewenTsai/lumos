@@ -1,0 +1,41 @@
+#!/bin/sh
+# lumos configure: build the function transforms (lumos_grad, lumos_vmap, ...)
+# against the libtorch of the installed R torch when it is there; otherwise
+# build a stub, so that lumos still installs and lumos_ad_available() is FALSE.
+# Set LUMOS_NO_AD=1 to force the stub.
+
+: "${R_HOME=$(R RHOME)}"
+RSCRIPT="${R_HOME}/bin/Rscript"
+
+use_stub() {
+  echo "lumos: $1; building without the function transforms (lumos_ad_available() will be FALSE)"
+  sed -e "s|@LUMOS_OBJECTS@|lumos_stub.o|" \
+      -e "s|@LUMOS_CPPFLAGS@||" \
+      -e "s|@LUMOS_LIBS@||" src/Makevars.in > src/Makevars
+  exit 0
+}
+
+if [ "${LUMOS_NO_AD}" = "1" ]; then use_stub "LUMOS_NO_AD=1"; fi
+
+TORCH_HOME=$("${RSCRIPT}" -e 'cat(system.file(package = "torch"))' 2>/dev/null)
+[ -n "${TORCH_HOME}" ] || use_stub "R package torch not found"
+
+INC="${TORCH_HOME}/include"
+LIB="${TORCH_HOME}/lib"
+for h in torch.h ATen/functorch/DynamicLayer.h torch/csrc/autograd/autograd.h; do
+  [ -f "${INC}/${h}" ] || use_stub "libtorch headers not found (${INC}/${h}); run torch::install_torch()"
+done
+found_lib() { [ -f "${LIB}/lib$1.so" ] || [ -f "${LIB}/lib$1.dylib" ]; }
+for l in lantern torch_cpu c10; do
+  found_lib "$l" || use_stub "libtorch library lib$l not found in ${LIB}; run torch::install_torch()"
+done
+[ -f "${TORCH_HOME}/build-version" ] || use_stub "torch build-version not found"
+TORCH_VERSION=$(head -n 1 "${TORCH_HOME}/build-version")
+
+echo "lumos: building the function transforms against libtorch ${TORCH_VERSION} (${TORCH_HOME})"
+CPPFLAGS="-I\"${INC}\" -I\"${INC}/torch/csrc/api/include\" -Ivendor -D_GLIBCXX_USE_CXX11_ABI=1 -DLUMOS_TORCH_BUILD='\"${TORCH_VERSION}\"'"
+LIBS="-L\"${LIB}\" -llantern -ltorch_cpu -lc10 -Wl,-rpath,\"${LIB}\""
+sed -e "s|@LUMOS_OBJECTS@|lumos_core.o lumos_func.o|" \
+    -e "s|@LUMOS_CPPFLAGS@|${CPPFLAGS}|" \
+    -e "s|@LUMOS_LIBS@|${LIBS}|" src/Makevars.in > src/Makevars
+exit 0

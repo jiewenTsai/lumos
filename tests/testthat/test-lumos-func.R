@@ -1,0 +1,114 @@
+# Function transforms (src/lumos_core.cpp, src/lumos_func.cpp, R/torch_func.R)
+
+skip_if_no_ad <- function() {
+  skip_if_not(torch::torch_is_installed(), "torch not installed")
+  skip_if_not(lumos_ad_available(), "lumos built without the function transforms or against another torch")
+}
+f64 <- function(x) torch::torch_tensor(x, dtype = torch::torch_float64())
+maxabs <- function(a, b) as.numeric((a - b)$abs()$max())
+
+# f(x) = sum(tanh(A x)): grad = A' (1 - t^2), Hessian = A' diag(-2 t (1 - t^2)) A
+set.seed(1)
+A <- f64(matrix(rnorm(12), 3, 4))
+f <- function(x) torch::torch_tanh(torch::torch_matmul(A, x))$sum()
+F <- function(x) torch::torch_tanh(torch::torch_matmul(A, x))
+g_true <- function(x) { t <- F(x); torch::torch_matmul(A$t(), 1 - t^2) }
+H_true <- function(x) { t <- F(x); torch::torch_matmul(A$t() * (-2 * t * (1 - t^2)), A) }
+J_true <- function(x) (1 - F(x)^2)$unsqueeze(2) * A
+x0 <- f64(rnorm(4))
+X <- f64(matrix(rnorm(20), 5, 4))
+
+test_that("grad, grad_and_value and argnums", {
+  skip_if_no_ad()
+  expect_lt(maxabs(lumos_grad(f)(x0), g_true(x0)), 1e-12)
+  gv <- lumos_grad_and_value(f)(x0)
+  expect_equal(as.numeric(gv$value), as.numeric(f(x0)))
+  h <- function(a, x) (a * x)$sum()^2
+  a0 <- f64(c(1, 2, 3, 4))
+  expect_lt(maxabs(lumos_grad(h, argnums = 2L)(a0, x0), (a0 * x0)$sum() * a0 * 2), 1e-12)  # not 2 * <0-dim double>: R torch gives float32
+})
+
+test_that("jvp, vjp and hvp", {
+  skip_if_no_ad()
+  v <- f64(c(1, 0, -1, 2))
+  expect_lt(maxabs(lumos_jvp(F, x0, v)$jvp, torch::torch_matmul(J_true(x0), v)), 1e-12)
+  vj <- lumos_vjp(F, x0)
+  u <- f64(c(1, -1, 0.5))
+  expect_lt(maxabs(vj$vjp_fn(u), torch::torch_matmul(J_true(x0)$t(), u)), 1e-12)
+  expect_lt(maxabs(lumos_hvp(f, x0, v), torch::torch_matmul(H_true(x0), v)), 1e-12)
+  r <- lumos_jvp(function(x) (x^3)$sum(), f64(c(1, 2, 3)), f64(c(1, 0, 1)))
+  expect_equal(as.numeric(r$jvp), 30)
+})
+
+test_that("jacrev, jacfwd and hessian match the closed form", {
+  skip_if_no_ad()
+  expect_lt(maxabs(lumos_jacrev(F)(x0), J_true(x0)), 1e-12)
+  expect_lt(maxabs(lumos_jacfwd(F)(x0), J_true(x0)), 1e-12)
+  expect_equal(lumos_jacfwd(F)(x0)$shape, c(3L, 4L))
+  expect_lt(maxabs(lumos_hessian(f)(x0), H_true(x0)), 1e-12)
+})
+
+test_that("transforms compose: vmap over grad, jacobians and hessian; grad of grad", {
+  skip_if_no_ad()
+  rows <- function(fun) torch::torch_stack(lapply(seq_len(5), \(i) fun(X[i, ])))
+  expect_lt(maxabs(lumos_vmap(lumos_grad(f))(X), rows(g_true)), 1e-12)
+  expect_lt(maxabs(lumos_vmap(lumos_jacrev(F))(X), rows(J_true)), 1e-12)
+  expect_lt(maxabs(lumos_vmap(lumos_jacfwd(F))(X), rows(J_true)), 1e-12)
+  expect_lt(maxabs(lumos_vmap(lumos_hessian(f))(X), rows(H_true)), 1e-11)
+  gg <- lumos_grad(function(z) lumos_grad(function(y) (y^3)$sum())(z)$sum())(f64(c(0.1, 0.3)))
+  expect_equal(as.numeric(gg), c(0.6, 1.8), tolerance = 1e-12)
+  expect_lt(maxabs(lumos_jacrev(lumos_grad(f))(x0), H_true(x0)), 1e-12)
+})
+
+test_that("vmap batches a per-example function and handles unbatched arguments", {
+  skip_if_no_ad()
+  M <- f64(matrix(c(1, 2, 3, 4), 2))
+  Z <- f64(matrix(1:6, 3, 2))
+  g <- lumos_vmap(function(z, M) torch::torch_matmul(M, z)$sum(), in_dims = c(1L, NA))
+  expect_equal(as.numeric(g(Z, M)), as.numeric(torch::torch_matmul(Z, M$t())$sum(2)))
+})
+
+test_that("unit Hessians match the closed form and allow a third derivative", {
+  skip_if_no_ad()
+  set.seed(2)
+  N <- 200L; d <- 3L
+  B <- torch::torch_tensor(matrix(rnorm(d * d), d), dtype = torch::torch_float64(), requires_grad = TRUE)
+  w <- f64(runif(N))
+  Xu <- torch::torch_randn(N, d, dtype = torch::torch_float64(), requires_grad = TRUE)
+  fsum <- function(X) (torch::nnf_softplus(torch::torch_matmul(X, B$t()))$sum(2) + 0.5 * w * (X^2)$sum(2))$sum()
+  H <- lumos_unit_hessian(fsum, create_graph = TRUE)(Xu)
+  s <- torch::torch_sigmoid(torch::torch_matmul(Xu$detach(), B$detach()$t()))
+  Ht <- torch::torch_einsum("nk,ki,kj->nij", list(s * (1 - s), B$detach(), B$detach())) +
+    w$view(c(N, 1, 1)) * torch::torch_eye(d, dtype = torch::torch_float64())
+  expect_lt(maxabs(H$detach(), Ht), 1e-12)
+  gB <- torch::autograd_grad(torch::torch_logdet(H)$sum(), B)[[1]]
+  g <- torch::autograd_grad(fsum(Xu), Xu, create_graph = TRUE)[[1]]
+  H2 <- torch::torch_stack(lapply(seq_len(d), \(k) torch::autograd_grad(g[, k]$sum(), Xu, retain_graph = TRUE,
+    create_graph = TRUE)[[1]]), 3)
+  gB2 <- torch::autograd_grad(torch::torch_logdet(H2)$sum(), B)[[1]]
+  expect_lt(maxabs(gB, gB2), 1e-10)
+  # the same blocks from vmap(hessian(f_i))
+  # tensor first: `0.5 * wi` would turn 0.5 into a [1] tensor and the output into shape [1]
+  fi <- function(x, wi) torch::nnf_softplus(torch::torch_matmul(B$detach(), x))$sum() + wi * (x^2)$sum() * 0.5
+  Hv <- lumos_vmap(lumos_hessian(fi), in_dims = c(1L, 1L))(Xu$detach()[1:20, ], w[1:20])
+  expect_lt(maxabs(Hv, Ht[1:20, , ]), 1e-12)
+})
+
+test_that("unit Jacobians match the closed form", {
+  skip_if_no_ad()
+  C <- f64(matrix(rnorm(8), 2, 4))
+  fn <- function(X) torch::torch_tanh(torch::torch_matmul(X, C$t()))
+  J <- lumos_unit_jacobian(fn)(X)
+  expect_equal(J$shape, c(5L, 2L, 4L))
+  expect_lt(maxabs(J, (1 - fn(X)^2)$unsqueeze(3) * C$unsqueeze(1)), 1e-12)
+})
+
+test_that("levels are closed after an error", {
+  skip_if_no_ad()
+  expect_error(lumos_with_vmap(2L, function(lv) stop("boom")), "boom")
+  expect_error(lumos_grad(function(x) stop("boom"))(x0), "boom")
+  expect_error(lumos_jvp(function(x) stop("boom"), x0, x0), "boom")
+  expect_error(lumos_grad(function(x) x * 2)(x0), "scalar")
+  expect_equal(.Call(lumos:::C_lumos_depth), 0L)
+  expect_lt(maxabs(lumos_grad(f)(x0), g_true(x0)), 1e-12)
+})

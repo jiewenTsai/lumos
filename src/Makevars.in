@@ -1,0 +1,7 @@
+# Generated into Makevars by ./configure: the full build links the libtorch of
+# the installed R torch (rebuild lumos after upgrading torch); the stub build
+# has no libtorch dependency.
+CXX_STD = CXX17
+OBJECTS = @LUMOS_OBJECTS@
+PKG_CPPFLAGS = @LUMOS_CPPFLAGS@
+PKG_LIBS = @LUMOS_LIBS@
