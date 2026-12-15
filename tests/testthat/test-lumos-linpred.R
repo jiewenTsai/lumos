@@ -1,0 +1,169 @@
+# lumos_linpred_fgh(): f, g and the Louis Hessian against torch autograd on the same model
+
+# torch reference: f(psi) with the same eta, the gradient and Hessian by autograd
+linpred_ref <- function(y, unit, family, term_psi, term_theta, n_psi, nodes, lw, offset, A, coef, psi,
+                        trials = NULL, sigma = NULL) {
+  dt <- torch::torch_float64()
+  tf <- function(x) torch::torch_tensor(as.numeric(x), dtype = dt)
+  n <- length(y)
+  Q <- dim(nodes)[1]
+  K <- dim(nodes)[2]
+  U <- dim(nodes)[3]
+  # node values of each row: n x Q x K
+  th <- torch::torch_tensor(aperm(nodes[, , unit, drop = FALSE], c(3, 1, 2)), dtype = dt)
+  ps <- torch::torch_tensor(psi, dtype = dt, requires_grad = TRUE)
+  fval <- function(ps) {
+    eta <- tf(offset)$unsqueeze(2)$expand(c(n, Q))
+    if (!is.null(A)) for (k in seq_len(K)) eta <- eta + tf(A[, k])$unsqueeze(2) * th[, , k]
+    for (t in seq_along(term_theta)) {
+      has <- !is.na(term_psi[, t])
+      idx <- ifelse(has, term_psi[, t], 1L)
+      v <- ps[torch::torch_tensor(idx, dtype = torch::torch_long())] * tf(ifelse(has, coef[, t], 0))
+      v <- v$unsqueeze(2)
+      if (!is.na(term_theta[t])) v <- v * th[, , term_theta[t]]
+      eta <- eta + v
+    }
+    yy <- tf(y)$unsqueeze(2)
+    ll <- switch(family,
+      bernoulli_logit = yy * eta - torch::nnf_softplus(eta, threshold = 1e6),
+      binomial_logit = yy * eta - tf(trials)$unsqueeze(2) * torch::nnf_softplus(eta, threshold = 1e6) +
+        tf(lchoose(trials, y))$unsqueeze(2),
+      poisson_log = yy * eta - torch::torch_exp(eta) - tf(lgamma(y + 1))$unsqueeze(2),
+      normal = {
+        sg <- tf(rep_len(sigma, n))$unsqueeze(2)
+        -0.5 * ((yy - eta) / sg)^2 - 0.5 * log(2 * pi) - torch::torch_log(sg)
+      }
+    )
+    Lq <- torch::torch_zeros(U, Q, dtype = dt)$index_add(1L, torch::torch_tensor(unit, dtype = torch::torch_long()), ll)
+    torch::torch_logsumexp(torch::torch_tensor(t(lw), dtype = dt) + Lq, dim = 2L)$sum()
+  }
+  f <- fval(ps)
+  g <- torch::autograd_grad(f, ps, create_graph = TRUE)[[1]]
+  H <- do.call(rbind, lapply(seq_len(n_psi), function(k) as.numeric(torch::autograd_grad(g[k], ps, retain_graph = TRUE)[[1]])))
+  list(f = f$item(), g = as.numeric(g), H = H)
+}
+
+check_linpred <- function(case) {
+  obj <- do.call(lumos_linpred, case[c("y", "unit", "family", "term_psi", "term_theta", "n_psi", "K", "Q", "trials")])
+  got <- lumos_linpred_fgh(obj, case$psi, case$nodes, case$lw, case$offset, case$A, case$coef, case$sigma, need = 2L)
+  ref <- do.call(linpred_ref, case[c("y", "unit", "family", "term_psi", "term_theta", "n_psi", "nodes", "lw", "offset",
+    "A", "coef", "psi", "trials", "sigma")])
+  expect_lt(abs(got$f - ref$f), 1e-10 * (1 + abs(ref$f)))
+  expect_lt(max(abs(got$g - ref$g)), 1e-10 * (1 + max(abs(ref$g))))
+  expect_lt(max(abs(got$H - ref$H)), 1e-10 * max(abs(ref$H)))
+  expect_equal(got$H, t(got$H), tolerance = 1e-12)
+  f0 <- lumos_linpred_fgh(obj, case$psi, case$nodes, case$lw, case$offset, case$A, case$coef, case$sigma, need = 0L)
+  expect_identical(names(f0), "f")
+  expect_equal(f0$f, got$f, tolerance = 1e-14)
+}
+
+# nodes Q x K x U around unit centres, log weights with the N(0, I) prior of theta and a Gaussian rule
+make_nodes <- function(U, K, q1 = 3L) {
+  gh <- list(z = c(-1.7320508075688772, 0, 1.7320508075688772), w = c(1 / 6, 2 / 3, 1 / 6))
+  if (q1 == 5L) gh <- list(z = c(-2.856970013872806, -1.355626179974266, 0, 1.355626179974266, 2.856970013872806),
+    w = c(0.011257411327721, 0.222075922005613, 0.533333333333333, 0.222075922005613, 0.011257411327721))
+  g <- as.matrix(expand.grid(rep(list(seq_along(gh$z)), K)))
+  Q <- nrow(g)
+  nodes <- array(0, c(Q, K, U))
+  lw <- matrix(0, Q, U)
+  for (u in seq_len(U)) {
+    cen <- stats::rnorm(K, 0, 0.4)
+    scl <- stats::runif(K, 0.5, 0.9)
+    for (k in seq_len(K)) nodes[, k, u] <- cen[k] + scl[k] * gh$z[g[, k]]
+    lw[, u] <- rowSums(log(matrix(gh$w[g], Q))) - 0.5 * rowSums(matrix(nodes[, , u], Q)^2) + sum(log(scl))
+  }
+  list(nodes = nodes, lw = lw, Q = Q)
+}
+
+test_that("lumos_linpred_fgh matches torch: bernoulli, random intercept and slope with crossed effects (type c)", {
+  skip_if_not_installed("torch")
+  set.seed(11)
+  N <- 40L; J <- 4L; Tt <- 3L
+  d <- expand.grid(person = seq_len(N), item = seq_len(J), occ = seq_len(Tt))
+  tt <- c(0, 0.5, 1)
+  nd <- make_nodes(N, 2L)
+  n <- nrow(d)
+  sd1 <- 1.1; sd2 <- 0.6
+  psi <- c(0.3, stats::rnorm(J, 0, 0.5), stats::rnorm(Tt, 0, 0.3))   # gam, b, tau
+  case <- list(
+    y = stats::rbinom(n, 1, 0.5), unit = d$person, family = "bernoulli_logit",
+    term_psi = cbind(1L, 1L + d$item, 1L + J + d$occ), term_theta = c(NA, NA, NA), n_psi = 1L + J + Tt,
+    K = 2L, Q = nd$Q, nodes = nd$nodes, lw = nd$lw, offset = rep(0.2, n),
+    A = cbind(sd1, sd2 * tt[d$occ]), coef = cbind(tt[d$occ], -1, 1), psi = psi, trials = NULL, sigma = NULL)
+  check_linpred(case)
+})
+
+test_that("lumos_linpred_fgh matches torch: 2PL with discriminations in psi (psi x theta terms)", {
+  skip_if_not_installed("torch")
+  set.seed(12)
+  N <- 50L; J <- 5L
+  d <- expand.grid(person = seq_len(N), item = seq_len(J))
+  nd <- make_nodes(N, 1L, 5L)
+  n <- nrow(d)
+  psi <- c(stats::runif(J, 0.6, 1.6), stats::rnorm(J, 0, 0.7))   # a_j, d_j
+  case <- list(
+    y = stats::rbinom(n, 1, 0.5), unit = d$person, family = "bernoulli_logit",
+    term_psi = cbind(d$item, J + d$item), term_theta = c(1L, NA), n_psi = 2L * J,
+    K = 1L, Q = nd$Q, nodes = nd$nodes, lw = nd$lw, offset = rep(0, n),
+    A = NULL, coef = cbind(rep(1, n), rep(1, n)), psi = psi, trials = NULL, sigma = NULL)
+  check_linpred(case)
+})
+
+test_that("lumos_linpred_fgh matches torch: poisson random slope CCREM with item slopes and missing terms", {
+  skip_if_not_installed("torch")
+  set.seed(13)
+  N <- 30L; J <- 6L
+  d <- expand.grid(person = seq_len(N), item = seq_len(J))
+  d <- d[stats::runif(nrow(d)) < 0.8, ]   # unbalanced
+  x <- stats::rnorm(nrow(d))
+  nd <- make_nodes(N, 2L)
+  n <- nrow(d)
+  slope_psi <- ifelse(d$item <= 4L, J + d$item, NA)   # items 5, 6 have no random slope
+  psi <- c(stats::rnorm(J, 0, 0.3), stats::rnorm(J, 0, 0.2))
+  case <- list(
+    y = stats::rpois(n, 2), unit = d$person, family = "poisson_log",
+    term_psi = cbind(d$item, slope_psi), term_theta = c(NA, NA), n_psi = 2L * J,
+    K = 2L, Q = nd$Q, nodes = nd$nodes, lw = nd$lw, offset = rep(0.1, n),
+    A = cbind(0.5, 0.3 * x), coef = cbind(1, x), psi = psi, trials = NULL, sigma = NULL)
+  check_linpred(case)
+})
+
+test_that("lumos_linpred_fgh matches torch: binomial with K = 3 and a psi x theta term", {
+  skip_if_not_installed("torch")
+  set.seed(14)
+  N <- 20L; J <- 3L
+  d <- expand.grid(person = seq_len(N), item = seq_len(J))
+  nd <- make_nodes(N, 3L)
+  n <- nrow(d)
+  tr <- sample(2:6, n, replace = TRUE)
+  psi <- c(stats::rnorm(J, 0, 0.4), stats::runif(J, 0.5, 1.2))
+  case <- list(
+    y = stats::rbinom(n, tr, 0.4), unit = d$person, family = "binomial_logit",
+    term_psi = cbind(d$item, J + d$item), term_theta = c(NA, 3L), n_psi = 2L * J,
+    K = 3L, Q = nd$Q, nodes = nd$nodes, lw = nd$lw, offset = rep(0, n),
+    A = matrix(rep(c(0.7, 0.4, 0), each = n), n), coef = cbind(rep(-1, n), rep(1, n)), psi = psi, trials = tr, sigma = NULL)
+  check_linpred(case)
+})
+
+test_that("lumos_linpred_fgh matches torch: normal with row-specific sigma", {
+  skip_if_not_installed("torch")
+  set.seed(15)
+  N <- 25L; J <- 4L
+  d <- expand.grid(person = seq_len(N), item = seq_len(J))
+  nd <- make_nodes(N, 1L, 5L)
+  n <- nrow(d)
+  psi <- stats::rnorm(J)
+  case <- list(
+    y = stats::rnorm(n), unit = d$person, family = "normal",
+    term_psi = cbind(d$item), term_theta = NA_integer_, n_psi = J,
+    K = 1L, Q = nd$Q, nodes = nd$nodes, lw = nd$lw, offset = rep(0, n),
+    A = cbind(rep(0.8, n)), coef = cbind(rep(1, n)), psi = psi, trials = NULL, sigma = stats::runif(n, 0.5, 1.5))
+  check_linpred(case)
+})
+
+test_that("lumos_linpred() refuses out-of-range indices", {
+  expect_error(lumos_linpred(c(0, 1), c(1, 1), term_psi = cbind(c(1L, 3L)), term_theta = NA, n_psi = 2L, K = 1L, Q = 3L),
+    "out of 1..n_psi")
+  expect_error(lumos_linpred(c(0, 1), c(1, 1), term_psi = cbind(c(1L, 2L)), term_theta = 2L, n_psi = 2L, K = 1L, Q = 3L),
+    "out of 1..K")
+})

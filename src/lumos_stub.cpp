@@ -33,6 +33,8 @@ SEXP lumos_tape_run(SEXP, SEXP) { return lumos_unavailable(); }
 SEXP lumos_tape_info(SEXP) { return lumos_unavailable(); }
 SEXP lumos_tape_is_dyn(SEXP) { return lumos_unavailable(); }
 
+SEXP lumos_linpred_fgh(SEXP, SEXP, SEXP, SEXP);  // lumos_linpred.cpp (plain C++, both builds)
+
 static const R_CallMethodDef call_methods[] = {
     {"lumos_fwad_enter", (DL_FUNC)&lumos_fwad_enter, 0},
     {"lumos_fwad_exit", (DL_FUNC)&lumos_fwad_exit, 1},
@@ -54,6 +56,7 @@ static const R_CallMethodDef call_methods[] = {
     {"lumos_tape_run", (DL_FUNC)&lumos_tape_run, 2},
     {"lumos_tape_info", (DL_FUNC)&lumos_tape_info, 1},
     {"lumos_tape_is_dyn", (DL_FUNC)&lumos_tape_is_dyn, 1},
+    {"lumos_linpred_fgh", (DL_FUNC)&lumos_linpred_fgh, 4},
     {NULL, NULL, 0}};
 
 void R_init_lumos(DllInfo* dll) {
