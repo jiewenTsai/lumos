@@ -24,6 +24,13 @@ void* core_make_dual(void* primal, void* tangent, int64_t fwad_level);
 std::vector<void*> core_unpack_dual(void* dual, int64_t fwad_level);
 std::vector<void*> core_grad(const std::vector<void*>& outs, const std::vector<void*>& ins,
                              const std::vector<void*>& gos, bool retain_graph, bool create_graph);
+void* core_tape_begin(const std::vector<void*>& inputs);
+std::string core_tape_end(void* h, const std::vector<void*>& outputs);
+std::vector<void*> core_tape_run(void* h, const std::vector<void*>& inputs);
+void core_tape_free(void* h);
+int core_tape_is_dyn(void* x);
+std::vector<double> core_tape_info(void* h);
+std::vector<std::string> core_tape_ops(void* h);
 
 // C++ exceptions become R errors after the C++ frames have unwound.
 #define LUMOS_BEGIN \
@@ -147,6 +154,85 @@ SEXP lumos_remove_batch_dim(SEXP x, SEXP level, SEXP batch_size, SEXP out_dim) {
                             (int64_t)Rf_asInteger(out_dim)); LUMOS_END
   return XPtrTorchTensor(r);
 }
+// ---- tape: record once, replay from C++ (lumos_tape.cpp) ----
+static void tape_finalizer(SEXP x) {
+  void* h = R_ExternalPtrAddr(x);
+  if (h) {
+    core_tape_free(h);
+    R_ClearExternalPtr(x);
+  }
+}
+static void* tape_ptr(SEXP x) {
+  if (TYPEOF(x) != EXTPTRSXP || !R_ExternalPtrAddr(x)) Rf_error("lumos: not a live tape");
+  return R_ExternalPtrAddr(x);
+}
+SEXP lumos_tape_begin(SEXP inputs) {
+  if (TYPEOF(inputs) != VECSXP) Rf_error("lumos: `inputs` must be a list of tensors");
+  void* h = nullptr;
+  LUMOS_BEGIN
+  std::vector<XPtrTorchTensor> k;
+  std::vector<void*> in;
+  for (R_xlen_t j = 0; j < Rf_xlength(inputs); ++j) in.push_back(raw(VECTOR_ELT(inputs, j), k));
+  h = core_tape_begin(in);
+  LUMOS_END
+  SEXP x = PROTECT(R_MakeExternalPtr(h, Rf_install("lumos_tape"), R_NilValue));
+  R_RegisterCFinalizerEx(x, tape_finalizer, TRUE);
+  UNPROTECT(1);
+  return x;
+}
+// outputs: a list of tensors, or NULL to abandon. Returns "" or the reason the tape cannot be replayed.
+SEXP lumos_tape_end(SEXP tape, SEXP outputs) {
+  void* h = tape_ptr(tape);
+  if (!Rf_isNull(outputs) && (TYPEOF(outputs) != VECSXP || Rf_xlength(outputs) == 0)) {
+    Rf_error("lumos: `outputs` must be NULL or a non-empty list of tensors");
+  }
+  std::string why;
+  LUMOS_BEGIN
+  std::vector<XPtrTorchTensor> k;
+  std::vector<void*> o;
+  if (!Rf_isNull(outputs)) {
+    for (R_xlen_t j = 0; j < Rf_xlength(outputs); ++j) o.push_back(raw(VECTOR_ELT(outputs, j), k));
+  }
+  why = core_tape_end(h, o);
+  LUMOS_END
+  return Rf_mkString(why.c_str());
+}
+SEXP lumos_tape_run(SEXP tape, SEXP inputs) {
+  void* h = tape_ptr(tape);
+  if (TYPEOF(inputs) != VECSXP) Rf_error("lumos: `inputs` must be a list of tensors");
+  std::vector<void*> res;
+  LUMOS_BEGIN
+  std::vector<XPtrTorchTensor> k;
+  std::vector<void*> in;
+  for (R_xlen_t j = 0; j < Rf_xlength(inputs); ++j) in.push_back(raw(VECTOR_ELT(inputs, j), k));
+  res = core_tape_run(h, in);
+  LUMOS_END
+  SEXP out = PROTECT(Rf_allocVector(VECSXP, res.size()));
+  for (size_t j = 0; j < res.size(); ++j) SET_VECTOR_ELT(out, j, XPtrTorchTensor(res[j]));
+  UNPROTECT(1);
+  return out;
+}
+SEXP lumos_tape_is_dyn(SEXP x) {
+  int v = -1;
+  LUMOS_BEGIN std::vector<XPtrTorchTensor> k; v = core_tape_is_dyn(raw(x, k)); LUMOS_END
+  return Rf_ScalarInteger(v);
+}
+SEXP lumos_tape_info(SEXP tape) {
+  void* h = tape_ptr(tape);
+  std::vector<double> v;
+  std::vector<std::string> ops;
+  LUMOS_BEGIN v = core_tape_info(h); ops = core_tape_ops(h); LUMOS_END
+  SEXP out = PROTECT(Rf_allocVector(VECSXP, 2));
+  SEXP num = PROTECT(Rf_allocVector(REALSXP, v.size()));
+  for (size_t j = 0; j < v.size(); ++j) REAL(num)[j] = v[j];
+  SEXP nm = PROTECT(Rf_allocVector(STRSXP, ops.size()));
+  for (size_t j = 0; j < ops.size(); ++j) SET_STRING_ELT(nm, j, Rf_mkChar(ops[j].c_str()));
+  SET_VECTOR_ELT(out, 0, num);
+  SET_VECTOR_ELT(out, 1, nm);
+  UNPROTECT(3);
+  return out;
+}
+
 SEXP lumos_torch_build() {
 #ifdef LUMOS_TORCH_BUILD
   return Rf_mkString(LUMOS_TORCH_BUILD);
@@ -171,6 +257,11 @@ static const R_CallMethodDef call_methods[] = {
     {"lumos_torch_build", (DL_FUNC)&lumos_torch_build, 0},
     {"lumos_add_batch_dim", (DL_FUNC)&lumos_add_batch_dim, 3},
     {"lumos_remove_batch_dim", (DL_FUNC)&lumos_remove_batch_dim, 4},
+    {"lumos_tape_begin", (DL_FUNC)&lumos_tape_begin, 1},
+    {"lumos_tape_end", (DL_FUNC)&lumos_tape_end, 2},
+    {"lumos_tape_run", (DL_FUNC)&lumos_tape_run, 2},
+    {"lumos_tape_info", (DL_FUNC)&lumos_tape_info, 1},
+    {"lumos_tape_is_dyn", (DL_FUNC)&lumos_tape_is_dyn, 1},
     {NULL, NULL, 0}};
 
 void R_init_lumos(DllInfo* dll) {

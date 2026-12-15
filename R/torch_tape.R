@@ -1,0 +1,85 @@
+#' Record a function once and replay it from C++
+#'
+#' `lumos_tape(f, inputs)` evaluates `f(inputs[[1]], inputs[[2]], ...)` once in
+#' eager mode and records the aten operators it calls. The returned function
+#' replays them from C++ through the dispatcher: one call from R per
+#' evaluation instead of one per operator. Autograd sees the same operators as
+#' in the eager run, so gradients and higher derivatives of the replay work as
+#' usual.
+#'
+#' Like any trace, the tape keeps the control flow and every scalar read in R
+#' (for example with `$item()`) of the recording run, and tensors that are not
+#' inputs are kept as constants. Check the replay against `f` (values and
+#' gradients) before relying on it; `check` does that at the recording inputs.
+#'
+#' @param f An R function of tensors returning one tensor or an unnamed list of tensors.
+#' @param inputs A list of tensors: the arguments of `f`.
+#' @param check Compare the replay with `f` at `inputs` (value, and the gradient
+#'   with respect to inputs that require grad) to a relative `tol`.
+#' @param tol Relative tolerance of the check.
+#' @return A function of the same arguments as `f` that replays the tape (returning a tensor or a list, as `f`
+#'   does), with attributes `n_ops` (operators replayed), `n_recorded`, `n_folded`, `n_dead` and `ops`. An error
+#'   says why when the recording cannot be replayed or the check fails.
+#' @export
+lumos_tape <- function(f, inputs, check = TRUE, tol = 1e-10) {
+  stopifnot(is.list(inputs), all(vapply(inputs, inherits, logical(1), "torch_tensor")))
+  tp <- .Call(C_lumos_tape_begin, inputs)
+  y <- tryCatch(do.call(f, inputs), error = function(e) {
+    .Call(C_lumos_tape_end, tp, NULL)
+    stop(e)
+  })
+  single <- inherits(y, "torch_tensor")
+  if (!single && !(is.list(y) && length(y) > 0L && all(vapply(y, inherits, logical(1), "torch_tensor")))) {
+    .Call(C_lumos_tape_end, tp, NULL)
+    stop("lumos_tape: f must return a tensor or a non-empty list of tensors", call. = FALSE)
+  }
+  why <- .Call(C_lumos_tape_end, tp, if (single) list(y) else unname(y))
+  if (nzchar(why)) stop("lumos_tape: cannot replay: ", why, call. = FALSE)
+  info <- .Call(C_lumos_tape_info, tp)
+  nms <- if (single) NULL else names(y)
+  g <- if (single) {
+    function(...) .Call(C_lumos_tape_run, tp, list(...))[[1]]
+  } else {
+    function(...) {
+      r <- .Call(C_lumos_tape_run, tp, list(...))
+      names(r) <- nms
+      r
+    }
+  }
+  if (check) {
+    why <- tape_check(f, g, inputs, tol)
+    if (nzchar(why)) stop("lumos_tape: check failed: ", why, call. = FALSE)
+  }
+  structure(g, n_ops = info[[1]][1], n_consts = info[[1]][2], n_recorded = info[[1]][5], n_folded = info[[1]][6],
+    n_dead = info[[1]][7], ops = info[[2]], class = c("lumos_tape", "function"))
+}
+
+tape_check <- function(f, g, inputs, tol) {
+  req <- which(vapply(inputs, \(x) x$requires_grad, logical(1)))
+  one <- function(h) {
+    y <- do.call(h, inputs)
+    if (inherits(y, "torch_tensor")) y <- list(y)
+    tot <- Reduce(`+`, lapply(y, \(v) v$sum()))
+    gr <- if (length(req) > 0L && tot$requires_grad) {
+      lapply(.autograd_grad(list(tot), inputs[req]), \(t) as.numeric(t$detach()$cpu()))
+    } else list()
+    list(y = unlist(lapply(y, \(v) as.numeric(v$detach()$cpu()))), gr = gr)
+  }
+  a <- one(f)
+  b <- one(g)
+  close <- function(u, v) length(u) == length(v) && all(is.finite(v) == is.finite(u)) &&
+    all(abs(u - v)[is.finite(u)] <= tol * pmax(1, abs(u[is.finite(u)])))
+  if (!close(a$y, b$y)) return(sprintf("replay value differs from f (max diff %.3g)", max(abs(a$y - b$y))))
+  for (j in seq_along(a$gr)) {
+    if (!close(a$gr[[j]], b$gr[[j]])) return(sprintf("replay gradient %d differs from f (max diff %.3g)", j,
+      max(abs(a$gr[[j]] - b$gr[[j]]))))
+  }
+  ""
+}
+
+#' @export
+print.lumos_tape <- function(x, ...) {
+  cat(sprintf("<lumos_tape: %d operators replayed (%d recorded, %d folded, %d dropped), %d constants>\n",
+    attr(x, "n_ops"), attr(x, "n_recorded"), attr(x, "n_folded"), attr(x, "n_dead"), attr(x, "n_consts")))
+  invisible(x)
+}

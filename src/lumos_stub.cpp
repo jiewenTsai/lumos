@@ -27,6 +27,11 @@ SEXP lumos_unpack_dual(SEXP, SEXP) { return lumos_unavailable(); }
 SEXP lumos_autograd_grad(SEXP, SEXP, SEXP, SEXP, SEXP) { return lumos_unavailable(); }
 SEXP lumos_add_batch_dim(SEXP, SEXP, SEXP) { return lumos_unavailable(); }
 SEXP lumos_remove_batch_dim(SEXP, SEXP, SEXP, SEXP) { return lumos_unavailable(); }
+SEXP lumos_tape_begin(SEXP) { return lumos_unavailable(); }
+SEXP lumos_tape_end(SEXP, SEXP) { return lumos_unavailable(); }
+SEXP lumos_tape_run(SEXP, SEXP) { return lumos_unavailable(); }
+SEXP lumos_tape_info(SEXP) { return lumos_unavailable(); }
+SEXP lumos_tape_is_dyn(SEXP) { return lumos_unavailable(); }
 
 static const R_CallMethodDef call_methods[] = {
     {"lumos_fwad_enter", (DL_FUNC)&lumos_fwad_enter, 0},
@@ -44,6 +49,11 @@ static const R_CallMethodDef call_methods[] = {
     {"lumos_torch_build", (DL_FUNC)&lumos_torch_build, 0},
     {"lumos_add_batch_dim", (DL_FUNC)&lumos_add_batch_dim, 3},
     {"lumos_remove_batch_dim", (DL_FUNC)&lumos_remove_batch_dim, 4},
+    {"lumos_tape_begin", (DL_FUNC)&lumos_tape_begin, 1},
+    {"lumos_tape_end", (DL_FUNC)&lumos_tape_end, 2},
+    {"lumos_tape_run", (DL_FUNC)&lumos_tape_run, 2},
+    {"lumos_tape_info", (DL_FUNC)&lumos_tape_info, 1},
+    {"lumos_tape_is_dyn", (DL_FUNC)&lumos_tape_is_dyn, 1},
     {NULL, NULL, 0}};
 
 void R_init_lumos(DllInfo* dll) {
