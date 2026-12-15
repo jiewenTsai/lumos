@@ -55,6 +55,21 @@ check_linpred <- function(case) {
   f0 <- lumos_linpred_fgh(obj, case$psi, case$nodes, case$lw, case$offset, case$A, case$coef, case$sigma, need = 0L)
   expect_identical(names(f0), "f")
   expect_equal(f0$f, got$f, tolerance = 1e-14)
+  # need = 3: tr_j = sum_ab Ainv_ab dH_ab / dpsi_j, against central differences of H
+  P <- length(case$psi)
+  M <- crossprod(matrix(stats::rnorm(P * P), P)) / P + diag(P)
+  Ainv <- solve(M)
+  got3 <- lumos_linpred_fgh(obj, case$psi, case$nodes, case$lw, case$offset, case$A, case$coef, case$sigma,
+    need = 3L, Ainv = Ainv)
+  expect_equal(got3$H, got$H, tolerance = 1e-14)
+  h <- 1e-5
+  fd <- vapply(seq_len(P), function(j) {
+    e <- replace(numeric(P), j, h)
+    Hp <- lumos_linpred_fgh(obj, case$psi + e, case$nodes, case$lw, case$offset, case$A, case$coef, case$sigma)$H
+    Hm <- lumos_linpred_fgh(obj, case$psi - e, case$nodes, case$lw, case$offset, case$A, case$coef, case$sigma)$H
+    sum(Ainv * (Hp - Hm)) / (2 * h)
+  }, numeric(1))
+  expect_lt(max(abs(got3$tr - fd)), 1e-6 * (1 + max(abs(fd))))
 }
 
 # nodes Q x K x U around unit centres, log weights with the N(0, I) prior of theta and a Gaussian rule

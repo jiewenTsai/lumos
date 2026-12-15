@@ -12,6 +12,13 @@
 // Hessian of eta in psi is zero and B_uq = sum_r s_rq d_rq d_rq', with s the
 // second derivative of the row log likelihood in eta and d_rq = d eta / d psi.
 //
+// need = 3 also returns tr_j = sum_u tr(Ainv d_j H_u) for a given symmetric
+// matrix Ainv (the inverse of the joint negative Hessian), which gives the
+// gradient of (1/2) log det for the third-order (TMC) mean correction. With
+// d_j w_q = w_q (G_qj - gbar_j) and d_j s_rq = s3_rq d_rqj:
+//   tr_j(u) = sum_q w_q [sum_r (s3_rq c_rq + 2 s_rq e_rq) d_rqj + x_q (G_qj - gbar_j)] - 2 (H_u Ainv gbar)_j
+// with c_rq = d_rq' Ainv d_rq, e_rq = d_rq' Ainv G_q and x_q = tr(Ainv B_q) + G_q' Ainv G_q.
+//
 // Everything that depends on the outer parameters (nodes, log weights,
 // offset, A, c, sigma) is computed by the caller at each outer point; the
 // kernel only needs doubles, so it builds with and without libtorch. Rows are
@@ -34,7 +41,7 @@ namespace {
 enum Family { BERNOULLI_LOGIT = 1, BINOMIAL_LOGIT = 2, POISSON_LOG = 3, NORMAL = 4 };
 
 // log likelihood of one row, its derivative (residual) and second derivative in eta
-inline void row_ll(int fam, double y, double n, double sig, double eta, double& ll, double& res, double& s) {
+inline void row_ll(int fam, double y, double n, double sig, double eta, double& ll, double& res, double& s, double& s3) {
   switch (fam) {
     case BERNOULLI_LOGIT:
     case BINOMIAL_LOGIT: {
@@ -51,6 +58,7 @@ inline void row_ll(int fam, double y, double n, double sig, double eta, double& 
       ll = y * eta - n * sp;
       res = y - n * p;
       s = -n * p * (1.0 - p);
+      s3 = s * (1.0 - 2.0 * p);
       break;
     }
     case POISSON_LOG: {
@@ -58,6 +66,7 @@ inline void row_ll(int fam, double y, double n, double sig, double eta, double& 
       ll = y * eta - mu;
       res = y - mu;
       s = -mu;
+      s3 = -mu;
       break;
     }
     default: {  // NORMAL, identity link, sd sig
@@ -65,6 +74,7 @@ inline void row_ll(int fam, double y, double n, double sig, double eta, double& 
       ll = -0.5 * r * r * iv;
       res = r * iv;
       s = -iv;
+      s3 = 0.0;
       break;
     }
   }
@@ -118,7 +128,7 @@ extern "C" {
 // st: list(family, y, trials (or NULL), ord (0-based), off (length U + 1), term_psi (n x T, 0-based, -1 = no psi in
 //     this row), term_theta (length T, 0-based, -1 = no theta factor), n_psi, K, Q)
 // dyn: list(nodes (Q x K x U), lw (Q x U), offset (n), A (n x K or NULL), coef (n x T), sigma (n or 1, normal only))
-// need: 0 = f, 1 = f and g, 2 = f, g and H
+// need: 0 = f, 1 = f and g, 2 = f, g and H, 3 = also tr (needs dyn$Ainv, n_psi x n_psi)
 SEXP lumos_linpred_fgh(SEXP st, SEXP dyn, SEXP psi_, SEXP need_) {
   const int fam = Rf_asInteger(elt(st, "family"));
   const int P = Rf_asInteger(elt(st, "n_psi")), K = Rf_asInteger(elt(st, "K")), Q = Rf_asInteger(elt(st, "Q"));
@@ -150,9 +160,11 @@ SEXP lumos_linpred_fgh(SEXP st, SEXP dyn, SEXP psi_, SEXP need_) {
   }
   if (Rf_length(psi_) != P || TYPEOF(psi_) != REALSXP) Rf_error("lumos_linpred: psi must be double of length n_psi");
   const double* psi = REAL(psi_);
+  const double* Ainv = need >= 3 ? dbl(dyn, "Ainv", (R_xlen_t)P * P) : nullptr;
 
   double f = 0.0;
-  std::vector<double> g(need >= 1 ? P : 0, 0.0), H(need >= 2 ? (size_t)P * P : 0, 0.0);
+  std::vector<double> g(need >= 1 ? P : 0, 0.0), H(need >= 2 ? (size_t)P * P : 0, 0.0), tr(need >= 3 ? P : 0, 0.0);
+  std::vector<double> Al, v, tv, s3_s, ag;
   // per-unit scratch: local index of each psi touched by the unit's rows
   std::vector<int> loc(P, -1), touched;
   std::vector<double> L(Q), w(Q), G, gb, Hl, res_s, s_s;
@@ -185,6 +197,7 @@ SEXP lumos_linpred_fgh(SEXP st, SEXP dyn, SEXP psi_, SEXP need_) {
       res_s.resize((size_t)nr * Q);
       s_s.resize((size_t)nr * Q);
     }
+    if (need >= 3) s3_s.resize((size_t)nr * Q);
     const double* nd = nodes + (size_t)u * Q * K;  // nodes[q + Q * (k + K * u)]
     double cst = 0.0;
     for (int i = 0; i < nr; ++i) {
@@ -204,8 +217,8 @@ SEXP lumos_linpred_fgh(SEXP st, SEXP dyn, SEXP psi_, SEXP need_) {
         for (int t = 0; t < T; ++t)
           if (jloc[(size_t)i * T + t] >= 0 && tth[t] >= 0)
             eta += dco[(size_t)i * T + t] * psi[tpsi[(R_xlen_t)t * n + r]] * nd[q + (size_t)Q * tth[t]];
-        double ll, res, s;
-        row_ll(fam, yr, nn, sg, eta, ll, res, s);
+        double ll, res, s, s3 = 0.0;
+        row_ll(fam, yr, nn, sg, eta, ll, res, s, s3);
         L[q] += ll;
         if (need >= 1) {
           double* Gq = &G[(size_t)q * m];
@@ -220,6 +233,7 @@ SEXP lumos_linpred_fgh(SEXP st, SEXP dyn, SEXP psi_, SEXP need_) {
           res_s[(size_t)i * Q + q] = res;
           s_s[(size_t)i * Q + q] = s;
         }
+        if (need >= 3) s3_s[(size_t)i * Q + q] = s3;
       }
     }
     // posterior node weights and the unit's log marginal
@@ -270,12 +284,66 @@ SEXP lumos_linpred_fgh(SEXP st, SEXP dyn, SEXP psi_, SEXP need_) {
         }
       }
       for (int a = 0; a < m; ++a)
-        for (int b = 0; b < m; ++b) H[(size_t)touched[a] * P + touched[b]] += Hl[(size_t)a * m + b] - gb[a] * gb[b];
+        for (int b = 0; b < m; ++b) {
+          Hl[(size_t)a * m + b] -= gb[a] * gb[b];
+          H[(size_t)touched[a] * P + touched[b]] += Hl[(size_t)a * m + b];
+        }
+    }
+    if (need >= 3) {
+      Al.resize((size_t)m * m);
+      for (int a = 0; a < m; ++a)
+        for (int b = 0; b < m; ++b) Al[(size_t)a * m + b] = Ainv[touched[a] + (size_t)P * touched[b]];
+      tv.assign(m, 0.0);
+      v.resize(m);
+      int da[64];
+      double dv[64];
+      if (T > 64) Rf_error("lumos_linpred: need = 3 supports at most 64 terms");
+      for (int q = 0; q < Q; ++q) {
+        const double* Gq = &G[(size_t)q * m];
+        double gAg = 0.0;
+        for (int a = 0; a < m; ++a) {
+          double z = 0.0;
+          for (int b = 0; b < m; ++b) z += Al[(size_t)a * m + b] * Gq[b];
+          v[a] = z;
+          gAg += Gq[a] * z;
+        }
+        double trAB = 0.0;
+        for (int i = 0; i < nr; ++i) {
+          int nd_ = 0;
+          for (int t = 0; t < T; ++t) {
+            const int a = jloc[(size_t)i * T + t];
+            if (a < 0) continue;
+            da[nd_] = a;
+            dv[nd_] = dco[(size_t)i * T + t] * (tth[t] >= 0 ? nd[q + (size_t)Q * tth[t]] : 1.0);
+            ++nd_;
+          }
+          if (nd_ == 0) continue;
+          double c = 0.0, e = 0.0;
+          for (int t1 = 0; t1 < nd_; ++t1) {
+            e += dv[t1] * v[da[t1]];
+            for (int t2 = 0; t2 < nd_; ++t2) c += dv[t1] * dv[t2] * Al[(size_t)da[t1] * m + da[t2]];
+          }
+          const double s = s_s[(size_t)i * Q + q], s3 = s3_s[(size_t)i * Q + q];
+          trAB += s * c;
+          const double k = w[q] * (s3 * c + 2.0 * s * e);
+          for (int t = 0; t < nd_; ++t) tv[da[t]] += k * dv[t];
+        }
+        const double xq = w[q] * (trAB + gAg);
+        for (int a = 0; a < m; ++a) tv[a] += xq * (Gq[a] - gb[a]);
+      }
+      ag.assign(m, 0.0);
+      for (int a = 0; a < m; ++a)
+        for (int b = 0; b < m; ++b) ag[a] += Al[(size_t)a * m + b] * gb[b];
+      for (int a = 0; a < m; ++a) {
+        double z = 0.0;
+        for (int b = 0; b < m; ++b) z += Hl[(size_t)a * m + b] * ag[b];
+        tr[touched[a]] += tv[a] - 2.0 * z;
+      }
     }
     for (int a = 0; a < m; ++a) loc[touched[a]] = -1;
   }
 
-  const int nout = 1 + (need >= 1) + (need >= 2);
+  const int nout = 1 + (need >= 1) + (need >= 2) + (need >= 3);
   SEXP out = PROTECT(Rf_allocVector(VECSXP, nout));
   SEXP nms = PROTECT(Rf_allocVector(STRSXP, nout));
   SET_VECTOR_ELT(out, 0, Rf_ScalarReal(f));
@@ -294,6 +362,13 @@ SEXP lumos_linpred_fgh(SEXP st, SEXP dyn, SEXP psi_, SEXP need_) {
       for (int b = 0; b < P; ++b) h[a + (size_t)P * b] = H[(size_t)a * P + b];
     SET_VECTOR_ELT(out, 2, Hs);
     SET_STRING_ELT(nms, 2, Rf_mkChar("H"));
+    UNPROTECT(1);
+  }
+  if (need >= 3) {
+    SEXP ts = PROTECT(Rf_allocVector(REALSXP, P));
+    std::copy(tr.begin(), tr.end(), REAL(ts));
+    SET_VECTOR_ELT(out, 3, ts);
+    SET_STRING_ELT(nms, 3, Rf_mkChar("tr"));
     UNPROTECT(1);
   }
   Rf_setAttrib(out, R_NamesSymbol, nms);

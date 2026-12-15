@@ -67,13 +67,18 @@ lumos_linpred <- function(y, unit, family = c("bernoulli_logit", "binomial_logit
 #' @param A Numeric n x K matrix of `theta` coefficients, or `NULL`.
 #' @param coef Numeric n x T matrix of term coefficients (`c`).
 #' @param sigma Residual SD (normal only), length 1 or n.
-#' @param need 0: `f`; 1: `f` and `g`; 2: `f`, `g` and `H`.
-#' @return `lumos_linpred_fgh()`: a list with `f`, and `g` and `H` as asked.
+#' @param need 0: `f`; 1: `f` and `g`; 2: `f`, `g` and `H`; 3: also `tr`.
+#' @param Ainv Symmetric n_psi x n_psi matrix, needed for `need = 3`: `tr[j]` is the sum over units of
+#'   \eqn{\mathrm{tr}(A^{-1} \partial H_u / \partial \psi_j)}, so with `Ainv` the inverse of the joint negative Hessian
+#'   the gradient of \eqn{\frac12 \log\det} of that Hessian is `-tr / 2` plus the prior's share.
+#' @return `lumos_linpred_fgh()`: a list with `f`, and `g`, `H` and `tr` as asked.
 #' @export
-lumos_linpred_fgh <- function(obj, psi, nodes, lw, offset, A = NULL, coef = NULL, sigma = NULL, need = 2L) {
+lumos_linpred_fgh <- function(obj, psi, nodes, lw, offset, A = NULL, coef = NULL, sigma = NULL, need = 2L,
+                              Ainv = NULL) {
   stopifnot(inherits(obj, "lumos_linpred"))
+  if (need >= 3L && is.null(Ainv)) stop("lumos_linpred_fgh: need = 3 needs Ainv", call. = FALSE)
   dyn <- list(nodes = as.double(nodes), lw = as.double(lw), offset = as.double(offset),
     A = if (is.null(A)) NULL else as.double(A), coef = if (is.null(coef)) NULL else as.double(coef),
-    sigma = if (is.null(sigma)) NULL else as.double(sigma))
+    sigma = if (is.null(sigma)) NULL else as.double(sigma), Ainv = if (is.null(Ainv)) NULL else as.double(Ainv))
   .Call(C_lumos_linpred_fgh, unclass(obj), dyn, as.double(psi), as.integer(need))
 }

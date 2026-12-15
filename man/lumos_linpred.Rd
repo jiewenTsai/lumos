@@ -26,7 +26,8 @@ lumos_linpred_fgh(
   A = NULL,
   coef = NULL,
   sigma = NULL,
-  need = 2L
+  need = 2L,
+  Ainv = NULL
 )
 }
 \arguments{
@@ -65,12 +66,16 @@ term. `NULL` for no `psi` terms.}
 
 \item{sigma}{Residual SD (normal only), length 1 or n.}
 
-\item{need}{0: `f`; 1: `f` and `g`; 2: `f`, `g` and `H`.}
+\item{need}{0: `f`; 1: `f` and `g`; 2: `f`, `g` and `H`; 3: also `tr`.}
+
+\item{Ainv}{Symmetric n_psi x n_psi matrix, needed for `need = 3`: `tr[j]` is the sum over units of
+\eqn{\mathrm{tr}(A^{-1} \partial H_u / \partial \psi_j)}, so with `Ainv` the inverse of the joint negative Hessian
+the gradient of \eqn{\frac12 \log\det} of that Hessian is `-tr / 2` plus the prior's share.}
 }
 \value{
 `lumos_linpred()`: a prepared object for `lumos_linpred_fgh()`.
 
-`lumos_linpred_fgh()`: a list with `f`, and `g` and `H` as asked.
+`lumos_linpred_fgh()`: a list with `f`, and `g`, `H` and `tr` as asked.
 }
 \description{
 `lumos_linpred()` prepares, and `lumos_linpred_fgh()` evaluates, the log

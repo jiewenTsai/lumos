@@ -7,7 +7,7 @@
 lumos_tape(f, inputs, check = TRUE, tol = 1e-10)
 }
 \arguments{
-\item{f}{An R function of tensors returning one tensor.}
+\item{f}{An R function of tensors returning one tensor or an unnamed list of tensors.}
 
 \item{inputs}{A list of tensors: the arguments of `f`.}
 
@@ -17,9 +17,9 @@ with respect to inputs that require grad) to a relative `tol`.}
 \item{tol}{Relative tolerance of the check.}
 }
 \value{
-A function of the same arguments as `f` that replays the tape, with
-  attributes `n_ops` and `ops`; or `NULL` with a `"reason"` attribute when the
-  recording cannot be replayed or the check fails.
+A function of the same arguments as `f` that replays the tape (returning a tensor or a list, as `f`
+  does), with attributes `n_ops` (operators replayed), `n_recorded`, `n_folded`, `n_dead` and `ops`. An error
+  says why when the recording cannot be replayed or the check fails.
 }
 \description{
 `lumos_tape(f, inputs)` evaluates `f(inputs[[1]], inputs[[2]], ...)` once in
