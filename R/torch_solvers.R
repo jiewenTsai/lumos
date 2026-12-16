@@ -15,6 +15,8 @@
 #' @return A list with `mode`, `hessian`, `cov`, `chol_cov`, `log_joint`, `log_marginal`,
 #'   `posterior` (`lumos_laplace_normal`), `converged`, `iterations`, and `max_grad`.
 #' @export
+# documented in the hand-written group page; @noRd keeps roxygen from adding a duplicate Rd
+#' @noRd
 lumos_laplace_solve <- function(log_joint_fn, u_init, max_iter = 40L, tol = 1e-10, damping = 1e-6, device = NULL) {
   if (!is.function(log_joint_fn)) {
     stop("lumos: lumos_laplace_solve() `log_joint_fn` must be a function", call. = FALSE)
@@ -159,6 +161,8 @@ lumos_laplace_solve <- function(log_joint_fn, u_init, max_iter = 40L, tol = 1e-1
 #' @param device Optional torch device.
 #' @return A list with `mean`, `sd`, `cov`, `elbo`, `elbo_trace`, and `posterior` (`lumos_laplace_normal`).
 #' @export
+# documented in the hand-written group page; @noRd keeps roxygen from adding a duplicate Rd
+#' @noRd
 lumos_gva_solve <- function(log_joint_fn, d_u, cov = c("full", "diag"),
                             n_mc = 16L, max_iter = 300L, lr = 0.05, seed = 1L, device = NULL) {
   if (!is.function(log_joint_fn)) {
@@ -280,6 +284,8 @@ lumos_gva_solve <- function(log_joint_fn, d_u, cov = c("full", "diag"),
 #'   `log_marginal`, `posterior_p`, `posterior_q` (`lumos_laplace_normal`), `converged`,
 #'   `iterations`, and `max_grad`.
 #' @export
+# documented in the hand-written group page; @noRd keeps roxygen from adding a duplicate Rd
+#' @noRd
 lumos_schur_solve <- function(log_joint_fn, u_p_init, u_q_init,
                               max_iter = 40L, tol = 1e-10, damping = 1e-6, device = NULL) {
   if (!is.function(log_joint_fn)) {

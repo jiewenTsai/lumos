@@ -5,6 +5,8 @@
 #' @param th Float64 torch tensor.
 #' @return List with `x` (constrained tensor) and `jac` (scalar log-abs-det Jacobian).
 #' @export
+# documented in the hand-written group page; @noRd keeps roxygen from adding a duplicate Rd
+#' @noRd
 lumos_bijector_pos <- function(th) {
   th <- td_as_f64(th)
   list(
@@ -17,6 +19,8 @@ lumos_bijector_pos <- function(th) {
 #' @param th Float64 torch tensor.
 #' @return List with `x` and `jac`.
 #' @export
+# documented in the hand-written group page; @noRd keeps roxygen from adding a duplicate Rd
+#' @noRd
 lumos_bijector_unit <- function(th) {
   th <- td_as_f64(th)
   list(
@@ -30,6 +34,8 @@ lumos_bijector_unit <- function(th) {
 #' @param lower,upper Finite numeric bounds (`upper > lower`).
 #' @return List with `x` and `jac`.
 #' @export
+# documented in the hand-written group page; @noRd keeps roxygen from adding a duplicate Rd
+#' @noRd
 lumos_bijector_bounds <- function(th, lower, upper) {
   th <- td_as_f64(th)
   if (!is.numeric(lower) || !is.numeric(upper) || any(!is.finite(lower)) || any(!is.finite(upper)) || any(upper <= lower)) {
@@ -51,6 +57,8 @@ lumos_bijector_bounds <- function(th, lower, upper) {
 #' @param th 1D float64 torch tensor of length K >= 1.
 #' @return List with `x` (length K) and `jac`.
 #' @export
+# documented in the hand-written group page; @noRd keeps roxygen from adding a duplicate Rd
+#' @noRd
 lumos_bijector_ordered <- function(th) {
   th <- td_as_f64(th)
   k <- as.integer(th$numel())
@@ -71,6 +79,8 @@ lumos_bijector_ordered <- function(th) {
 #' @param th 1D float64 torch tensor of length K - 1.
 #' @return List with `x` (length K summing to 1) and `jac`.
 #' @export
+# documented in the hand-written group page; @noRd keeps roxygen from adding a duplicate Rd
+#' @noRd
 lumos_bijector_simplex <- function(th) {
   th <- td_as_f64(th)
   dev <- td_device_of(th)
@@ -89,6 +99,8 @@ lumos_bijector_simplex <- function(th) {
 #' @param dg_idx Optional 1-based diagonal positions within `th`.
 #' @return List with `x` (length p*p column-major flattened symmetric PD matrix) and `jac`.
 #' @export
+# documented in the hand-written group page; @noRd keeps roxygen from adding a duplicate Rd
+#' @noRd
 lumos_bijector_pd <- function(th, p, lt_idx = NULL, dg_idx = NULL) {
   th <- td_as_f64(th)
   dev <- td_device_of(th)

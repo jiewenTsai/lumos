@@ -9,6 +9,8 @@
 #' @param device Optional torch device when `as_tensor = TRUE`.
 #' @return List with `nodes`, `weights`, and `log_weights`.
 #' @export
+# documented in the hand-written group page; @noRd keeps roxygen from adding a duplicate Rd
+#' @noRd
 lumos_ghq_1d <- function(points = 11L, as_tensor = FALSE, device = NULL) {
   n <- as.integer(points)
   if (is.na(n) || n < 1L) {
@@ -49,6 +51,8 @@ lumos_ghq_1d <- function(points = 11L, as_tensor = FALSE, device = NULL) {
 #' @param device Optional torch device when `as_tensor = TRUE`.
 #' @return List with `nodes` (`n_nodes x d`), `weights`, `log_weights`, and `rule = "stroud7"`.
 #' @export
+# documented in the hand-written group page; @noRd keeps roxygen from adding a duplicate Rd
+#' @noRd
 lumos_stroud7 <- function(d, as_tensor = FALSE, device = NULL) {
   d <- as.integer(d)
   if (is.na(d) || !(d %in% 3L:6L)) {
@@ -113,6 +117,8 @@ lumos_stroud7 <- function(d, as_tensor = FALSE, device = NULL) {
 #' @param device Optional torch device when `as_tensor = TRUE`.
 #' @return List with `nodes` (`n_nodes x d`), `weights`, `log_weights`, and `rule`.
 #' @export
+# documented in the hand-written group page; @noRd keeps roxygen from adding a duplicate Rd
+#' @noRd
 lumos_ghq_nd <- function(d, points = 7L, rule = c("auto", "tensor", "stroud7"),
                          as_tensor = FALSE, device = NULL) {
   d <- as.integer(d)
