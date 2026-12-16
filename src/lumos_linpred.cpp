@@ -80,6 +80,31 @@ inline void row_ll(int fam, double y, double n, double sig, double eta, double& 
   }
 }
 
+// one row at Q nodes: log likelihood, residual, second and third derivative in eta. Templated on the family so
+// the node loop has no branch on it (TE138)
+template <int FAM>
+inline void rows_ll_t(int Q, double y, double n, double sig, const double* eta, double* ll, double* res, double* s,
+                      double* s3) {
+  for (int q = 0; q < Q; ++q) {
+    double l, r, sv, s3v = 0.0;
+    row_ll(FAM, y, n, sig, eta[q], l, r, sv, s3v);
+    ll[q] = l;
+    if (res) res[q] = r;
+    if (s) s[q] = sv;
+    if (s3) s3[q] = s3v;
+  }
+}
+
+inline void rows_ll(int fam, int Q, double y, double n, double sig, const double* eta, double* ll, double* res,
+                    double* s, double* s3) {
+  switch (fam) {
+    case BERNOULLI_LOGIT: rows_ll_t<BERNOULLI_LOGIT>(Q, y, n, sig, eta, ll, res, s, s3); break;
+    case BINOMIAL_LOGIT: rows_ll_t<BINOMIAL_LOGIT>(Q, y, n, sig, eta, ll, res, s, s3); break;
+    case POISSON_LOG: rows_ll_t<POISSON_LOG>(Q, y, n, sig, eta, ll, res, s, s3); break;
+    default: rows_ll_t<NORMAL>(Q, y, n, sig, eta, ll, res, s, s3); break;
+  }
+}
+
 // constant part of the row log likelihood (does not depend on eta)
 inline double row_const(int fam, double y, double n, double sig) {
   switch (fam) {
@@ -167,17 +192,28 @@ SEXP lumos_linpred_fgh(SEXP st, SEXP dyn, SEXP psi_, SEXP need_) {
   std::vector<double> Al, v, tv, s3_s, ag;
   // per-unit scratch: local index of each psi touched by the unit's rows
   std::vector<int> loc(P, -1), touched;
-  std::vector<double> L(Q), w(Q), G, gb, Hl, res_s, s_s;
+  std::vector<double> L(Q), w(Q), G, gb, Hl, res_s, s_s, slope(K), eta_q(Q), ll_q(Q), ws(Q), phi1(Q), mom;
+  std::vector<char> mom_ok;
   std::vector<int> jloc;    // local psi index of each (row, term) of the unit
   std::vector<double> dco;  // coefficient c_rt of each (row, term)
+  // compact list of the active terms of each row (TE138): local psi index, theta factor (-1 = none), coefficient
+  std::vector<int> cs, ca, ckk;
+  std::vector<double> cc;
+  if (need >= 3 && T > 64) Rf_error("lumos_linpred: need = 3 supports at most 64 terms");
+  const int K1 = K + 1;  // theta factor index shifted by one: 0 = no theta factor
   for (int u = 0; u < U; ++u) {
     const int r0 = off[u], r1 = off[u + 1], nr = r1 - r0;
     // local psi indices of this unit
     touched.clear();
     jloc.assign((size_t)nr * T, -1);
     dco.assign((size_t)nr * T, 0.0);
+    cs.assign(nr + 1, 0);
+    ca.clear();
+    ckk.clear();
+    cc.clear();
     for (int i = 0; i < nr; ++i) {
       const int r = ord[r0 + i];
+      cs[i] = (int)ca.size();
       for (int t = 0; t < T; ++t) {
         const int j = tpsi[(R_xlen_t)t * n + r];
         if (j < 0) continue;
@@ -188,52 +224,53 @@ SEXP lumos_linpred_fgh(SEXP st, SEXP dyn, SEXP psi_, SEXP need_) {
         }
         jloc[(size_t)i * T + t] = loc[j];
         dco[(size_t)i * T + t] = coef[(R_xlen_t)t * n + r];
+        ca.push_back(loc[j]);
+        ckk.push_back(tth[t]);
+        cc.push_back(coef[(R_xlen_t)t * n + r]);
       }
     }
+    cs[nr] = (int)ca.size();
     const int m = (int)touched.size();
     std::fill(L.begin(), L.end(), 0.0);
-    if (need >= 1) G.assign((size_t)Q * m, 0.0);
-    if (need >= 2) {
+    if (need >= 1) {
+      G.assign((size_t)m * Q, 0.0);  // G[a * Q + q]
       res_s.resize((size_t)nr * Q);
-      s_s.resize((size_t)nr * Q);
     }
+    if (need >= 2) s_s.resize((size_t)nr * Q);
     if (need >= 3) s3_s.resize((size_t)nr * Q);
     const double* nd = nodes + (size_t)u * Q * K;  // nodes[q + Q * (k + K * u)]
+    // theta factor of a term at node q: 1 for k < 0, else the node value
+    auto phi = [&](int k) -> const double* { return k < 0 ? nullptr : nd + (size_t)Q * k; };
     double cst = 0.0;
     for (int i = 0; i < nr; ++i) {
       const int r = ord[r0 + i];
       const double yr = y[r], nn = trials ? trials[r] : 1.0, sg = sig ? (sig_scalar ? sig[0] : sig[r]) : 1.0;
       cst += row_const(fam, yr, nn, sg);
-      // eta without theta, and the psi terms without a theta factor
+      // eta_q = base + sum_k slope_k theta_kq: the psi terms are folded into base (no theta factor) or slope_k
       double base = offset[r];
-      for (int t = 0; t < T; ++t)
-        if (jloc[(size_t)i * T + t] >= 0 && tth[t] < 0) base += dco[(size_t)i * T + t] * psi[tpsi[(R_xlen_t)t * n + r]];
-      for (int q = 0; q < Q; ++q) {
-        double eta = base;
-        for (int k = 0; k < K; ++k) {
-          const double th = nd[q + (size_t)Q * k];
-          if (A) eta += A[(R_xlen_t)k * n + r] * th;
+      for (int k = 0; k < K; ++k) slope[k] = A ? A[(R_xlen_t)k * n + r] : 0.0;
+      for (int c = cs[i]; c < cs[i + 1]; ++c) {
+        const double cp = cc[c] * psi[touched[ca[c]]];
+        if (ckk[c] < 0) base += cp; else slope[ckk[c]] += cp;
+      }
+      for (int q = 0; q < Q; ++q) eta_q[q] = base;
+      for (int k = 0; k < K; ++k) {
+        const double sk = slope[k], *th = nd + (size_t)Q * k;
+        if (sk != 0.0) for (int q = 0; q < Q; ++q) eta_q[q] += sk * th[q];
+      }
+      double* rs = need >= 1 ? &res_s[(size_t)i * Q] : nullptr;
+      double* ss = need >= 2 ? &s_s[(size_t)i * Q] : nullptr;
+      double* s3s = need >= 3 ? &s3_s[(size_t)i * Q] : nullptr;
+      rows_ll(fam, Q, yr, nn, sg, eta_q.data(), ll_q.data(), rs, ss, s3s);
+      for (int q = 0; q < Q; ++q) L[q] += ll_q[q];
+      if (need >= 1) {
+        for (int c = cs[i]; c < cs[i + 1]; ++c) {
+          double* Ga = &G[(size_t)ca[c] * Q];
+          const double cf = cc[c];
+          const double* th = phi(ckk[c]);
+          if (th) for (int q = 0; q < Q; ++q) Ga[q] += cf * rs[q] * th[q];
+          else for (int q = 0; q < Q; ++q) Ga[q] += cf * rs[q];
         }
-        for (int t = 0; t < T; ++t)
-          if (jloc[(size_t)i * T + t] >= 0 && tth[t] >= 0)
-            eta += dco[(size_t)i * T + t] * psi[tpsi[(R_xlen_t)t * n + r]] * nd[q + (size_t)Q * tth[t]];
-        double ll, res, s, s3 = 0.0;
-        row_ll(fam, yr, nn, sg, eta, ll, res, s, s3);
-        L[q] += ll;
-        if (need >= 1) {
-          double* Gq = &G[(size_t)q * m];
-          for (int t = 0; t < T; ++t) {
-            const int a = jloc[(size_t)i * T + t];
-            if (a < 0) continue;
-            const double d = dco[(size_t)i * T + t] * (tth[t] >= 0 ? nd[q + (size_t)Q * tth[t]] : 1.0);
-            Gq[a] += res * d;
-          }
-        }
-        if (need >= 2) {
-          res_s[(size_t)i * Q + q] = res;
-          s_s[(size_t)i * Q + q] = s;
-        }
-        if (need >= 3) s3_s[(size_t)i * Q + q] = s3;
       }
     }
     // posterior node weights and the unit's log marginal
@@ -252,42 +289,58 @@ SEXP lumos_linpred_fgh(SEXP st, SEXP dyn, SEXP psi_, SEXP need_) {
     for (int q = 0; q < Q; ++q) w[q] /= sw;
     if (need >= 1) {
       gb.assign(m, 0.0);
-      for (int q = 0; q < Q; ++q)
-        for (int a = 0; a < m; ++a) gb[a] += w[q] * G[(size_t)q * m + a];
-      for (int a = 0; a < m; ++a) g[touched[a]] += gb[a];
+      for (int a = 0; a < m; ++a) {
+        const double* Ga = &G[(size_t)a * Q];
+        double z = 0.0;
+        for (int q = 0; q < Q; ++q) z += w[q] * Ga[q];
+        gb[a] = z;
+        g[touched[a]] += z;
+      }
     }
     if (need >= 2) {
       Hl.assign((size_t)m * m, 0.0);
-      // sum_q w_q B_q: B_q = sum_r s_rq d_rq d_rq' (sparse: T entries per row)
+      // sum_q w_q B_q with B_q = sum_r s_rq d_rq d_rq': for two terms of a row the q-sum is
+      // c1 c2 sum_q w_q s_rq phi_k1(q) phi_k2(q), so each row needs only the (K + 1)^2 weighted moments
+      mom.resize((size_t)K1 * K1);
+      mom_ok.resize((size_t)K1 * K1);
       for (int i = 0; i < nr; ++i) {
-        for (int q = 0; q < Q; ++q) {
-          const double ws = w[q] * s_s[(size_t)i * Q + q];
-          for (int t1 = 0; t1 < T; ++t1) {
-            const int a = jloc[(size_t)i * T + t1];
-            if (a < 0) continue;
-            const double d1 = dco[(size_t)i * T + t1] * (tth[t1] >= 0 ? nd[q + (size_t)Q * tth[t1]] : 1.0);
-            for (int t2 = 0; t2 < T; ++t2) {
-              const int b = jloc[(size_t)i * T + t2];
-              if (b < 0) continue;
-              const double d2 = dco[(size_t)i * T + t2] * (tth[t2] >= 0 ? nd[q + (size_t)Q * tth[t2]] : 1.0);
-              Hl[(size_t)a * m + b] += ws * d1 * d2;
+        if (cs[i + 1] == cs[i]) continue;
+        const double* ss = &s_s[(size_t)i * Q];
+        for (int q = 0; q < Q; ++q) ws[q] = w[q] * ss[q];
+        std::fill(mom_ok.begin(), mom_ok.end(), 0);
+        for (int c1 = cs[i]; c1 < cs[i + 1]; ++c1) {
+          const int a = ca[c1], k1 = ckk[c1] + 1;
+          for (int c2 = cs[i]; c2 < cs[i + 1]; ++c2) {
+            const int b = ca[c2], k2 = ckk[c2] + 1;
+            const int lo = std::min(k1, k2), hi = std::max(k1, k2), id = lo * K1 + hi;
+            if (!mom_ok[id]) {
+              const double* t1 = phi(lo - 1);
+              const double* t2 = phi(hi - 1);
+              double z = 0.0;
+              if (!t1 && !t2) for (int q = 0; q < Q; ++q) z += ws[q];
+              else if (!t1) for (int q = 0; q < Q; ++q) z += ws[q] * t2[q];
+              else for (int q = 0; q < Q; ++q) z += ws[q] * t1[q] * t2[q];
+              mom[id] = z;
+              mom_ok[id] = 1;
             }
+            Hl[(size_t)a * m + b] += cc[c1] * cc[c2] * mom[id];
           }
         }
       }
-      // + sum_q w_q G_q G_q' - gbar gbar'
-      for (int q = 0; q < Q; ++q) {
-        const double* Gq = &G[(size_t)q * m];
-        for (int a = 0; a < m; ++a) {
-          const double wa = w[q] * Gq[a];
-          for (int b = 0; b < m; ++b) Hl[(size_t)a * m + b] += wa * Gq[b];
+      // + sum_q w_q G_q G_q' - gbar gbar' (symmetric: fill the upper triangle, then mirror)
+      for (int a = 0; a < m; ++a) {
+        const double* Ga = &G[(size_t)a * Q];
+        for (int q = 0; q < Q; ++q) ws[q] = w[q] * Ga[q];
+        for (int b = a; b < m; ++b) {
+          const double* Gb = &G[(size_t)b * Q];
+          double z = 0.0;
+          for (int q = 0; q < Q; ++q) z += ws[q] * Gb[q];
+          Hl[(size_t)a * m + b] += z - gb[a] * gb[b];
+          if (b != a) Hl[(size_t)b * m + a] += z - gb[a] * gb[b];
         }
       }
       for (int a = 0; a < m; ++a)
-        for (int b = 0; b < m; ++b) {
-          Hl[(size_t)a * m + b] -= gb[a] * gb[b];
-          H[(size_t)touched[a] * P + touched[b]] += Hl[(size_t)a * m + b];
-        }
+        for (int b = 0; b < m; ++b) H[(size_t)touched[a] * P + touched[b]] += Hl[(size_t)a * m + b];
     }
     if (need >= 3) {
       Al.resize((size_t)m * m);
@@ -295,11 +348,11 @@ SEXP lumos_linpred_fgh(SEXP st, SEXP dyn, SEXP psi_, SEXP need_) {
         for (int b = 0; b < m; ++b) Al[(size_t)a * m + b] = Ainv[touched[a] + (size_t)P * touched[b]];
       tv.assign(m, 0.0);
       v.resize(m);
+      std::vector<double> Gq(m);
       int da[64];
       double dv[64];
-      if (T > 64) Rf_error("lumos_linpred: need = 3 supports at most 64 terms");
       for (int q = 0; q < Q; ++q) {
-        const double* Gq = &G[(size_t)q * m];
+        for (int a = 0; a < m; ++a) Gq[a] = G[(size_t)a * Q + q];
         double gAg = 0.0;
         for (int a = 0; a < m; ++a) {
           double z = 0.0;
