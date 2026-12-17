@@ -31,6 +31,10 @@ void core_tape_free(void* h);
 int core_tape_is_dyn(void* x);
 std::vector<double> core_tape_info(void* h);
 std::vector<std::string> core_tape_ops(void* h);
+void* core_um_new(void* extra, const std::vector<void*>& one, const std::vector<void*>& all, const std::vector<void*>& nodes,
+                  const std::vector<void*>& logw);
+void core_um_free(void* h);
+std::vector<void*> core_um_eval(void* h, int mode, void* p, void* psi, void* m, int threads);
 
 // C++ exceptions become R errors after the C++ frames have unwound.
 #define LUMOS_BEGIN \
@@ -245,7 +249,46 @@ SEXP lumos_linpred_fgh(SEXP, SEXP, SEXP, SEXP);  // lumos_linpred.cpp (plain C++
 SEXP lumos_linpred_theta(SEXP, SEXP, SEXP);
 SEXP lumos_sobol_(SEXP, SEXP, SEXP, SEXP);       // lumos_sobol.cpp (plain C++, both builds)
 
+static void um_fin(SEXP x) {
+  if (void* h = R_ExternalPtrAddr(x)) core_um_free(h);
+  R_ClearExternalPtr(x);
+}
+// extra: tape or NULL; one, all: lists of tapes; nodes, logw: lists of tensors. The tapes are protected by the result.
+SEXP lumos_um_new(SEXP extra, SEXP one, SEXP all, SEXP nodes, SEXP logw) {
+  void* h = nullptr;
+  LUMOS_BEGIN
+  std::vector<XPtrTorchTensor> k;
+  std::vector<void*> o, a, n, w;
+  for (R_xlen_t j = 0; j < Rf_xlength(one); ++j) {
+    o.push_back(R_ExternalPtrAddr(VECTOR_ELT(one, j)));
+    a.push_back(Rf_isNull(VECTOR_ELT(all, j)) ? nullptr : R_ExternalPtrAddr(VECTOR_ELT(all, j)));
+    n.push_back(raw(VECTOR_ELT(nodes, j), k));
+    w.push_back(raw(VECTOR_ELT(logw, j), k));
+  }
+  h = core_um_new(Rf_isNull(extra) ? nullptr : R_ExternalPtrAddr(extra), o, a, n, w);
+  LUMOS_END
+  SEXP prot = PROTECT(Rf_list3(extra, one, all));
+  SEXP out = PROTECT(R_MakeExternalPtr(h, R_NilValue, prot));
+  R_RegisterCFinalizerEx(out, um_fin, TRUE);
+  UNPROTECT(2);
+  return out;
+}
+SEXP lumos_um_eval(SEXP h, SEXP mode, SEXP p, SEXP psi, SEXP m, SEXP threads) {
+  std::vector<void*> res;
+  LUMOS_BEGIN
+  std::vector<XPtrTorchTensor> k;
+  void *pr = raw(p, k), *ur = raw(psi, k), *mr = Rf_isNull(m) ? nullptr : raw(m, k);
+  res = core_um_eval(R_ExternalPtrAddr(h), Rf_asInteger(mode), pr, ur, mr, Rf_asInteger(threads));
+  LUMOS_END
+  SEXP out = PROTECT(Rf_allocVector(VECSXP, res.size()));
+  for (size_t j = 0; j < res.size(); ++j) SET_VECTOR_ELT(out, j, XPtrTorchTensor(res[j]));
+  UNPROTECT(1);
+  return out;
+}
+
 static const R_CallMethodDef call_methods[] = {
+    {"lumos_um_new", (DL_FUNC)&lumos_um_new, 5},
+    {"lumos_um_eval", (DL_FUNC)&lumos_um_eval, 6},
     {"lumos_fwad_enter", (DL_FUNC)&lumos_fwad_enter, 0},
     {"lumos_fwad_exit", (DL_FUNC)&lumos_fwad_exit, 1},
     {"lumos_fwd_grad_enabled", (DL_FUNC)&lumos_fwd_grad_enabled, 0},

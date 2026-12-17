@@ -348,12 +348,13 @@ std::string core_tape_end(void* h, const std::vector<void*>& outputs) {
   return t->error;
 }
 
-std::vector<void*> core_tape_run(void* h, const std::vector<void*>& inputs) {
+// Replay on tensors. The tape is only read, so several threads may replay it at once.
+std::vector<at::Tensor> tape_replay(void* h, const std::vector<at::Tensor>& inputs) {
   auto* t = static_cast<Tape*>(h);
   if (!t->error.empty()) throw std::runtime_error("tape cannot be replayed: " + t->error);
   if ((int)inputs.size() != t->n_inputs) throw std::runtime_error("tape: wrong number of inputs");
   std::vector<at::Tensor> slots(t->n_slots);
-  for (int i = 0; i < t->n_inputs; ++i) slots[i] = from_raw::Tensor(inputs[i]);
+  for (int i = 0; i < t->n_inputs; ++i) slots[i] = inputs[i];
   for (size_t k = 0; k < t->consts.size(); ++k) {
     const auto& c = t->consts[k];
     // a constant that a replayed operator writes into gets a fresh copy, so replays do not see each other
@@ -389,8 +390,16 @@ std::vector<void*> core_tape_run(void* h, const std::vector<void*>& inputs) {
       }
     }
   }
+  std::vector<at::Tensor> res;
+  for (int s : t->out_slots) res.push_back(slots[s]);
+  return res;
+}
+
+std::vector<void*> core_tape_run(void* h, const std::vector<void*>& inputs) {
+  std::vector<at::Tensor> in;
+  for (void* p : inputs) in.push_back(from_raw::Tensor(p));
   std::vector<void*> res;
-  for (int s : t->out_slots) res.push_back(make_raw::Tensor(slots[s]));
+  for (const at::Tensor& y : tape_replay(h, in)) res.push_back(make_raw::Tensor(y));
   return res;
 }
 

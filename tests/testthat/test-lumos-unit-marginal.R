@@ -1,0 +1,106 @@
+# lumos_unit_marginal(): the caller gives the log joint density of each unit; the rest runs in C++
+
+f64 <- function(x, ...) torch::torch_tensor(x, dtype = torch::torch_float64(), ...)
+num <- function(x) as.numeric(x$cpu())
+
+# y[i] ~ N(psi + u[g], 1), u ~ N(0, exp(p)): the marginal is normal, so one node at the mode is exact
+normal_problem <- function(G = 6L, n = 4L, size = 2L) {
+  set.seed(1)
+  y <- matrix(rnorm(G * n, 0.5), G, n)
+  units <- split(seq_len(G), (seq_len(G) - 1L) %/% size)
+  chunks <- lapply(units, function(i) {
+    yt <- f64(y[i, , drop = FALSE])
+    z <- torch::torch_zeros(length(i), 1, 1, dtype = torch::torch_float64())
+    list(
+      one = function(p, psi, u) {
+        v <- u$squeeze(3)$t()
+        r <- yt - psi - v
+        -0.5 * ((r * r)$sum(dim = 2, keepdim = TRUE) + v * v * (-2 * p)$exp()) - p - 0.5 * (n + 1) * log(2 * pi)
+      },
+      nodes = z, logw = z$squeeze(3) + 0.5 * log(2 * pi))
+  })
+  # -log density of y in closed form
+  exact <- function(p, psi) {
+    S <- diag(n) + exp(2 * p)
+    sum(apply(y, 1, \(v) 0.5 * (n * log(2 * pi) + log(det(S)) + sum((v - psi) * solve(S, v - psi)))))
+  }
+  list(chunks = unname(chunks), exact = exact, info = \(p) G * sum(solve(diag(n) + exp(2 * p))))
+}
+fd <- function(f, x, h = 1e-4) (f(x - 2 * h) - 8 * f(x - h) + 8 * f(x + h) - f(x + 2 * h)) / (12 * h)
+
+test_that("the Laplace approximation of a normal model is exact: value and every derivative", {
+  skip_if_no_torch()
+  pr <- normal_problem()
+  f <- lumos_unit_marginal(pr$chunks, f64(0), f64(0))
+  p <- f64(0.3)
+  psi <- f64(0.2)
+  expect_equal(num(f("f", p, psi)[[1]]), pr$exact(0.3, 0.2), tolerance = 1e-12)
+  r <- lapply(f("fgh", p, psi), num)
+  expect_equal(r[[1]], pr$exact(0.3, 0.2), tolerance = 1e-12)
+  expect_equal(r[[2]], fd(\(u) pr$exact(0.3, u), 0.2), tolerance = 1e-9)
+  expect_equal(r[[3]], pr$info(0.3), tolerance = 1e-10)
+  expect_equal(num(f("fg", p, psi)[[2]]), r[[2]], tolerance = 1e-12)
+  dp <- fd(\(v) pr$exact(v, 0.2), 0.3)
+  expect_equal(num(f("gp", p, psi)[[1]]), dp, tolerance = 1e-9)
+  # f + M H / 2 with M fixed
+  o <- lapply(f("outer", p, psi, f64(matrix(0.7))), num)
+  expect_equal(o[[1]], dp + 0.35 * fd(pr$info, 0.3), tolerance = 1e-9)
+  expect_equal(o[[2]], r[[2]], tolerance = 1e-9)
+  cr <- fd(\(v) fd(\(u) pr$exact(v, u), 0.2), 0.3)
+  expect_equal(num(f("cross", p, psi, f64(1.5))[[1]]), 1.5 * cr, tolerance = 1e-6)
+})
+
+test_that("chunks, threads and the batched form do not change the result", {
+  skip_if_no_torch()
+  a <- lumos_unit_marginal(normal_problem(size = 6L)$chunks, f64(0), f64(0))
+  ch <- normal_problem(size = 1L)$chunks
+  b <- lumos_unit_marginal(ch, f64(0), f64(0))
+  d <- lumos_unit_marginal(ch, f64(0), f64(0), threads = 3L)
+  e <- lumos_unit_marginal(lapply(ch, \(x) c(x, list(all = x$one))), f64(0), f64(0), threads = 2L)
+  for (m in c("f", "fgh", "gp")) {
+    ra <- unlist(lapply(a(m, f64(0.3), f64(0.2)), num))
+    rb <- unlist(lapply(b(m, f64(0.3), f64(0.2)), num))
+    expect_equal(rb, ra, tolerance = 1e-12)
+    expect_identical(unlist(lapply(d(m, f64(0.3), f64(0.2)), num)), rb)
+    expect_equal(unlist(lapply(e(m, f64(0.3), f64(0.2)), num)), rb, tolerance = 1e-14)
+  }
+})
+
+test_that("adaptive quadrature without psi matches stats::integrate() for a logistic model, with a prior in extra", {
+  skip_if_no_torch()
+  y <- c(0, 2, 3, 5)
+  gh <- elgm_gh(61)
+  x <- sqrt(2) * gh$x
+  z <- f64(x)$view(c(1, 1, 61))$expand(c(4, 1, 61))
+  lw <- f64(log(gh$w) + gh$x^2 + 0.5 * log(2))$unsqueeze(1)
+  yt <- f64(y)$unsqueeze(2)
+  lj <- function(p, psi, u) {
+    v <- u$squeeze(3)$t()
+    eta <- p[1] + p[2]$exp() * v
+    yt * eta - 5 * torch::nnf_softplus(eta) - 0.5 * v * v - 0.5 * log(2 * pi)
+  }
+  f <- lumos_unit_marginal(list(list(one = lj, all = lj, nodes = z, logw = lw)), f64(c(0, 0)),
+    extra = \(p, psi) 0.5 * (p * p)$sum())
+  exact <- function(p) {
+    0.5 * sum(p^2) - sum(vapply(y, \(k) log(integrate(\(u) exp(k * (p[1] + exp(p[2]) * u) - 5 * log1p(exp(p[1] + exp(p[2]) * u))) *
+      dnorm(u), -12, 12, rel.tol = 1e-12)$value), 1))
+  }
+  p <- c(0.2, -0.1)
+  expect_equal(num(f("f", f64(p))[[1]]), exact(p), tolerance = 1e-9)
+  g <- c(fd(\(v) exact(c(v, p[2])), p[1]), fd(\(v) exact(c(p[1], v)), p[2]))
+  expect_equal(num(f("gp", f64(p))[[1]]), g, tolerance = 1e-7)
+  # a mode far from the last one
+  expect_equal(num(f("f", f64(c(3, 1)))[[1]]), exact(c(3, 1)), tolerance = 1e-8)
+})
+
+test_that("failures are errors, not wrong numbers", {
+  skip_if_no_torch()
+  z <- torch::torch_zeros(2, 1, 1, dtype = torch::torch_float64())
+  mk <- function(one) list(list(one = one, nodes = z, logw = z$squeeze(3)))
+  reads <- function(p, psi, u) if (p$sum()$item() > 0) -(u$squeeze(3)$t() - p)^2 else -(u$squeeze(3)$t())^2
+  expect_error(lumos_unit_marginal(mk(reads), f64(1)), "cannot replay")
+  flat <- lumos_unit_marginal(mk(\(p, psi, u) u$squeeze(3)$t() * p), f64(1))
+  expect_error(flat("f", f64(1)), "lumos")
+  ok <- lumos_unit_marginal(mk(\(p, psi, u) -(u$squeeze(3)$t() - p)^2), f64(1))
+  expect_error(ok("outer", f64(1)), "needs `M`")
+})
