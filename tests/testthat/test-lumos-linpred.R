@@ -182,3 +182,45 @@ test_that("lumos_linpred() refuses out-of-range indices", {
   expect_error(lumos_linpred(c(0, 1), c(1, 1), term_psi = cbind(c(1L, 2L)), term_theta = 2L, n_psi = 2L, K = 1L, Q = 3L),
     "out of 1..K")
 })
+
+test_that("the vector kernels agree with plain R for every family, tail length and extreme eta", {
+  set.seed(5)
+  N <- 12L
+  J <- 4L
+  g <- expand.grid(person = seq_len(N), item = seq_len(J))
+  n <- nrow(g)
+  for (fam in c("bernoulli_logit", "binomial_logit", "poisson_log", "normal")) {
+    for (Q in c(1L, 3L, 4L, 7L, 16L)) {
+      for (scale in c(1, if (fam == "poisson_log") 3 else 40)) {
+        nn <- if (fam == "binomial_logit") rep(6, n) else rep(1, n)
+        y <- switch(fam, bernoulli_logit = rbinom(n, 1L, 0.5), binomial_logit = rbinom(n, 6L, 0.5),
+          poisson_log = rpois(n, 2), normal = rnorm(n))
+        ob <- lumos_linpred(y, g$person, fam, cbind(g$item), 1L, J, 1L, Q,
+          trials = if (fam == "binomial_logit") nn else NULL)
+        th <- matrix(rnorm(Q * N), Q)
+        lw <- matrix(rnorm(Q * N), Q)
+        off <- rnorm(n, 0, scale)
+        psi <- rnorm(J)
+        r <- lumos_linpred_fgh(ob, psi, array(th, c(Q, 1L, N)), lw, off, NULL, matrix(1, n, 1L),
+          sigma = if (fam == "normal") 1.3 else NULL, need = 1L)
+        eta <- off + psi[g$item] * t(th)[g$person, , drop = FALSE]
+        ll <- switch(fam, bernoulli_logit = , binomial_logit = dbinom(y, nn, plogis(eta), log = TRUE),
+          poisson_log = dpois(y, exp(eta), log = TRUE), normal = dnorm(y, eta, 1.3, log = TRUE))
+        # plogis() rounds to 1 for large eta, so the logit families are written out
+        if (fam %in% c("bernoulli_logit", "binomial_logit")) {
+          ll <- lchoose(nn, y) + y * plogis(eta, log.p = TRUE) + (nn - y) * plogis(-eta, log.p = TRUE)
+        }
+        res <- switch(fam, bernoulli_logit = , binomial_logit = y - nn * plogis(eta), poisson_log = y - exp(eta),
+          normal = (y - eta) / 1.3^2)
+        lu <- lw + t(rowsum(matrix(ll, n), g$person))
+        mx <- apply(lu, 2L, max)
+        w <- exp(sweep(lu, 2L, mx))
+        f <- sum(mx + log(colSums(w)))
+        w <- sweep(w, 2L, colSums(w), "/")
+        gr <- as.numeric(rowsum(rowSums(t(w)[g$person, , drop = FALSE] * t(th)[g$person, , drop = FALSE] * res), g$item))
+        expect_equal(r$f, f, tolerance = 1e-12)
+        expect_equal(as.numeric(r$g), gr, tolerance = 1e-10)
+      }
+    }
+  }
+})

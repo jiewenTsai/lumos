@@ -36,72 +36,22 @@
 #include <cstring>
 #include <vector>
 
+#include "lumos_simd.h"
+
 namespace {
 
 enum Family { BERNOULLI_LOGIT = 1, BINOMIAL_LOGIT = 2, POISSON_LOG = 3, NORMAL = 4 };
 
-// log likelihood of one row, its derivative (residual) and second derivative in eta
-inline void row_ll(int fam, double y, double n, double sig, double eta, double& ll, double& res, double& s, double& s3) {
-  switch (fam) {
-    case BERNOULLI_LOGIT:
-    case BINOMIAL_LOGIT: {
-      double p, sp;  // p = logistic(eta), sp = softplus(eta) = log(1 + exp(eta))
-      if (eta > 0) {
-        const double e = std::exp(-eta);
-        p = 1.0 / (1.0 + e);
-        sp = eta + std::log1p(e);
-      } else {
-        const double e = std::exp(eta);
-        p = e / (1.0 + e);
-        sp = std::log1p(e);
-      }
-      ll = y * eta - n * sp;
-      res = y - n * p;
-      s = -n * p * (1.0 - p);
-      s3 = s * (1.0 - 2.0 * p);
-      break;
-    }
-    case POISSON_LOG: {
-      const double mu = std::exp(eta);
-      ll = y * eta - mu;
-      res = y - mu;
-      s = -mu;
-      s3 = -mu;
-      break;
-    }
-    default: {  // NORMAL, identity link, sd sig
-      const double iv = 1.0 / (sig * sig), r = y - eta;
-      ll = -0.5 * r * r * iv;
-      res = r * iv;
-      s = -iv;
-      s3 = 0.0;
-      break;
-    }
-  }
-}
-
-// one row at Q nodes: log likelihood, residual, second and third derivative in eta. Templated on the family so
-// the node loop has no branch on it (TE138)
-template <int FAM>
-inline void rows_ll_t(int Q, double y, double n, double sig, const double* eta, double* ll, double* res, double* s,
-                      double* s3) {
+// one row at Q nodes, normal with identity link: L += log likelihood; residual, second and third derivative in eta.
+// The logit and log links are in lumos_simd.h
+inline void rows_normal(int Q, double y, double sig, const double* eta, double* L, double* res, double* s, double* s3) {
+  const double iv = 1.0 / (sig * sig);
   for (int q = 0; q < Q; ++q) {
-    double l, r, sv, s3v = 0.0;
-    row_ll(FAM, y, n, sig, eta[q], l, r, sv, s3v);
-    ll[q] = l;
-    if (res) res[q] = r;
-    if (s) s[q] = sv;
-    if (s3) s3[q] = s3v;
-  }
-}
-
-inline void rows_ll(int fam, int Q, double y, double n, double sig, const double* eta, double* ll, double* res,
-                    double* s, double* s3) {
-  switch (fam) {
-    case BERNOULLI_LOGIT: rows_ll_t<BERNOULLI_LOGIT>(Q, y, n, sig, eta, ll, res, s, s3); break;
-    case BINOMIAL_LOGIT: rows_ll_t<BINOMIAL_LOGIT>(Q, y, n, sig, eta, ll, res, s, s3); break;
-    case POISSON_LOG: rows_ll_t<POISSON_LOG>(Q, y, n, sig, eta, ll, res, s, s3); break;
-    default: rows_ll_t<NORMAL>(Q, y, n, sig, eta, ll, res, s, s3); break;
+    const double r = y - eta[q];
+    L[q] += -0.5 * r * r * iv;
+    if (res) res[q] = r * iv;
+    if (s) s[q] = -iv;
+    if (s3) s3[q] = 0.0;
   }
 }
 
@@ -187,12 +137,13 @@ SEXP lumos_linpred_fgh(SEXP st, SEXP dyn, SEXP psi_, SEXP need_) {
   const double* psi = REAL(psi_);
   const double* Ainv = need >= 3 ? dbl(dyn, "Ainv", (R_xlen_t)P * P) : nullptr;
 
+  const lumos_simd::Kernels& kn = lumos_simd::kernels();
   double f = 0.0;
   std::vector<double> g(need >= 1 ? P : 0, 0.0), H(need >= 2 ? (size_t)P * P : 0, 0.0), tr(need >= 3 ? P : 0, 0.0);
   std::vector<double> Al, v, tv, s3_s, ag;
   // per-unit scratch: local index of each psi touched by the unit's rows
   std::vector<int> loc(P, -1), touched;
-  std::vector<double> L(Q), w(Q), G, gb, Hl, res_s, s_s, slope(K), eta_q(Q), ll_q(Q), ws(Q), phi1(Q), mom;
+  std::vector<double> L(Q), w(Q), G, gb, Hl, res_s, s_s, slope(K), eta_q(Q), ws(Q), phi1(Q), mom;
   std::vector<char> mom_ok;
   std::vector<int> jloc;    // local psi index of each (row, term) of the unit
   std::vector<double> dco;  // coefficient c_rt of each (row, term)
@@ -256,20 +207,25 @@ SEXP lumos_linpred_fgh(SEXP st, SEXP dyn, SEXP psi_, SEXP need_) {
       for (int q = 0; q < Q; ++q) eta_q[q] = base;
       for (int k = 0; k < K; ++k) {
         const double sk = slope[k], *th = nd + (size_t)Q * k;
-        if (sk != 0.0) for (int q = 0; q < Q; ++q) eta_q[q] += sk * th[q];
+        if (sk != 0.0) kn.axpy(Q, sk, th, eta_q.data());
       }
       double* rs = need >= 1 ? &res_s[(size_t)i * Q] : nullptr;
       double* ss = need >= 2 ? &s_s[(size_t)i * Q] : nullptr;
       double* s3s = need >= 3 ? &s3_s[(size_t)i * Q] : nullptr;
-      rows_ll(fam, Q, yr, nn, sg, eta_q.data(), ll_q.data(), rs, ss, s3s);
-      for (int q = 0; q < Q; ++q) L[q] += ll_q[q];
+      if (fam == BERNOULLI_LOGIT || fam == BINOMIAL_LOGIT) {
+        kn.rows_logit(Q, yr, nn, eta_q.data(), L.data(), rs, ss, s3s);
+      } else if (fam == POISSON_LOG) {
+        kn.rows_pois(Q, yr, nn, eta_q.data(), L.data(), rs, ss, s3s);
+      } else {
+        rows_normal(Q, yr, sg, eta_q.data(), L.data(), rs, ss, s3s);
+      }
       if (need >= 1) {
         for (int c = cs[i]; c < cs[i + 1]; ++c) {
           double* Ga = &G[(size_t)ca[c] * Q];
           const double cf = cc[c];
           const double* th = phi(ckk[c]);
-          if (th) for (int q = 0; q < Q; ++q) Ga[q] += cf * rs[q] * th[q];
-          else for (int q = 0; q < Q; ++q) Ga[q] += cf * rs[q];
+          if (th) kn.axzpy(Q, cf, rs, th, Ga);
+          else kn.axpy(Q, cf, rs, Ga);
         }
       }
     }
@@ -290,9 +246,7 @@ SEXP lumos_linpred_fgh(SEXP st, SEXP dyn, SEXP psi_, SEXP need_) {
     if (need >= 1) {
       gb.assign(m, 0.0);
       for (int a = 0; a < m; ++a) {
-        const double* Ga = &G[(size_t)a * Q];
-        double z = 0.0;
-        for (int q = 0; q < Q; ++q) z += w[q] * Ga[q];
+        const double z = kn.dot(Q, w.data(), &G[(size_t)a * Q]);
         gb[a] = z;
         g[touched[a]] += z;
       }
@@ -306,7 +260,7 @@ SEXP lumos_linpred_fgh(SEXP st, SEXP dyn, SEXP psi_, SEXP need_) {
       for (int i = 0; i < nr; ++i) {
         if (cs[i + 1] == cs[i]) continue;
         const double* ss = &s_s[(size_t)i * Q];
-        for (int q = 0; q < Q; ++q) ws[q] = w[q] * ss[q];
+        kn.mul(Q, w.data(), ss, ws.data());
         std::fill(mom_ok.begin(), mom_ok.end(), 0);
         for (int c1 = cs[i]; c1 < cs[i + 1]; ++c1) {
           const int a = ca[c1], k1 = ckk[c1] + 1;
@@ -318,8 +272,8 @@ SEXP lumos_linpred_fgh(SEXP st, SEXP dyn, SEXP psi_, SEXP need_) {
               const double* t2 = phi(hi - 1);
               double z = 0.0;
               if (!t1 && !t2) for (int q = 0; q < Q; ++q) z += ws[q];
-              else if (!t1) for (int q = 0; q < Q; ++q) z += ws[q] * t2[q];
-              else for (int q = 0; q < Q; ++q) z += ws[q] * t1[q] * t2[q];
+              else if (!t1) z = kn.dot(Q, ws.data(), t2);
+              else z = kn.dot3(Q, ws.data(), t1, t2);
               mom[id] = z;
               mom_ok[id] = 1;
             }
@@ -330,11 +284,9 @@ SEXP lumos_linpred_fgh(SEXP st, SEXP dyn, SEXP psi_, SEXP need_) {
       // + sum_q w_q G_q G_q' - gbar gbar' (symmetric: fill the upper triangle, then mirror)
       for (int a = 0; a < m; ++a) {
         const double* Ga = &G[(size_t)a * Q];
-        for (int q = 0; q < Q; ++q) ws[q] = w[q] * Ga[q];
+        kn.mul(Q, w.data(), Ga, ws.data());
         for (int b = a; b < m; ++b) {
-          const double* Gb = &G[(size_t)b * Q];
-          double z = 0.0;
-          for (int q = 0; q < Q; ++q) z += ws[q] * Gb[q];
+          const double z = kn.dot(Q, ws.data(), &G[(size_t)b * Q]);
           Hl[(size_t)a * m + b] += z - gb[a] * gb[b];
           if (b != a) Hl[(size_t)b * m + a] += z - gb[a] * gb[b];
         }
