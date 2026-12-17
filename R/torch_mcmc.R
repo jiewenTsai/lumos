@@ -21,7 +21,8 @@ mcmc_eval_val_grad <- function(log_prob_fn, z, val_grad_fn = NULL) {
     stop(sprintf("lumos MCMC: `log_prob_fn(z)` must return a 1D tensor of length C = %d (got shape [%s])",
       z$shape[1L], paste(lp$shape, collapse = ",")), call. = FALSE)
   }
-  g <- torch::autograd_grad(lp$sum(), z_req)[[1L]]
+  lp_safe <- torch::torch_where(torch::torch_isfinite(lp), lp, z_req$sum(dim = 2L) * 0.0)
+  g <- torch::autograd_grad(lp_safe$sum(), z_req)[[1L]]
   list(lp = lp$detach(), grad = g$detach())
 }
 
