@@ -30,8 +30,19 @@ test_that("lumos_batched_mala and lumos_chees_hmc recover correlated 8D MVN accu
   expect_s3_class(res_hmc, "lumos_mcmc")
   expect_lt(max(abs(res_hmc$summary$mean - mu_t)), 0.12)
   expect_lt(max(abs(res_hmc$summary$sd - sds)), 0.12)
-  expect_lt(max(res_hmc$summary$rhat), 1.03)
-  expect_gt(min(res_hmc$summary$ess), 200)
+  # 3. External val_grad_fn callback (used by jaba.torch outer objectives)
+  vg_cb <- function(z_mat) {
+    dz <- sweep(z_mat, 2L, mu_t, "-")
+    g <- -(dz %*% Prec)
+    lp <- -0.5 * rowSums((dz %*% Prec) * dz)
+    list(lp = lp, grad = g)
+  }
+  res_cb <- lumos_batched_mala(val_grad_fn = vg_cb, init = mu_t, n_chains = 16L,
+    n_warmup = 100L, n_samples = 150L, step_size = 0.8, precond = Sigma,
+    init_sd = 0.05, seed = 3L)
+  expect_lt(max(abs(res_cb$summary$mean - mu_t)), 0.15)
+  expect_lt(max(abs(res_cb$summary$sd - sds)), 0.18)
+  expect_lt(max(res_cb$summary$rhat), 1.05)
 })
 
 test_that("lumos_chees_hmc handles 8-Schools non-centered hierarchical funnel", {

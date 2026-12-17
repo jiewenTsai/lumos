@@ -6,7 +6,15 @@
 
 # ---- Internal helpers ----
 
-mcmc_eval_val_grad <- function(log_prob_fn, z) {
+mcmc_eval_val_grad <- function(log_prob_fn, z, val_grad_fn = NULL) {
+  if (!is.null(val_grad_fn)) {
+    z_m <- as.matrix(z$detach()$to(device = "cpu"))
+    rg <- val_grad_fn(z_m)
+    dev <- z$device
+    lp_t <- torch::torch_tensor(as.numeric(rg$lp), dtype = torch::torch_float64(), device = dev)
+    gr_t <- torch::torch_tensor(as.matrix(rg$grad), dtype = torch::torch_float64(), device = dev)
+    return(list(lp = lp_t, grad = gr_t))
+  }
   z_req <- z$detach()$requires_grad_(TRUE)
   lp <- log_prob_fn(z_req)
   if (lp$ndim != 1L || lp$shape[1L] != z$shape[1L]) {
@@ -17,23 +25,24 @@ mcmc_eval_val_grad <- function(log_prob_fn, z) {
   list(lp = lp$detach(), grad = g$detach())
 }
 
-mcmc_init_chains <- function(init, n_chains, init_sd, dev) {
+mcmc_init_whitened <- function(init, n_chains, init_sd, pc, to_w, dev) {
   if (inherits(init, "torch_tensor")) {
     z0 <- init$to(dtype = torch::torch_float64(), device = dev)
     if (z0$ndim == 1L) {
       d <- z0$shape[1L]
-      z0 <- z0$unsqueeze(1L)$expand(c(n_chains, d))$clone()
-      z0 <- z0 + torch::torch_randn(c(n_chains, d), dtype = torch::torch_float64(), device = dev) * init_sd
+      w0 <- to_w(z0$unsqueeze(1L))$expand(c(n_chains, d))$clone()
+      return(w0 + torch::torch_randn(c(n_chains, d), dtype = torch::torch_float64(), device = dev) * init_sd)
     }
-    return(z0)
+    return(to_w(z0))
   }
   if (is.matrix(init)) {
-    return(torch::torch_tensor(init, dtype = torch::torch_float64(), device = dev))
+    return(to_w(torch::torch_tensor(init, dtype = torch::torch_float64(), device = dev)))
   }
   v <- as.numeric(init)
   d <- length(v)
-  base <- torch::torch_tensor(v, dtype = torch::torch_float64(), device = dev)$unsqueeze(1L)$expand(c(n_chains, d))$clone()
-  base + torch::torch_randn(c(n_chains, d), dtype = torch::torch_float64(), device = dev) * init_sd
+  z0 <- torch::torch_tensor(v, dtype = torch::torch_float64(), device = dev)$unsqueeze(1L)
+  w0 <- to_w(z0)$expand(c(n_chains, d))$clone()
+  w0 + torch::torch_randn(c(n_chains, d), dtype = torch::torch_float64(), device = dev) * init_sd
 }
 
 # Build whitening / preconditioning map z = mu + L %*% w (or z = w * s)
@@ -169,19 +178,21 @@ mcmc_diagnostics <- function(draws, par_names = NULL) {
 #' @return A list of class `"lumos_mcmc"` with `draws` (`[n_samples, n_chains, D]`),
 #'   `summary`, `accept_rate`, `step_size`, `elapsed`, and `method = "batched_mala"`.
 #' @export
-lumos_batched_mala <- function(log_prob_fn, init, n_chains = 32L, n_warmup = 200L,
+lumos_batched_mala <- function(log_prob_fn = NULL, init, n_chains = 32L, n_warmup = 200L,
                                n_samples = 200L, step_size = 0.1, target_accept = 0.574,
                                precond = NULL, adapt_mass = TRUE, init_sd = 0.2,
-                               par_names = NULL, seed = 1L, device = NULL, trace = FALSE) {
+                               par_names = NULL, seed = 1L, device = NULL,
+                               val_grad_fn = NULL, trace = FALSE) {
+  if (is.null(log_prob_fn) && is.null(val_grad_fn)) {
+    stop("lumos_batched_mala: supply either `log_prob_fn` or `val_grad_fn`", call. = FALSE)
+  }
   torch::torch_manual_seed(as.integer(seed))
   dev <- if (is.null(device)) lumos_device("cpu") else lumos_device(device)
   n_chains <- as.integer(n_chains)
   n_warmup <- as.integer(n_warmup)
   n_samples <- as.integer(n_samples)
 
-  z <- mcmc_init_chains(init, n_chains, init_sd, dev)
-  C <- z$shape[1L]
-  D <- z$shape[2L]
+  D <- if (is.matrix(init) || (inherits(init, "torch_tensor") && init$ndim == 2L)) ncol(init) else length(init)
   pc <- mcmc_make_precond(D, precond, dev)
 
   # Map whitened w <-> original z
@@ -196,12 +207,13 @@ lumos_batched_mala <- function(log_prob_fn, init, n_chains = 32L, n_warmup = 200
     }
   }
   eval_w <- function(w) {
-    vg <- mcmc_eval_val_grad(log_prob_fn, to_z(w))
+    vg <- mcmc_eval_val_grad(log_prob_fn, to_z(w), val_grad_fn = val_grad_fn)
     gw <- if (pc$mode == "full") torch::torch_matmul(vg$grad, pc$L) else vg$grad * pc$scale$unsqueeze(1L)
     list(lp = vg$lp, grad = gw)
   }
 
-  w <- to_w(z)
+  w <- mcmc_init_whitened(init, n_chains, init_sd, pc, to_w, dev)
+  C <- w$shape[1L]
   cur <- eval_w(w)
 
   # Dual averaging state (Hoffman & Gelman 2014)
@@ -321,11 +333,15 @@ lumos_batched_mala <- function(log_prob_fn, init, n_chains = 32L, n_warmup = 200
 #' @return A list of class `"lumos_mcmc"` with `draws` (`[n_samples, n_chains, D]`),
 #'   `summary`, `accept_rate`, `step_size`, `num_leapfrog`, `elapsed`, and `method = "chees_hmc"`.
 #' @export
-lumos_chees_hmc <- function(log_prob_fn, init, n_chains = 32L, n_warmup = 300L,
+lumos_chees_hmc <- function(log_prob_fn = NULL, init, n_chains = 32L, n_warmup = 300L,
                             n_samples = 200L, step_size = 0.05, num_leapfrog = 8L,
                             max_leapfrog = 32L, target_accept = 0.65, jitter = TRUE,
                             precond = NULL, adapt_mass = TRUE, init_sd = 0.2,
-                            par_names = NULL, seed = 1L, device = NULL, trace = FALSE) {
+                            par_names = NULL, seed = 1L, device = NULL,
+                            val_grad_fn = NULL, trace = FALSE) {
+  if (is.null(log_prob_fn) && is.null(val_grad_fn)) {
+    stop("lumos_chees_hmc: supply either `log_prob_fn` or `val_grad_fn`", call. = FALSE)
+  }
   torch::torch_manual_seed(as.integer(seed))
   dev <- if (is.null(device)) lumos_device("cpu") else lumos_device(device)
   n_chains <- as.integer(n_chains)
@@ -333,9 +349,7 @@ lumos_chees_hmc <- function(log_prob_fn, init, n_chains = 32L, n_warmup = 300L,
   n_samples <- as.integer(n_samples)
   max_leapfrog <- as.integer(max_leapfrog)
 
-  z <- mcmc_init_chains(init, n_chains, init_sd, dev)
-  C <- z$shape[1L]
-  D <- z$shape[2L]
+  D <- if (is.matrix(init) || (inherits(init, "torch_tensor") && init$ndim == 2L)) ncol(init) else length(init)
   pc <- mcmc_make_precond(D, precond, dev)
 
   to_z <- function(w) {
@@ -349,12 +363,13 @@ lumos_chees_hmc <- function(log_prob_fn, init, n_chains = 32L, n_warmup = 300L,
     }
   }
   eval_w <- function(w) {
-    vg <- mcmc_eval_val_grad(log_prob_fn, to_z(w))
+    vg <- mcmc_eval_val_grad(log_prob_fn, to_z(w), val_grad_fn = val_grad_fn)
     gw <- if (pc$mode == "full") torch::torch_matmul(vg$grad, pc$L) else vg$grad * pc$scale$unsqueeze(1L)
     list(lp = vg$lp, grad = gw)
   }
 
-  w <- to_w(z)
+  w <- mcmc_init_whitened(init, n_chains, init_sd, pc, to_w, dev)
+  C <- w$shape[1L]
   cur <- eval_w(w)
 
   # Dual averaging for step size
