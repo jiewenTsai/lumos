@@ -10,8 +10,9 @@ lumos_unit_marginal(chunks, p, psi = NULL, extra = NULL, threads = 1L)
 \item{chunks}{List with one element per chunk of `n` units, each a list with
 \describe{
   \item{`one`}{function of `(p, psi, u)`, with `u` of shape `[1, n, d]`, returning the `[n, 1]` tensor of log joint
-    densities.}
-  \item{`all`}{optional: the same for `u` of shape `[Q, n, d]`, returning `[n, Q]`. Without it the nodes are
+    densities. For a mixture, a list of such functions, one per latent class, each including the log class
+    probability: every class gets its own mode and nodes, and the classes are summed.}
+  \item{`all`}{optional: the same (function or list) for `u` of shape `[Q, n, d]`, returning `[n, Q]`. Without it the nodes are
     evaluated one by one with `one`.}
   \item{`nodes`}{`[n, d, Q]` tensor of nodes `z` on the standardised scale. For the Laplace approximation, one node
     at zero.}
@@ -58,7 +59,7 @@ Results are added in chunk order and do not depend on the number of threads.
 The objective is
 \deqn{f(p, \psi) = e(p, \psi) - \sum_i \Big\{ \mathrm{logsumexp}_q \big[ \log p(y_i, u_i + L_i^{-T} z_{iq}) +
 \log w_{iq} \big] - \log |L_i| \Big\}}
-where \eqn{u_i} is the mode, \eqn{L_i L_i^T} is minus the Hessian there, and \eqn{e} is `extra`.
+(with latent classes, a `logsumexp` over classes of the braces), where \eqn{u_i} is the mode, \eqn{L_i L_i^T} is minus the Hessian there, and \eqn{e} is `extra`.
 }
 \examples{
 \dontrun{

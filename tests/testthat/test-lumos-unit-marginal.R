@@ -104,3 +104,24 @@ test_that("failures are errors, not wrong numbers", {
   ok <- lumos_unit_marginal(mk(\(p, psi, u) -(u$squeeze(3)$t() - p)^2), f64(1))
   expect_error(ok("outer", f64(1)), "needs `M`")
 })
+
+test_that("latent classes: each class has its own mode and nodes, and the classes are summed", {
+  skip_if_no_torch()
+  # y ~ sum_c w_c N(m_c, 1 + s_c^2) written with a latent u per unit; normal, so one node per class is exact
+  y <- c(-3, -0.5, 1, 4)
+  yt <- f64(y)$unsqueeze(2)
+  z <- torch::torch_zeros(4, 1, 1, dtype = torch::torch_float64())
+  # p[k] * number, not number * p[k]: R torch turns the latter into float32 for a tensor without dimensions
+  cls <- function(sgn, lw) {
+    function(p, psi, u) {
+      v <- u$squeeze(3)$t()
+      lw(p[1]) - 0.5 * (yt - p[2] * sgn - v)^2 - 0.5 * v * v * (p[3] * -2)$exp() - p[3] - log(2 * pi)
+    }
+  }
+  one <- list(cls(1, \(a) -torch::nnf_softplus(-a)), cls(-1, \(a) -torch::nnf_softplus(a)))
+  f <- lumos_unit_marginal(list(list(one = one, nodes = z, logw = z$squeeze(3) + 0.5 * log(2 * pi))), f64(c(0, 1, 0)))
+  exact <- \(p) -sum(log(plogis(p[1]) * dnorm(y, p[2], sqrt(1 + exp(2 * p[3]))) + plogis(-p[1]) * dnorm(y, -p[2], sqrt(1 + exp(2 * p[3])))))
+  p <- c(0.4, 1.5, -0.2)
+  expect_equal(num(f("f", f64(p))[[1]]), exact(p), tolerance = 1e-12)
+  expect_equal(num(f("gp", f64(p))[[1]]), vapply(1:3, \(k) fd(\(v) exact(replace(p, k, v)), p[k]), 1), tolerance = 1e-9)
+})

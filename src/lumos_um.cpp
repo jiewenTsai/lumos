@@ -5,6 +5,9 @@
 //   u, L  = k more Newton steps with graph, and the Cholesky factor of minus the Hessian there
 //   f     = - sum_i { logsumexp_q [ log p(y_i, u + L^-T z_q) + log w_q ] - log|L| }
 //
+// With several components (latent classes) per unit, each has its own log joint density, mode and nodes, and the
+// integrals are added: f = - sum_i logsumexp_c { ... }.
+//
 // After k steps the first 2^k - 1 derivatives of (u, L) in (p, psi) are right: k = 0 for values, 1 for gradients,
 // 2 for Hessians and for the derivative of a log determinant. Every derivative is libtorch autograd.
 // The sum over units is split into chunks, each chunk's graph is freed when its derivatives are done, and the chunks
@@ -34,11 +37,14 @@ namespace {
 using at::Tensor;
 using Vec = std::vector<Tensor>;
 
-struct Chunk {
+struct Comp {
   void *one, *all;   // tapes of (p, psi, u[q, n, d]) -> log joint [n, q], at 1 and at Q nodes (all may be null)
-  Tensor z, logw;    // [n, d, Q], [n or 1, Q]
   Tensor u;          // last mode [n, d]
   Tensor p_at, psi_at;  // where u was solved
+};
+struct Chunk {
+  std::vector<Comp> comps;
+  Tensor z, logw;  // [n, d, Q], [n or 1, Q]
 };
 struct Marginal {
   void* extra;  // tape of (p, psi) -> scalar added to f, or null
@@ -60,7 +66,7 @@ Vec grad(const Tensor& y, const Vec& x, bool graph, bool retain) {
 struct GH {
   Tensor lp, g, H;
 };
-GH grad_hess(const Chunk& c, const Tensor& p, const Tensor& psi, const Tensor& u, bool graph) {
+GH grad_hess(const Comp& c, const Tensor& p, const Tensor& psi, const Tensor& u, bool graph) {
   GH r;
   r.lp = tape_replay(c.one, {p, psi, u.unsqueeze(0)})[0].squeeze(1);
   r.g = grad(r.lp.sum(), {u}, true, true)[0];
@@ -70,12 +76,12 @@ GH grad_hess(const Chunk& c, const Tensor& p, const Tensor& psi, const Tensor& u
   return r;
 }
 
-Tensor log_joint(const Chunk& c, const Tensor& p, const Tensor& psi, const Tensor& u) {
+Tensor log_joint(const Comp& c, const Tensor& p, const Tensor& psi, const Tensor& u) {
   at::NoGradGuard ng;
   return tape_replay(c.one, {p, psi, u.unsqueeze(0)})[0].squeeze(1);
 }
 
-void solve_mode(Chunk& c, const Tensor& p, const Tensor& psi) {
+void solve_mode(Comp& c, const Tensor& p, const Tensor& psi) {
   if (c.p_at.defined() && at::equal(c.p_at, p) && at::equal(c.psi_at, psi)) return;
   Tensor u = c.u;
   if (!log_joint(c, p, psi, u).isfinite().all().item<bool>()) u = at::zeros_like(u);
@@ -118,7 +124,8 @@ void solve_mode(Chunk& c, const Tensor& p, const Tensor& psi) {
   throw std::runtime_error("unit marginal: no mode found in 50 Newton steps");
 }
 
-Tensor marginal(Chunk& c, const Tensor& p, const Tensor& psi, int k) {
+// log of the integral, per unit
+Tensor log_integral(const Comp& c, const Tensor& z, const Tensor& logw, const Tensor& p, const Tensor& psi, int k) {
   Tensor u = c.u.detach().clone().requires_grad_(true);
   for (int i = 0; i < k; ++i) {
     GH s = grad_hess(c, p, psi, u, true);
@@ -129,7 +136,7 @@ Tensor marginal(Chunk& c, const Tensor& p, const Tensor& psi, int k) {
     u = u.detach();
     L = L.detach();
   }
-  Tensor x = u.unsqueeze(0) + at::linalg_solve_triangular(L.mT(), c.z, true).permute({2, 0, 1});
+  Tensor x = u.unsqueeze(0) + at::linalg_solve_triangular(L.mT(), z, true).permute({2, 0, 1});
   Tensor lj;
   if (c.all) {
     lj = tape_replay(c.all, {p, psi, x})[0];
@@ -138,7 +145,13 @@ Tensor marginal(Chunk& c, const Tensor& p, const Tensor& psi, int k) {
     for (int64_t q = 0; q < x.size(0); ++q) cols.push_back(tape_replay(c.one, {p, psi, x.narrow(0, q, 1)})[0]);
     lj = at::cat(cols, 1);
   }
-  return -(at::logsumexp(lj + c.logw, {1}) - L.diagonal(0, 1, 2).log().sum(1)).sum();
+  return at::logsumexp(lj + logw, {1}) - L.diagonal(0, 1, 2).log().sum(1);
+}
+
+Tensor marginal(const Chunk& c, const Tensor& p, const Tensor& psi, int k) {
+  Vec m;
+  for (const Comp& q : c.comps) m.push_back(log_integral(q, c.z, c.logw, p, psi, k));
+  return -(m.size() == 1 ? m[0] : at::logsumexp(at::stack(m, 1), {1})).sum();
 }
 
 // mode 0: f. 1: f, df/dpsi. 2: f, df/dpsi, d2f/dpsi2. 3: d/d(p, psi) of f + 1/2 sum(M * d2f/dpsi2), M fixed.
@@ -171,17 +184,21 @@ Vec derive(F f, int mode, const Tensor& p0, const Tensor& psi0, const Tensor& M)
 }
 }  // namespace
 
-void* core_um_new(void* extra, const std::vector<void*>& one, const std::vector<void*>& all, const std::vector<void*>& nodes,
-                  const std::vector<void*>& logw) {
+void* core_um_new(void* extra, const std::vector<std::vector<void*>>& one, const std::vector<std::vector<void*>>& all,
+                  const std::vector<void*>& nodes, const std::vector<void*>& logw) {
   auto* m = new Marginal();
   m->extra = extra;
   for (size_t i = 0; i < one.size(); ++i) {
     Chunk c;
-    c.one = one[i];
-    c.all = all[i];
     c.z = from_raw::Tensor(nodes[i]).contiguous();
     c.logw = from_raw::Tensor(logw[i]);
-    c.u = at::zeros({c.z.size(0), c.z.size(1)}, c.z.options());
+    for (size_t j = 0; j < one[i].size(); ++j) {
+      Comp q;
+      q.one = one[i][j];
+      q.all = all[i][j];
+      q.u = at::zeros({c.z.size(0), c.z.size(1)}, c.z.options());
+      c.comps.push_back(std::move(q));
+    }
     m->chunks.push_back(std::move(c));
   }
   return m;
@@ -206,7 +223,7 @@ std::vector<void*> core_um_eval(void* h, int mode, void* p_, void* psi_, void* m
           Chunk& c = m->chunks[i - off];
           {
             at::AutoGradMode on(true);
-            solve_mode(c, p, psi);
+            for (Comp& q : c.comps) solve_mode(q, p, psi);
           }
           res[i] = derive([&](const Tensor& a, const Tensor& b, int k) {
             at::AutoGradMode on(true);

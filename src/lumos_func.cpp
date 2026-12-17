@@ -31,8 +31,8 @@ void core_tape_free(void* h);
 int core_tape_is_dyn(void* x);
 std::vector<double> core_tape_info(void* h);
 std::vector<std::string> core_tape_ops(void* h);
-void* core_um_new(void* extra, const std::vector<void*>& one, const std::vector<void*>& all, const std::vector<void*>& nodes,
-                  const std::vector<void*>& logw);
+void* core_um_new(void* extra, const std::vector<std::vector<void*>>& one, const std::vector<std::vector<void*>>& all,
+                  const std::vector<void*>& nodes, const std::vector<void*>& logw);
 void core_um_free(void* h);
 std::vector<void*> core_um_eval(void* h, int mode, void* p, void* psi, void* m, int threads);
 
@@ -253,15 +253,21 @@ static void um_fin(SEXP x) {
   if (void* h = R_ExternalPtrAddr(x)) core_um_free(h);
   R_ClearExternalPtr(x);
 }
-// extra: tape or NULL; one, all: lists of tapes; nodes, logw: lists of tensors. The tapes are protected by the result.
+// extra: tape or NULL; one, all: per chunk, a list of tapes (one per component; all may hold NULL); nodes, logw: lists of tensors. The tapes are protected by the result.
 SEXP lumos_um_new(SEXP extra, SEXP one, SEXP all, SEXP nodes, SEXP logw) {
   void* h = nullptr;
   LUMOS_BEGIN
   std::vector<XPtrTorchTensor> k;
-  std::vector<void*> o, a, n, w;
+  std::vector<std::vector<void*>> o, a;
+  std::vector<void*> n, w;
   for (R_xlen_t j = 0; j < Rf_xlength(one); ++j) {
-    o.push_back(R_ExternalPtrAddr(VECTOR_ELT(one, j)));
-    a.push_back(Rf_isNull(VECTOR_ELT(all, j)) ? nullptr : R_ExternalPtrAddr(VECTOR_ELT(all, j)));
+    SEXP oj = VECTOR_ELT(one, j), aj = VECTOR_ELT(all, j);
+    o.emplace_back();
+    a.emplace_back();
+    for (R_xlen_t c = 0; c < Rf_xlength(oj); ++c) {
+      o.back().push_back(R_ExternalPtrAddr(VECTOR_ELT(oj, c)));
+      a.back().push_back(Rf_isNull(VECTOR_ELT(aj, c)) ? nullptr : R_ExternalPtrAddr(VECTOR_ELT(aj, c)));
+    }
     n.push_back(raw(VECTOR_ELT(nodes, j), k));
     w.push_back(raw(VECTOR_ELT(logw, j), k));
   }
