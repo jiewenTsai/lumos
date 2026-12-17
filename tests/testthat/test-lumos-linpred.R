@@ -224,3 +224,53 @@ test_that("the vector kernels agree with plain R for every family, tail length a
     }
   }
 })
+
+test_that("lumos_linpred_theta(): value and derivatives agree with plain R and finite differences", {
+  set.seed(8)
+  N <- 7L
+  J <- 5L
+  K <- 3L
+  Q <- 11L
+  U <- N + 2L # two units without rows
+  g <- expand.grid(person = seq_len(N), item = seq_len(J))[sample(N * J), ]
+  n <- nrow(g)
+  for (fam in c("bernoulli_logit", "binomial_logit", "poisson_log", "normal")) {
+    nn <- if (fam == "binomial_logit") rep(4, n) else rep(1, n)
+    y <- switch(fam, bernoulli_logit = rbinom(n, 1L, 0.5), binomial_logit = rbinom(n, 4L, 0.5),
+      poisson_log = rpois(n, 2), normal = rnorm(n))
+    sg <- if (fam == "normal") runif(n, 0.8, 1.5) else NULL
+    ob <- lumos_linpred(y, g$person, fam, n_psi = 0L, K = K, Q = Q, trials = if (fam == "binomial_logit") nn else NULL)
+    nd <- array(rnorm(Q * K * U), c(Q, K, U))
+    lw <- matrix(rnorm(Q * U), Q)
+    off <- rnorm(n)
+    A <- matrix(rnorm(n * K), n)
+    A[sample(n * K, 10L)] <- 0
+    f_r <- function(off, A, nd) vapply(seq_len(U), function(u) {
+      i <- which(g$person == u)
+      l <- lw[, u]
+      for (r in i) {
+        eta <- off[r] + as.numeric(matrix(nd[, , u], Q) %*% A[r, ])
+        l <- l + switch(fam, bernoulli_logit = , binomial_logit = dbinom(y[r], nn[r], plogis(eta), log = TRUE),
+          poisson_log = dpois(y[r], exp(eta), log = TRUE), normal = dnorm(y[r], eta, sg[r], log = TRUE))
+      }
+      max(l) + log(sum(exp(l - max(l))))
+    }, numeric(1))
+    r <- lumos_linpred_theta(ob, nd, lw, off, A, sigma = sg, need = 2L)
+    expect_equal(r$ll, f_r(off, A, nd), tolerance = 1e-12)
+    expect_equal(colSums(r$w), rep(1, U), tolerance = 1e-14)
+    expect_identical(lumos_linpred_theta(ob, nd, lw, off, A, sigma = sg, need = 0L)$ll, r$ll)
+    h <- 1e-5
+    fd <- function(x, i, f) {
+      up <- dn <- x
+      up[i] <- up[i] + h
+      dn[i] <- dn[i] - h
+      (sum(f(up)) - sum(f(dn))) / (2 * h)
+    }
+    i_o <- sample(n, 5L)
+    expect_equal(r$go[i_o], vapply(i_o, function(i) fd(off, i, function(v) f_r(v, A, nd)), 1), tolerance = 1e-7)
+    i_A <- sample(n * K, 8L)
+    expect_equal(r$gA[i_A], vapply(i_A, function(i) fd(A, i, function(v) f_r(off, v, nd)), 1), tolerance = 1e-7)
+    i_n <- sample(Q * K * U, 12L)
+    expect_equal(r$gn[i_n], vapply(i_n, function(i) fd(nd, i, function(v) f_r(off, A, v)), 1), tolerance = 1e-6)
+  }
+})

@@ -3,6 +3,7 @@
 \name{lumos_linpred}
 \alias{lumos_linpred}
 \alias{lumos_linpred_fgh}
+\alias{lumos_linpred_theta}
 \title{Fused log marginal likelihood for linear predictors with unit-level quadrature}
 \usage{
 lumos_linpred(
@@ -29,6 +30,8 @@ lumos_linpred_fgh(
   need = 2L,
   Ainv = NULL
 )
+
+lumos_linpred_theta(obj, nodes, lw, offset, A, sigma = NULL, need = 1L)
 }
 \arguments{
 \item{y}{Response (numeric).}
@@ -76,6 +79,10 @@ the gradient of \eqn{\frac12 \log\det} of that Hessian is `-tr / 2` plus the pri
 `lumos_linpred()`: a prepared object for `lumos_linpred_fgh()`.
 
 `lumos_linpred_fgh()`: a list with `f`, and `g`, `H` and `tr` as asked.
+
+`lumos_linpred_theta()`: a list with `ll` (per unit); for `need >= 1` also `w` (Q x U posterior node
+weights), `go` (df/d offset) and `gA` (df/d A); for `need = 2` also `gn` (Q x K x U), the derivative in the node
+positions through the rows (not through `lw`).
 }
 \description{
 `lumos_linpred()` prepares, and `lumos_linpred_fgh()` evaluates, the log
@@ -84,6 +91,11 @@ Laplace effects `psi`, with a unit-level latent `theta` integrated on given
 quadrature nodes:
 }
 \details{
+`lumos_linpred_theta()` is the same pass for models without `psi` terms. It returns the derivatives of
+`f` in each row's `offset` and `A`, so a caller that has those two as differentiable functions of its parameters
+gets the parameter gradient from one backward pass over the rows, without any rows x nodes array. Units without
+rows are allowed at the end (`U` is taken from `lw`).
+
 \deqn{\eta_r(\theta) = o_r + \sum_k A_{rk}\theta_k + \sum_t c_{rt}\,\psi_{j_{rt}}\,(\theta_{k_t}\ \mathrm{or}\ 1),}
 \deqn{f(\psi) = \sum_u \log \sum_q \exp\{lw_{uq} + \sum_{r \in u} \log p(y_r \mid \eta_r(\theta_{uq}))\}.}
 

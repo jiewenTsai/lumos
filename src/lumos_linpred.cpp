@@ -381,4 +381,110 @@ SEXP lumos_linpred_fgh(SEXP st, SEXP dyn, SEXP psi_, SEXP need_) {
   return out;
 }
 
+// Theta-only models: eta_r(theta) = offset_r + sum_k A_rk theta_k, no psi. One pass over the rows per unit.
+// st: as above (T = 0). dyn: nodes (Q x K x U), lw (Q x U), offset (n), A (n x K), sigma. U may exceed the number of
+// units with rows (the rest only integrate lw).
+// need: 0 = ll (per unit); 1 = also w (Q x U, posterior node weights) and the row moments go_r = sum_q w res_rq and
+// gA_rk = sum_q w res_rq theta_qk, which are df/d offset_r and df/d A_rk; 2 = also gn (Q x K x U), the derivative of
+// f in the node positions through the rows: w_uq sum_r res_rq A_rk.
+SEXP lumos_linpred_theta(SEXP st, SEXP dyn, SEXP need_) {
+  const int fam = Rf_asInteger(elt(st, "family")), K = Rf_asInteger(elt(st, "K")), Q = Rf_asInteger(elt(st, "Q"));
+  const int need = Rf_asInteger(need_);
+  SEXP off_ = elt(st, "off");
+  const int U0 = Rf_length(off_) - 1;
+  const int* off = INTEGER(off_);
+  const R_xlen_t n = Rf_xlength(elt(st, "y"));
+  const double* y = dbl(st, "y", n);
+  const double* trials = dbl(st, "trials", n, true);
+  const int* ord = integer(st, "ord", n);
+  const R_xlen_t nlw = Rf_xlength(elt(dyn, "lw"));
+  if (K < 1 || Q < 1 || nlw % Q != 0 || nlw / Q < U0) Rf_error("lumos_linpred_theta: 'lw' must be Q x U");
+  const int U = (int)(nlw / Q);
+  const double* lw = dbl(dyn, "lw", nlw);
+  const double* nodes = dbl(dyn, "nodes", (R_xlen_t)Q * K * U);
+  const double* offset = dbl(dyn, "offset", n);
+  const double* A = dbl(dyn, "A", n * K);
+  const double* sig = nullptr;
+  bool sig_scalar = true;
+  if (fam == NORMAL) {
+    const R_xlen_t ns = Rf_xlength(elt(dyn, "sigma"));
+    if (ns != 1 && ns != n) Rf_error("lumos_linpred_theta: 'sigma' must have length 1 or n");
+    sig = dbl(dyn, "sigma", ns);
+    sig_scalar = ns == 1;
+  }
+  const lumos_simd::Kernels& kn = lumos_simd::kernels();
+  const int nout = need >= 2 ? 5 : (need >= 1 ? 4 : 1);
+  const char* names[] = {"ll", "w", "go", "gA", "gn"};
+  SEXP out = PROTECT(Rf_allocVector(VECSXP, nout)), nms = PROTECT(Rf_allocVector(STRSXP, nout));
+  for (int i = 0; i < nout; ++i) SET_STRING_ELT(nms, i, Rf_mkChar(names[i]));
+  Rf_setAttrib(out, R_NamesSymbol, nms);
+  SET_VECTOR_ELT(out, 0, Rf_allocVector(REALSXP, U));
+  double *ll = REAL(VECTOR_ELT(out, 0)), *wo = nullptr, *go = nullptr, *gA = nullptr, *gn = nullptr;
+  if (need >= 1) {
+    SET_VECTOR_ELT(out, 1, Rf_allocMatrix(REALSXP, Q, U));
+    SET_VECTOR_ELT(out, 2, Rf_allocVector(REALSXP, n));
+    SET_VECTOR_ELT(out, 3, Rf_allocMatrix(REALSXP, (int)n, K));
+    wo = REAL(VECTOR_ELT(out, 1));
+    go = REAL(VECTOR_ELT(out, 2));
+    gA = REAL(VECTOR_ELT(out, 3));
+  }
+  if (need >= 2) {
+    SET_VECTOR_ELT(out, 4, Rf_allocVector(REALSXP, (R_xlen_t)Q * K * U));
+    gn = REAL(VECTOR_ELT(out, 4));
+    std::fill(gn, gn + (R_xlen_t)Q * K * U, 0.0);
+  }
+  std::vector<double> L(Q), eta(Q), w(Q), ws(Q), res, one(Q, 1.0);
+  for (int u = 0; u < U; ++u) {
+    const int r0 = u < U0 ? off[u] : 0, nr = u < U0 ? off[u + 1] - r0 : 0;
+    const double* nd = nodes + (R_xlen_t)u * Q * K;
+    std::fill(L.begin(), L.end(), 0.0);
+    if (need >= 1) res.resize((size_t)nr * Q);
+    double cst = 0.0;
+    for (int i = 0; i < nr; ++i) {
+      const int r = ord[r0 + i];
+      const double yr = y[r], nn = trials ? trials[r] : 1.0, sg = sig ? (sig_scalar ? sig[0] : sig[r]) : 1.0;
+      cst += row_const(fam, yr, nn, sg);
+      std::fill(eta.begin(), eta.end(), offset[r]);
+      for (int k = 0; k < K; ++k) {
+        const double a = A[(R_xlen_t)k * n + r];
+        if (a != 0.0) kn.axpy(Q, a, nd + (size_t)Q * k, eta.data());
+      }
+      double* rs = need >= 1 ? &res[(size_t)i * Q] : nullptr;
+      if (fam == BERNOULLI_LOGIT || fam == BINOMIAL_LOGIT) {
+        kn.rows_logit(Q, yr, nn, eta.data(), L.data(), rs, nullptr, nullptr);
+      } else if (fam == POISSON_LOG) {
+        kn.rows_pois(Q, yr, nn, eta.data(), L.data(), rs, nullptr, nullptr);
+      } else {
+        rows_normal(Q, yr, sg, eta.data(), L.data(), rs, nullptr, nullptr);
+      }
+    }
+    const double* lwu = lw + (R_xlen_t)u * Q;
+    double mx = -INFINITY, sw = 0.0;
+    for (int q = 0; q < Q; ++q) {
+      w[q] = lwu[q] + L[q];
+      if (w[q] > mx) mx = w[q];
+    }
+    for (int q = 0; q < Q; ++q) {
+      w[q] = std::exp(w[q] - mx);
+      sw += w[q];
+    }
+    ll[u] = mx + std::log(sw) + cst;
+    if (need < 1) continue;
+    for (int q = 0; q < Q; ++q) w[q] /= sw;
+    std::copy(w.begin(), w.end(), wo + (R_xlen_t)u * Q);
+    for (int i = 0; i < nr; ++i) {
+      const int r = ord[r0 + i];
+      kn.mul(Q, w.data(), &res[(size_t)i * Q], ws.data());
+      go[r] = kn.dot(Q, ws.data(), one.data());
+      for (int k = 0; k < K; ++k) {
+        gA[(R_xlen_t)k * n + r] = kn.dot(Q, ws.data(), nd + (size_t)Q * k);
+        const double a = A[(R_xlen_t)k * n + r];
+        if (gn && a != 0.0) kn.axpy(Q, a, ws.data(), gn + ((R_xlen_t)u * K + k) * Q);
+      }
+    }
+  }
+  UNPROTECT(2);
+  return out;
+}
+
 }  // extern "C"

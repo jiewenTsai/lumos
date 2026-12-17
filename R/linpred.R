@@ -82,3 +82,20 @@ lumos_linpred_fgh <- function(obj, psi, nodes, lw, offset, A = NULL, coef = NULL
     sigma = if (is.null(sigma)) NULL else as.double(sigma), Ainv = if (is.null(Ainv)) NULL else as.double(Ainv))
   .Call(C_lumos_linpred_fgh, unclass(obj), dyn, as.double(psi), as.integer(need))
 }
+
+#' @rdname lumos_linpred
+#' @details `lumos_linpred_theta()` is the same pass for models without `psi` terms. It returns the derivatives of
+#'   `f` in each row's `offset` and `A`, so a caller that has those two as differentiable functions of its parameters
+#'   gets the parameter gradient from one backward pass over the rows, without any rows x nodes array. Units without
+#'   rows are allowed at the end (`U` is taken from `lw`).
+#' @return `lumos_linpred_theta()`: a list with `ll` (per unit); for `need >= 1` also `w` (Q x U posterior node
+#'   weights), `go` (df/d offset) and `gA` (df/d A); for `need = 2` also `gn` (Q x K x U), the derivative in the node
+#'   positions through the rows (not through `lw`).
+#' @export
+lumos_linpred_theta <- function(obj, nodes, lw, offset, A, sigma = NULL, need = 1L) {
+  stopifnot(inherits(obj, "lumos_linpred"))
+  if (length(obj$term_theta) > 0L) stop("lumos_linpred_theta: the model has psi terms; use lumos_linpred_fgh()", call. = FALSE)
+  dyn <- list(nodes = as.double(nodes), lw = as.double(lw), offset = as.double(offset), A = as.double(A),
+    sigma = if (is.null(sigma)) NULL else as.double(sigma))
+  .Call(C_lumos_linpred_theta, unclass(obj), dyn, as.integer(need))
+}

@@ -34,6 +34,7 @@ SEXP lumos_tape_info(SEXP) { return lumos_unavailable(); }
 SEXP lumos_tape_is_dyn(SEXP) { return lumos_unavailable(); }
 
 SEXP lumos_linpred_fgh(SEXP, SEXP, SEXP, SEXP);  // lumos_linpred.cpp (plain C++, both builds)
+SEXP lumos_linpred_theta(SEXP, SEXP, SEXP);
 SEXP lumos_sobol_(SEXP, SEXP, SEXP, SEXP);       // lumos_sobol.cpp (plain C++, both builds)
 
 static const R_CallMethodDef call_methods[] = {
@@ -58,6 +59,7 @@ static const R_CallMethodDef call_methods[] = {
     {"lumos_tape_info", (DL_FUNC)&lumos_tape_info, 1},
     {"lumos_tape_is_dyn", (DL_FUNC)&lumos_tape_is_dyn, 1},
     {"lumos_linpred_fgh", (DL_FUNC)&lumos_linpred_fgh, 4},
+    {"lumos_linpred_theta", (DL_FUNC)&lumos_linpred_theta, 3},
     {"lumos_sobol_", (DL_FUNC)&lumos_sobol_, 4},
     {NULL, NULL, 0}};
 
