@@ -1,5 +1,5 @@
 #!/bin/sh
 # Windows: the function transforms are not built yet (stub only).
 echo "lumos: building without the function transforms on Windows (lumos_ad_available() will be FALSE)"
-sed -e "s|@LUMOS_OBJECTS@|lumos_stub.o lumos_linpred.o|" -e "s|@LUMOS_CPPFLAGS@||" -e "s|@LUMOS_LIBS@||" src/Makevars.in > src/Makevars.win
+sed -e "s|@LUMOS_OBJECTS@|lumos_stub.o lumos_linpred.o lumos_sobol.o|" -e "s|@LUMOS_CPPFLAGS@||" -e "s|@LUMOS_LIBS@||" src/Makevars.in > src/Makevars.win
 exit 0

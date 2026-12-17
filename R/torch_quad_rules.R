@@ -158,3 +158,21 @@ lumos_ghq_nd <- function(d, points = 7L, rule = c("auto", "tensor", "stroud7"),
   }
   list(nodes = nodes, weights = wts, log_weights = log_w, rule = "tensor")
 }
+
+#' Sobol points, optionally with Owen scrambling
+#'
+#' Base-2 Sobol sequence (Joe & Kuo 2008 direction numbers, up to 64 dimensions) in Gray-code order. With
+#' `scramble = TRUE` each dimension gets a nested uniform (Owen) scramble that is a fixed function of `seed`;
+#' the R random number generator is neither read nor changed.
+#'
+#' @param n Number of points; a power of 2 keeps the balance of the sequence.
+#' @param d Dimension (1 to 64).
+#' @param scramble Logical; `FALSE` returns the plain sequence, whose first point is 0.
+#' @param seed Integer seed of the scramble.
+#' @return `n` x `d` matrix in (0, 1) when scrambled, in \[0, 1) otherwise.
+#' @export
+# documented in the hand-written group page; @noRd keeps roxygen from adding a duplicate Rd
+#' @noRd
+lumos_sobol <- function(n, d, scramble = TRUE, seed = 0L) {
+  .Call(C_lumos_sobol_, as.integer(n), as.integer(d), isTRUE(scramble), as.integer(seed))
+}

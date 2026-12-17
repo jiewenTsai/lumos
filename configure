@@ -9,7 +9,7 @@ RSCRIPT="${R_HOME}/bin/Rscript"
 
 use_stub() {
   echo "lumos: $1; building without the function transforms (lumos_ad_available() will be FALSE)"
-  sed -e "s|@LUMOS_OBJECTS@|lumos_stub.o lumos_linpred.o|" \
+  sed -e "s|@LUMOS_OBJECTS@|lumos_stub.o lumos_linpred.o lumos_sobol.o|" \
       -e "s|@LUMOS_CPPFLAGS@||" \
       -e "s|@LUMOS_LIBS@||" src/Makevars.in > src/Makevars
   exit 0
@@ -35,7 +35,7 @@ TORCH_VERSION=$(head -n 1 "${TORCH_HOME}/build-version")
 echo "lumos: building the function transforms against libtorch ${TORCH_VERSION} (${TORCH_HOME})"
 CPPFLAGS="-I\"${INC}\" -I\"${INC}/torch/csrc/api/include\" -Ivendor -D_GLIBCXX_USE_CXX11_ABI=1 -DLUMOS_TORCH_BUILD='\"${TORCH_VERSION}\"'"
 LIBS="-L\"${LIB}\" -llantern -ltorch_cpu -lc10 -Wl,-rpath,\"${LIB}\""
-sed -e "s|@LUMOS_OBJECTS@|lumos_core.o lumos_func.o lumos_tape.o lumos_linpred.o|" \
+sed -e "s|@LUMOS_OBJECTS@|lumos_core.o lumos_func.o lumos_tape.o lumos_linpred.o lumos_sobol.o|" \
     -e "s|@LUMOS_CPPFLAGS@|${CPPFLAGS}|" \
     -e "s|@LUMOS_LIBS@|${LIBS}|" src/Makevars.in > src/Makevars
 exit 0
