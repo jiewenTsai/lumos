@@ -24,10 +24,14 @@
 #' @param K Dimension of `theta`.
 #' @param Q Number of quadrature nodes per unit.
 #' @param trials Number of trials (binomial only).
+#' @param group Optional integer group of each row, for `lumos_linpred_theta()` with the Bernoulli family: the rows of a
+#'   group are the linear predictors of one categorical response (softmax, with a reference category whose predictor is
+#'   0), and `y = 1` marks the observed category (none: the reference). Groups of one row are Bernoulli rows.
 #' @return `lumos_linpred()`: a prepared object for `lumos_linpred_fgh()`.
 #' @export
 lumos_linpred <- function(y, unit, family = c("bernoulli_logit", "binomial_logit", "poisson_log", "normal"),
-                          term_psi = NULL, term_theta = integer(), n_psi, K, Q, trials = NULL) {
+                          term_psi = NULL, term_theta = integer(), n_psi, K, Q, trials = NULL,
+                          group = NULL) {
   family <- match.arg(family)
   n <- length(y)
   unit <- as.integer(unit)
@@ -48,12 +52,23 @@ lumos_linpred <- function(y, unit, family = c("bernoulli_logit", "binomial_logit
   tth <- term_theta - 1L
   tth[is.na(tth)] <- -1L
   if (family == "binomial_logit") stopifnot(length(trials) == n)
-  ord <- order(unit)
+  ord <- if (is.null(group)) order(unit) else order(unit, group)
+  if (!is.null(group)) {
+    group <- as.integer(group)
+    if (family != "bernoulli_logit" || T_ > 0L) {
+      stop("lumos_linpred: `group` needs the bernoulli_logit family and no psi terms", call. = FALSE)
+    }
+    stopifnot(length(group) == n, !anyNA(group))
+    g_ord <- group[ord]
+    o_g <- order(group, unit)
+    if (any(diff(group[o_g]) == 0L & diff(unit[o_g]) != 0L)) stop("lumos_linpred: a group spans several units", call. = FALSE)
+    if (anyDuplicated(group[y == 1])) stop("lumos_linpred: a group has more than one y = 1", call. = FALSE)
+  }
   structure(list(
     family = match(family, c("bernoulli_logit", "binomial_logit", "poisson_log", "normal")),
     y = as.numeric(y), trials = if (family == "binomial_logit") as.numeric(trials) else NULL,
     ord = as.integer(ord - 1L), off = as.integer(c(0L, cumsum(tabulate(unit, U)))),
-    term_psi = as.integer(tp), term_theta = as.integer(tth),
+    grp = if (is.null(group)) NULL else g_ord, term_psi = as.integer(tp), term_theta = as.integer(tth),
     n_psi = as.integer(n_psi), K = as.integer(K), Q = as.integer(Q)
   ), class = "lumos_linpred")
 }
@@ -76,6 +91,7 @@ lumos_linpred <- function(y, unit, family = c("bernoulli_logit", "binomial_logit
 lumos_linpred_fgh <- function(obj, psi, nodes, lw, offset, A = NULL, coef = NULL, sigma = NULL, need = 2L,
                               Ainv = NULL) {
   stopifnot(inherits(obj, "lumos_linpred"))
+  if (!is.null(obj$grp)) stop("lumos_linpred_fgh: grouped rows are only for lumos_linpred_theta()", call. = FALSE)
   if (need >= 3L && is.null(Ainv)) stop("lumos_linpred_fgh: need = 3 needs Ainv", call. = FALSE)
   dyn <- list(nodes = as.double(nodes), lw = as.double(lw), offset = as.double(offset),
     A = if (is.null(A)) NULL else as.double(A), coef = if (is.null(coef)) NULL else as.double(coef),

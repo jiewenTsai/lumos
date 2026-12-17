@@ -7,6 +7,7 @@
 
 #include <cmath>
 #include <cstdint>
+#include <vector>
 #include <cstring>
 
 // (not on Windows: GCC there does not keep 32-byte stack alignment)
@@ -54,6 +55,30 @@ LUMOS_INLINE void vexp(vd& out, const vd& x0) {
   vd s;
   std::memcpy(&s, &b, sizeof s);
   out = p * s;
+}
+
+// log(x) for normal positive x: x = 2^k f with f in [sqrt(1/2), sqrt(2)), same polynomial as vlog1p01
+LUMOS_INLINE void vlog(vd& out, const vd& x) {
+  const int64_t shift = 0x3ff0000000000000LL - 0x3fe6a09e667f3bcdLL;
+  vi b;
+  std::memcpy(&b, &x, sizeof b);
+  b += shift;
+  const vi ki = (b >> 52) - 1023 + 0x4338000000000000LL;  // k in the low bits of 1.5 * 2^52
+  const vi mi = (b & 0x000fffffffffffffLL) + 0x3fe6a09e667f3bcdLL;
+  vd k, m;
+  std::memcpy(&k, &ki, sizeof k);
+  std::memcpy(&m, &mi, sizeof m);
+  k -= 6755399441055744.0;
+  const vd f = m - 1.0, s = f / (2.0 + f), z = s * s;
+  vd R = z * 1.479819860511658591e-01 + 1.531383769920937332e-01;
+  R = R * z + 1.818357216161805012e-01;
+  R = R * z + 2.222219843214978396e-01;
+  R = R * z + 2.857142874366239149e-01;
+  R = R * z + 3.999999999940941908e-01;
+  R = R * z + 6.666666666666735130e-01;
+  R = R * z;
+  const vd h = 0.5 * f * f;
+  out = k * 6.93147180369123816490e-01 - ((h - (s * (h + R) + k * 1.90821492927058770002e-10)) - f);
 }
 
 // log(1 + e) for 0 <= e <= 1 (fdlibm log polynomial, with the rounding of 1 + e put back)
@@ -130,6 +155,51 @@ LUMOS_ROWS(rows_logit_b, logit_block)
 LUMOS_ROWS(rows_pois_b, pois_block)
 #undef LUMOS_ROWS
 
+// softmax over G predictors and a reference category with predictor 0. eta and res are G x Q (one row of Q nodes per
+// predictor); pick is the observed predictor, -1 for the reference. L += log p(observed); res = 1(observed) - p
+LUMOS_INLINE void softmax_block(int G, int pick, const double* eta, int stride, double* L, double* res, int rstride) {
+  vd mx = {0.0}, x, e, s, ls, po = {0.0}, l;
+  for (int c = 0; c < G; ++c) {
+    ld(x, eta + (size_t)c * stride);
+    mx = x > mx ? x : mx;
+    if (c == pick) po = x;
+  }
+  vexp(s, -mx);
+  for (int c = 0; c < G; ++c) {
+    ld(x, eta + (size_t)c * stride);
+    vexp(e, x - mx);
+    s += e;
+    if (res) st(res + (size_t)c * rstride, e);
+  }
+  vlog(ls, s);
+  ld(l, L);
+  l += po - mx - ls;
+  st(L, l);
+  if (!res) return;
+  const vd is = 1.0 / s;
+  for (int c = 0; c < G; ++c) {
+    ld(e, res + (size_t)c * rstride);
+    e = (c == pick ? 1.0 : 0.0) - e * is;
+    st(res + (size_t)c * rstride, e);
+  }
+}
+
+LUMOS_INLINE void rows_softmax_b(int Q, int G, int pick, const double* eta, double* L, double* res) {
+  int q = 0;
+  for (; q + W <= Q; q += W) softmax_block(G, pick, eta + q, Q, L + q, res ? res + q : nullptr, Q);
+  if (q == Q) return;
+  // last Q mod W nodes: through padded buffers
+  const int nq = Q - q;
+  std::vector<double> b((size_t)2 * G * W, 0.0);
+  double l[W] = {0.0};
+  for (int c = 0; c < G; ++c) for (int i = 0; i < nq; ++i) b[(size_t)c * W + i] = eta[(size_t)c * Q + q + i];
+  for (int i = 0; i < nq; ++i) l[i] = L[q + i];
+  double* br = res ? &b[(size_t)G * W] : nullptr;
+  softmax_block(G, pick, b.data(), W, l, br, W);
+  for (int i = 0; i < nq; ++i) L[q + i] = l[i];
+  if (res) for (int c = 0; c < G; ++c) for (int i = 0; i < nq; ++i) res[(size_t)c * Q + q + i] = br[(size_t)c * W + i];
+}
+
 // y += a x
 LUMOS_INLINE void axpy_b(int Q, double a, const double* x, double* y) {
   int q = 0;
@@ -185,6 +255,7 @@ inline void rows_logit_libm(int Q, double y, double n, const double* eta, double
 struct Kernels {
   void (*rows_logit)(int, double, double, const double*, double*, double*, double*, double*);
   void (*rows_pois)(int, double, double, const double*, double*, double*, double*, double*);
+  void (*rows_softmax)(int, int, int, const double*, double*, double*);
   void (*axpy)(int, double, const double*, double*);
   void (*axzpy)(int, double, const double*, const double*, double*);
   void (*mul)(int, const double*, const double*, double*);
@@ -197,12 +268,14 @@ struct Kernels {
                                     double* t) { rows_logit_b(Q, y, n, e, L, r, s, t); }                               \
   ATTR static void rows_pois_##SUF(int Q, double y, double n, const double* e, double* L, double* r, double* s,        \
                                    double* t) { rows_pois_b(Q, y, n, e, L, r, s, t); }                                 \
+  ATTR static void rows_softmax_##SUF(int Q, int G, int pick, const double* e, double* L, double* r) {                 \
+    rows_softmax_b(Q, G, pick, e, L, r); }                                                                             \
   ATTR static void axpy_##SUF(int Q, double a, const double* x, double* y) { axpy_b(Q, a, x, y); }                     \
   ATTR static void axzpy_##SUF(int Q, double a, const double* x, const double* z, double* y) { axzpy_b(Q, a, x, z, y); } \
   ATTR static void mul_##SUF(int Q, const double* x, const double* y, double* z) { mul_b(Q, x, y, z); }                \
   ATTR static double dot_##SUF(int Q, const double* x, const double* y) { return dot_b(Q, x, y); }                     \
   ATTR static double dot3_##SUF(int Q, const double* x, const double* y, const double* t) { return dot3_b(Q, x, y, t); } \
-  static const Kernels set_##SUF = {rows_logit_##SUF, rows_pois_##SUF, axpy_##SUF, axzpy_##SUF, mul_##SUF, dot_##SUF,  \
+  static const Kernels set_##SUF = {rows_logit_##SUF, rows_pois_##SUF, rows_softmax_##SUF, axpy_##SUF, axzpy_##SUF, mul_##SUF, dot_##SUF,  \
                                     dot3_##SUF};
 LUMOS_SET(base, )
 #ifdef LUMOS_AVX2
@@ -216,7 +289,7 @@ inline const Kernels& kernels() {
   if (avx2) return set_avx2;
 #endif
 #if defined(__SSE2__) || defined(_M_X64)
-  static const Kernels sse2 = {rows_logit_libm, rows_pois_base, axpy_base, axzpy_base, mul_base, dot_base, dot3_base};
+  static const Kernels sse2 = {rows_logit_libm, rows_pois_base, rows_softmax_base, axpy_base, axzpy_base, mul_base, dot_base, dot3_base};
   return sse2;
 #else
   return set_base;

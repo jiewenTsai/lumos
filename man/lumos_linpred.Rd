@@ -15,7 +15,8 @@ lumos_linpred(
   n_psi,
   K,
   Q,
-  trials = NULL
+  trials = NULL,
+  group = NULL
 )
 
 lumos_linpred_fgh(
@@ -52,6 +53,10 @@ term. `NULL` for no `psi` terms.}
 \item{Q}{Number of quadrature nodes per unit.}
 
 \item{trials}{Number of trials (binomial only).}
+
+\item{group}{Optional integer group of each row, for `lumos_linpred_theta()` with the Bernoulli family: the rows of a
+group are the linear predictors of one categorical response (softmax, with a reference category whose predictor is
+0), and `y = 1` marks the observed category (none: the reference). Groups of one row are Bernoulli rows.}
 
 \item{obj}{A `lumos_linpred()` object.}
 

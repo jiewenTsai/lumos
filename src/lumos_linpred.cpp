@@ -387,6 +387,9 @@ SEXP lumos_linpred_fgh(SEXP st, SEXP dyn, SEXP psi_, SEXP need_) {
 // need: 0 = ll (per unit); 1 = also w (Q x U, posterior node weights) and the row moments go_r = sum_q w res_rq and
 // gA_rk = sum_q w res_rq theta_qk, which are df/d offset_r and df/d A_rk; 2 = also gn (Q x K x U), the derivative of
 // f in the node positions through the rows: w_uq sum_r res_rq A_rk.
+// st$grp (optional, Bernoulli only): group of each row in the order `ord`. Rows of one group are the predictors of one
+// categorical response (softmax with a reference category of predictor 0); y = 1 marks the observed one. A group of one
+// row is a Bernoulli row.
 SEXP lumos_linpred_theta(SEXP st, SEXP dyn, SEXP need_) {
   const int fam = Rf_asInteger(elt(st, "family")), K = Rf_asInteger(elt(st, "K")), Q = Rf_asInteger(elt(st, "Q"));
   const int need = Rf_asInteger(need_);
@@ -433,6 +436,8 @@ SEXP lumos_linpred_theta(SEXP st, SEXP dyn, SEXP need_) {
     gn = REAL(VECTOR_ELT(out, 4));
     std::fill(gn, gn + (R_xlen_t)Q * K * U, 0.0);
   }
+  const int* grp = Rf_isNull(elt(st, "grp")) ? nullptr : integer(st, "grp", n);
+  if (grp && fam != BERNOULLI_LOGIT) Rf_error("lumos_linpred_theta: groups need the bernoulli_logit family");
   std::vector<double> L(Q), eta(Q), w(Q), ws(Q), res, one(Q, 1.0);
   for (int u = 0; u < U; ++u) {
     const int r0 = u < U0 ? off[u] : 0, nr = u < U0 ? off[u + 1] - r0 : 0;
@@ -440,16 +445,34 @@ SEXP lumos_linpred_theta(SEXP st, SEXP dyn, SEXP need_) {
     std::fill(L.begin(), L.end(), 0.0);
     if (need >= 1) res.resize((size_t)nr * Q);
     double cst = 0.0;
-    for (int i = 0; i < nr; ++i) {
-      const int r = ord[r0 + i];
-      const double yr = y[r], nn = trials ? trials[r] : 1.0, sg = sig ? (sig_scalar ? sig[0] : sig[r]) : 1.0;
-      cst += row_const(fam, yr, nn, sg);
-      std::fill(eta.begin(), eta.end(), offset[r]);
+    auto fill_eta = [&](int r, double* e) {
+      std::fill(e, e + Q, offset[r]);
       for (int k = 0; k < K; ++k) {
         const double a = A[(R_xlen_t)k * n + r];
-        if (a != 0.0) kn.axpy(Q, a, nd + (size_t)Q * k, eta.data());
+        if (a != 0.0) kn.axpy(Q, a, nd + (size_t)Q * k, e);
       }
+    };
+    for (int i = 0; i < nr; ++i) {
+      const int r = ord[r0 + i];
       double* rs = need >= 1 ? &res[(size_t)i * Q] : nullptr;
+      if (grp) {
+        int G = 1;
+        while (i + G < nr && grp[r0 + i + G] == grp[r0 + i]) ++G;
+        if (G > 1) {
+          if (eta.size() < (size_t)G * Q) eta.resize((size_t)G * Q);
+          int pick = -1;
+          for (int c = 0; c < G; ++c) {
+            fill_eta(ord[r0 + i + c], &eta[(size_t)c * Q]);
+            if (y[ord[r0 + i + c]] == 1.0) pick = c;
+          }
+          kn.rows_softmax(Q, G, pick, eta.data(), L.data(), rs);
+          i += G - 1;
+          continue;
+        }
+      }
+      const double yr = y[r], nn = trials ? trials[r] : 1.0, sg = sig ? (sig_scalar ? sig[0] : sig[r]) : 1.0;
+      cst += row_const(fam, yr, nn, sg);
+      fill_eta(r, eta.data());
       if (fam == BERNOULLI_LOGIT || fam == BINOMIAL_LOGIT) {
         kn.rows_logit(Q, yr, nn, eta.data(), L.data(), rs, nullptr, nullptr);
       } else if (fam == POISSON_LOG) {

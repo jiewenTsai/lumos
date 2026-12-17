@@ -274,3 +274,53 @@ test_that("lumos_linpred_theta(): value and derivatives agree with plain R and f
     expect_equal(r$gn[i_n], vapply(i_n, function(i) fd(nd, i, function(v) f_r(off, A, v)), 1), tolerance = 1e-6)
   }
 })
+
+test_that("grouped rows: softmax and Bernoulli responses in one unit agree with plain R and finite differences", {
+  set.seed(9)
+  N <- 5L
+  K <- 2L
+  for (Q in c(1L, 4L, 11L)) {
+    # per person: responses with 3, 1 and 4 predictors, rows shuffled
+    tpl <- rep(1:3, c(3L, 1L, 4L))
+    d <- data.frame(unit = rep(seq_len(N), each = 8L), resp = rep(tpl, N))
+    d$grp <- (d$unit - 1L) * 3L + d$resp
+    d$y <- 0
+    for (gg in unique(d$grp)) {
+      i <- which(d$grp == gg)
+      pk <- sample(0:length(i), 1L)
+      if (pk > 0L) d$y[i[pk]] <- 1
+    }
+    d <- d[sample(nrow(d)), ]
+    n <- nrow(d)
+    ob <- lumos_linpred(d$y, d$unit, "bernoulli_logit", n_psi = 0L, K = K, Q = Q, group = d$grp)
+    nd <- array(rnorm(Q * K * N), c(Q, K, N))
+    lw <- matrix(rnorm(Q * N), Q)
+    off <- rnorm(n, 0, 2)
+    off[1:2] <- c(60, -800)
+    A <- matrix(rnorm(n * K), n)
+    f_r <- function(off, A, nd) vapply(seq_len(N), function(u) {
+      l <- lw[, u]
+      for (gg in unique(d$grp[d$unit == u])) {
+        i <- which(d$grp == gg)
+        z <- cbind(0, sapply(i, function(r) off[r] + as.numeric(matrix(nd[, , u], Q) %*% A[r, ])) |> matrix(nrow = Q))
+        pk <- if (any(d$y[i] == 1)) which(d$y[i] == 1) + 1L else 1L
+        mx <- apply(z, 1L, max)
+        l <- l + z[, pk] - mx - log(rowSums(exp(z - mx)))
+      }
+      max(l) + log(sum(exp(l - max(l))))
+    }, numeric(1))
+    r <- lumos_linpred_theta(ob, nd, lw, off, A, need = 2L)
+    expect_equal(r$ll, f_r(off, A, nd), tolerance = 1e-12)
+    fd <- function(x, i, f) {
+      up <- dn <- x
+      up[i] <- up[i] + 1e-5
+      dn[i] <- dn[i] - 1e-5
+      (sum(f(up)) - sum(f(dn))) / 2e-5
+    }
+    expect_equal(r$go, vapply(seq_len(n), function(i) fd(off, i, function(v) f_r(v, A, nd)), 1), tolerance = 1e-6)
+    expect_equal(as.numeric(r$gA), vapply(seq_len(n * K), function(i) fd(A, i, function(v) f_r(off, v, nd)), 1), tolerance = 1e-6)
+    expect_equal(r$gn, vapply(seq_len(Q * K * N), function(i) fd(nd, i, function(v) f_r(off, A, v)), 1), tolerance = 1e-6)
+  }
+  expect_error(lumos_linpred(c(1, 1), c(1, 1), "bernoulli_logit", n_psi = 0L, K = 1L, Q = 2L, group = c(1, 1)), "more than one")
+  expect_error(lumos_linpred(c(1, 0), c(1, 2), "bernoulli_logit", n_psi = 0L, K = 1L, Q = 2L, group = c(1, 1)), "several units")
+})
