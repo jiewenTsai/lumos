@@ -349,8 +349,26 @@ std::string core_tape_end(void* h, const std::vector<void*>& outputs) {
 }
 
 // Replay on tensors. The tape is only read, so several threads may replay it at once.
+// cut (optional): the arguments that depend on input i_par but not on input i_lat, where an operator combines them with
+// something that depends on i_lat, are expanded to the shape of that operator's result first. pre gets the tensors as
+// they were, wide the expanded ones (part of the graph), so the caller can differentiate the result per element.
+// Only for elementwise operators with two tensors; otherwise why says what stopped it and wide stays empty.
+struct TapeCut {
+  int i_par = 1, i_lat = 2;
+  std::vector<at::Tensor> pre, wide;
+  std::string why;
+};
+std::vector<at::Tensor> tape_replay_cut(void* h, const std::vector<at::Tensor>& inputs, TapeCut* cut);
 std::vector<at::Tensor> tape_replay(void* h, const std::vector<at::Tensor>& inputs) {
+  return tape_replay_cut(h, inputs, nullptr);
+}
+std::vector<at::Tensor> tape_replay_cut(void* h, const std::vector<at::Tensor>& inputs, TapeCut* cut) {
   auto* t = static_cast<Tape*>(h);
+  std::vector<int> dep;
+  if (cut) {
+    dep.assign(t->n_slots, 0);
+    for (int i = 0; i < t->n_inputs && i < 30; ++i) dep[i] = 1 << i;
+  }
   if (!t->error.empty()) throw std::runtime_error("tape cannot be replayed: " + t->error);
   if ((int)inputs.size() != t->n_inputs) throw std::runtime_error("tape: wrong number of inputs");
   std::vector<at::Tensor> slots(t->n_slots);
@@ -364,7 +382,43 @@ std::vector<at::Tensor> tape_replay(void* h, const std::vector<at::Tensor>& inpu
   for (const Op& op : t->ops) {
     stack.clear();
     stack.reserve(op.args.size());
+    int cut_arg = -1;
+    if (cut) {
+      int all = 0, P = 1 << cut->i_par, U = 1 << cut->i_lat, n_site = 0;
+      for (const Arg& a : op.args)
+        for (int sl : a.slots)
+          if (sl >= 0) all |= dep[sl];
+      if (all & U)
+        for (size_t j = 0; j < op.args.size(); ++j)
+          for (int sl : op.args[j].slots)
+            if (sl >= 0 && (dep[sl] & P) && !(dep[sl] & U)) {
+              ++n_site;
+              cut_arg = (int)j;
+            }
+      if (n_site > 0 && cut->why.empty()) {
+        std::string nm = c10::toString(op.handle.operator_name());
+        bool ok = n_site == 1 && cut_arg < 2 && op.args.size() >= 2 && op.args[0].kind == A_TENSOR &&
+                  op.args[1].kind == A_TENSOR && !op.args[0].written && !op.args[1].written &&
+                  (nm == "aten::sub.Tensor" || nm == "aten::add.Tensor" || nm == "aten::mul.Tensor" || nm == "aten::div.Tensor");
+        if (!ok) cut->why = "operator " + nm + " is not an elementwise operator of two tensors";
+      }
+      if (!cut->why.empty()) cut_arg = -1;
+      for (const Arg& a : op.args)
+        if (a.written)
+          for (int sl : a.slots)
+            if (sl >= 0) dep[sl] |= all;
+      for (const Out& o : op.outs)
+        for (int sl : o.slots) dep[sl] |= all;
+    }
     for (const Arg& a : op.args) stack.push_back(build_arg(a, slots));
+    if (cut_arg >= 0) {
+      const at::Tensor& a0 = slots[op.args[cut_arg].slots[0]];
+      const at::Tensor& b0 = slots[op.args[1 - cut_arg].slots[0]];
+      at::Tensor w = a0.expand(at::infer_size(a0.sizes(), b0.sizes()));
+      cut->pre.push_back(a0);
+      cut->wide.push_back(w);
+      stack[cut_arg] = c10::IValue(w);
+    }
     try {
       if (op.no_grad) {
         c10::NoGradGuard ng;
@@ -389,6 +443,10 @@ std::vector<at::Tensor> tape_replay(void* h, const std::vector<at::Tensor>& inpu
         for (size_t j = 0; j < o.slots.size() && j < l.size(); ++j) slots[o.slots[j]] = l.get(j);
       }
     }
+  }
+  if (cut && !cut->why.empty()) {
+    cut->pre.clear();
+    cut->wide.clear();
   }
   std::vector<at::Tensor> res;
   for (int s : t->out_slots) res.push_back(slots[s]);
@@ -440,6 +498,58 @@ std::vector<std::string> core_tape_ops(void* h) {
     for (const Out& o : op.outs)
       for (int sl : o.slots) d += " " + std::to_string(sl);
     r.push_back(d);
+  }
+  return r;
+}
+
+// Where the tape first combines tensors that depend on input i_par but not on input i_lat with tensors that depend on
+// i_lat. One line per such argument: operator number, operator name, argument number, slot. Used to see whether the
+// log joint density can be differentiated row by row (per element of those tensors) instead of per parameter.
+std::vector<int> tape_dep_mask(const void* h) {
+  auto* t = static_cast<const Tape*>(h);
+  std::vector<int> m(t->n_slots, 0);
+  for (int i = 0; i < t->n_inputs && i < 30; ++i) m[i] = 1 << i;
+  for (const Op& op : t->ops) {
+    int all = 0;
+    for (const Arg& a : op.args)
+      for (int sl : a.slots)
+        if (sl >= 0) all |= m[sl];
+    for (const Arg& a : op.args)
+      if (a.written)
+        for (int sl : a.slots)
+          if (sl >= 0) m[sl] |= all;
+    for (const Out& o : op.outs)
+      for (int sl : o.slots) m[sl] |= all;
+  }
+  return m;
+}
+std::vector<std::string> core_tape_frontier(void* h, int i_par, int i_lat) {
+  auto* t = static_cast<Tape*>(h);
+  std::vector<int> m = tape_dep_mask(h);
+  // masks must be those before each operator runs, so walk again
+  std::vector<int> cur(t->n_slots, 0);
+  for (int i = 0; i < t->n_inputs && i < 30; ++i) cur[i] = 1 << i;
+  std::vector<std::string> r;
+  int P = 1 << i_par, U = 1 << i_lat;
+  for (size_t k = 0; k < t->ops.size(); ++k) {
+    const Op& op = t->ops[k];
+    int all = 0;
+    for (const Arg& a : op.args)
+      for (int sl : a.slots)
+        if (sl >= 0) all |= cur[sl];
+    if (all & U)
+      for (size_t j = 0; j < op.args.size(); ++j)
+        for (int sl : op.args[j].slots)
+          if (sl >= 0 && (cur[sl] & P) && !(cur[sl] & U))
+            r.push_back(std::to_string(k + 1) + " " + c10::toString(op.handle.operator_name()) + " arg " +
+                        std::to_string(j) + " slot " + std::to_string(sl) + (op.args[j].written ? " written" : "") +
+                        (op.args[j].kind == A_TENSOR ? "" : " list"));
+    for (const Arg& a : op.args)
+      if (a.written)
+        for (int sl : a.slots)
+          if (sl >= 0) cur[sl] |= all;
+    for (const Out& o : op.outs)
+      for (int sl : o.slots) cur[sl] |= all;
   }
   return r;
 }
