@@ -4,7 +4,7 @@
 \alias{lumos_unit_marginal}
 \title{Integrate unit-level latent variables out of a log density}
 \usage{
-lumos_unit_marginal(chunks, p, psi = NULL, extra = NULL, threads = 1L)
+lumos_unit_marginal(chunks, p, psi = NULL, extra = NULL, threads = 1L, rows = TRUE)
 }
 \arguments{
 \item{chunks}{List with one element per chunk of `n` units, each a list with
@@ -27,6 +27,15 @@ lumos_unit_marginal(chunks, p, psi = NULL, extra = NULL, threads = 1L)
 \item{extra}{Optional function of `(p, psi)` returning a scalar added to `f`, such as minus a log prior.}
 
 \item{threads}{Number of threads over chunks.}
+
+\item{rows}{\code{TRUE} (default): where a chunk allows it, the Hessian with respect to \code{psi} (modes \code{"fgh"} and \code{"outer"})
+is put together from first and second derivatives of each row's contribution and the node weights, with the nodes
+held where they are, instead of one backward pass per element of \code{psi}. The gradient is not affected. A chunk
+allows it when \code{psi} enters the log joint density through elementwise operators on tensors that are linear in
+\code{psi}, each element of which belongs to one unit and node, and when the chunk has one component and \code{all}. The first
+evaluation of each chunk compares the result with the element-by-element Hessian at fixed nodes (the same
+quantity, to 1e-8) and with the general Hessian (what holding the nodes costs, to 1e-3 of its largest element),
+and keeps the general way if either differs; with one node, or few, the second always does. \code{FALSE}: always the general way, which also follows the nodes as \code{psi} changes.}
 }
 \value{
 A function of `(mode, p, psi = NULL, M = NULL)` returning a list of tensors. `mode` is

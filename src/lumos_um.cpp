@@ -208,10 +208,17 @@ Tensor marginal(const Chunk& c, const Tensor& p, const Tensor& psi, int k) {
 //   Hessian = - sum_units { E[curvature] + Cov[gradient] }, mean and covariance over the nodes with their weights
 // Third derivatives need no formula: with graph = true the result stays in the graph and is differentiated once more.
 // The first call checks the result against one pass per element; if they differ the chunk keeps the general way.
-Tensor fixed_nodes(const Comp& c, const Tensor& z, const Tensor& p, const Tensor& psi) {
+// The nodes: one more Newton step from the mode found, and the Cholesky factor there. With graph = true they stay in the
+// graph (first derivatives in p and psi right), so that the derivative of the row-by-row Hessian follows the nodes: the
+// Hessian itself is taken at fixed nodes, but its value depends on where they are.
+Tensor fixed_nodes(const Comp& c, const Tensor& z, const Tensor& p, const Tensor& psi, bool graph) {
   Tensor u = c.u.detach().clone().requires_grad_(true);
-  Tensor L = at::linalg_cholesky(-grad_hess(c, p.detach(), psi.detach(), u, false).H);
-  return (u.unsqueeze(0) + at::linalg_solve_triangular(L.mT(), z, true).permute({2, 0, 1})).detach();
+  GH s = grad_hess(c, p, psi, u, graph);
+  u = u - at::linalg_solve(s.H, s.g.unsqueeze(2)).squeeze(2);
+  if (!graph) u = u.detach().requires_grad_(true);
+  Tensor L = at::linalg_cholesky(-grad_hess(c, p, psi, u, graph).H);
+  Tensor x = u.unsqueeze(0) + at::linalg_solve_triangular(L.mT(), z, true).permute({2, 0, 1});
+  return graph ? x : x.detach();
 }
 bool rows_setup(Comp& c, const Tensor& x, const Tensor& logw, const Tensor& p0, const Tensor& psi0) {
   Tensor p = p0.detach().clone().requires_grad_(true), psi = psi0.detach().clone().requires_grad_(true);
@@ -315,7 +322,7 @@ Vec derive_rows(Chunk& ch, int mode, const Tensor& p0, const Tensor& psi0, const
   Comp& c = ch.comps[0];
   if (c.rows_state < 0 || !c.all || psi0.size(0) == 0) return {};
   at::AutoGradMode on(true);
-  Tensor x = fixed_nodes(c, ch.z, p0, psi0);
+  Tensor x = fixed_nodes(c, ch.z, p0.detach(), psi0.detach(), false);
   if (c.rows_state == 0) {
     bool ok = rows_setup(c, x, ch.logw, p0, psi0);
     if (ok) {
@@ -335,6 +342,7 @@ Vec derive_rows(Chunk& ch, int mode, const Tensor& p0, const Tensor& psi0, const
   bool third = mode == 3;
   Tensor p = p0.detach().clone().requires_grad_(third), psi = psi0.detach().clone().requires_grad_(true);
   Tensor y = marginal(ch, p, psi, 1);
+  if (third) x = fixed_nodes(c, ch.z, p, psi, true);
   Tensor H = rows_hess(c, x, ch.logw, p, psi, third);
   if (!third) return {y.detach(), grad(y, {psi}, false, false)[0], H.detach()};
   return grad(y + 0.5 * (M * H).sum(), {p, psi}, false, false);
@@ -409,6 +417,9 @@ std::vector<void*> core_um_eval(void* h, int mode, void* p_, void* psi_, void* m
         for (auto& l : core_tape_frontier(tp, ip, 2)) std::fprintf(stderr, "frontier input %d: %s\n", ip, l.c_str());
     }
   }
+  // 16 added to the mode: take the Hessian in psi row by row where a chunk allows it (derive_rows)
+  bool rows = mode >= 16;
+  mode &= 15;
   auto* m = static_cast<Marginal*>(h);
   Tensor p = from_raw::Tensor(p_).detach(), psi = from_raw::Tensor(psi_).detach(), M;
   if (m_) M = from_raw::Tensor(m_).detach();
@@ -428,12 +439,30 @@ std::vector<void*> core_um_eval(void* h, int mode, void* p_, void* psi_, void* m
             at::AutoGradMode on(true);
             for (Comp& q : c.comps) solve_mode(q, p, psi, c.z.size(2) == 0 ? 1e-6 : 1e-3);
           }
-          if ((mode == 2 || mode == 3) && std::getenv("LUMOS_UM_ROWS")) res[i] = derive_rows(c, mode, p, psi, M);
-          if (res[i].empty())
-            res[i] = derive([&](const Tensor& a, const Tensor& b, int k) {
+          auto general = [&](int md) {
+            return derive([&](const Tensor& a, const Tensor& b, int k) {
               at::AutoGradMode on(true);
               return marginal(c, a, b, k);
-            }, mode, p, psi, M);
+            }, md, p, psi, M);
+          };
+          if ((mode == 2 || mode == 3) && rows) {
+            // Holding the nodes fixed is an approximation that needs enough nodes (with one node it drops the whole
+            // effect of the mode on the Hessian): the first time, compare with the general Hessian of this chunk.
+            Comp& q0 = c.comps[0];
+            if (c.comps.size() == 1 && q0.rows_state >= 0 && q0.rows_state < 2) {
+              Vec a = derive_rows(c, 2, p, psi, M);
+              if (!a.empty()) {
+                Tensor Hg = general(2)[2];
+                double d = (a[2] - Hg).abs().max().item<double>(), sc = 1 + Hg.abs().max().item<double>();
+                q0.rows_state = d <= 1e-3 * sc ? 2 : -1;
+                if (q0.rows_state < 0) q0.rows_why = "with the nodes held fixed the Hessian is off by " + std::to_string(d / sc);
+                if (std::getenv("LUMOS_UM_ROWS_INFO"))
+                  std::fprintf(stderr, "unit marginal rows: %s (%.3g)\n", q0.rows_state > 0 ? "accurate" : q0.rows_why.c_str(), d / sc);
+              }
+            }
+            res[i] = derive_rows(c, mode, p, psi, M);
+          }
+          if (res[i].empty()) res[i] = general(mode);
           for (Tensor& t : res[i]) t = t.detach();
         }
       } catch (const std::exception& e) {

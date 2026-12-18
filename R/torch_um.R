@@ -32,6 +32,14 @@
 #' @param psi Optional second parameter vector, with respect to which Hessians are available.
 #' @param extra Optional function of `(p, psi)` returning a scalar added to `f`, such as minus a log prior.
 #' @param threads Number of threads over chunks.
+#' @param rows `TRUE` (default): where a chunk allows it, the Hessian with respect to `psi` (modes `"fgh"` and `"outer"`)
+#'   is put together from first and second derivatives of each row's contribution and the node weights, with the nodes
+#'   held where they are, instead of one backward pass per element of `psi`. The gradient is not affected. A chunk
+#'   allows it when `psi` enters the log joint density through elementwise operators on tensors that are linear in
+#'   `psi`, each element of which belongs to one unit and node, and when the chunk has one component and `all`. The first
+#'   evaluation of each chunk compares the result with the element-by-element Hessian at fixed nodes (the same
+#'   quantity, to 1e-8) and with the general Hessian (what holding the nodes costs, to 1e-3 of its largest element),
+#'   and keeps the general way if either differs; with one node, or few, the second always does. `FALSE`: always the general way, which also follows the nodes as `psi` changes.
 #' @return A function of `(mode, p, psi = NULL, M = NULL)` returning a list of tensors. `mode` is
 #'   \describe{
 #'     \item{`"f"`}{the value;}
@@ -61,7 +69,7 @@
 #' f("gp", p)[[1]]
 #' }
 #' @export
-lumos_unit_marginal <- function(chunks, p, psi = NULL, extra = NULL, threads = 1L) {
+lumos_unit_marginal <- function(chunks, p, psi = NULL, extra = NULL, threads = 1L, rows = TRUE) {
   stopifnot(is.list(chunks), length(chunks) > 0L, inherits(p, "torch_tensor"))
   none <- torch::torch_zeros(0L, dtype = p$dtype, device = p$device)
   start <- \(x) (x %||% none)$detach()$clone()$requires_grad_(TRUE)
@@ -88,6 +96,6 @@ lumos_unit_marginal <- function(chunks, p, psi = NULL, extra = NULL, threads = 1
   function(mode, p, psi = NULL, M = NULL) {
     stopifnot(mode %in% names(modes))
     if (mode %in% c("outer", "cross") && is.null(M)) stop("lumos_unit_marginal: mode \"", mode, "\" needs `M`", call. = FALSE)
-    .Call(C_lumos_um_eval, h, modes[[mode]], p, psi %||% none, M, as.integer(threads))
+    .Call(C_lumos_um_eval, h, modes[[mode]] + if (isTRUE(rows)) 16L else 0L, p, psi %||% none, M, as.integer(threads))
   }
 }

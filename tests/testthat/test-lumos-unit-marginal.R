@@ -125,3 +125,38 @@ test_that("latent classes: each class has its own mode and nodes, and the classe
   expect_equal(num(f("f", f64(p))[[1]]), exact(p), tolerance = 1e-12)
   expect_equal(num(f("gp", f64(p))[[1]]), vapply(1:3, \(k) fd(\(v) exact(replace(p, k, v)), p[k]), 1), tolerance = 1e-9)
 })
+
+test_that("rows = TRUE: the Hessian in psi row by row is used only where it is accurate, and its gradients are consistent", {
+  skip_if_no_torch()
+  # one node (Laplace): holding the node fixed would drop the effect of the mode; the chunk keeps the general way
+  ch <- lapply(normal_problem(size = 2L)$chunks, \(x) c(x, list(all = x$one)))
+  a <- lumos_unit_marginal(ch, f64(0), f64(0), rows = TRUE)
+  b <- lumos_unit_marginal(ch, f64(0), f64(0), rows = FALSE)
+  expect_equal(num(a("fgh", f64(0.3), f64(0.2))[[3]]), num(b("fgh", f64(0.3), f64(0.2))[[3]]), tolerance = 1e-12)
+  # 15 nodes, psi an item intercept: close to the general way, and "outer" is the derivative of f + sum(M * H) / 2
+  set.seed(3)
+  n <- 30L
+  J <- 5L
+  y <- f64(matrix(rbinom(n * J, 1, 0.5), n, J))
+  gh <- elgm_gh(15)
+  z <- f64(sqrt(2) * gh$x)$view(c(1, 1, 15))$expand(c(n, 1, 15))
+  lw <- f64(log(gh$w) + gh$x^2 + 0.5 * log(2))$unsqueeze(1)
+  lj <- function(p, psi, u) {
+    v <- u$squeeze(3)                                   # [Q, n]
+    eta <- p[1]$exp() * v$unsqueeze(3) + psi            # [Q, n, J]
+    ((y * eta - torch::nnf_softplus(eta))$sum(dim = 3) - 0.5 * v * v - 0.5 * log(2 * pi))$t()
+  }
+  mk <- \(rows) lumos_unit_marginal(list(list(one = lj, all = lj, nodes = z, logw = lw)), f64(0), f64(rep(0, J)), rows = rows)
+  a <- mk(TRUE)
+  b <- mk(FALSE)
+  psi <- f64(c(-0.4, -0.2, 0, 0.2, 0.4))
+  Ha <- num(a("fgh", f64(0.1), psi)[[3]])
+  Hb <- num(b("fgh", f64(0.1), psi)[[3]])
+  expect_equal(Ha, Hb, tolerance = 1e-4)
+  expect_gt(max(abs(Ha - Hb)), 0) # really another route
+  M <- f64(diag(J) * 0.3 + 0.1)
+  g <- function(p0, s0) sum(num(M) * num(a("fgh", f64(p0), f64(s0))[[3]])) / 2 + num(a("f", f64(p0), f64(s0))[[1]])
+  o <- lapply(a("outer", f64(0.1), psi, M), num)
+  expect_equal(o[[1]], fd(\(v) g(v, num(psi)), 0.1), tolerance = 1e-7)
+  expect_equal(o[[2]][2], fd(\(v) g(0.1, replace(num(psi), 2, v)), -0.2), tolerance = 1e-7)
+})
