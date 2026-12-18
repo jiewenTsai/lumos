@@ -38,6 +38,7 @@
 #'     \item{`"fg"`}{value and gradient with respect to `psi`;}
 #'     \item{`"fgh"`}{value, gradient and Hessian with respect to `psi`;}
 #'     \item{`"gp"`}{the gradient with respect to `p`;}
+#'     \item{`"hess"`}{the Hessian with respect to `p`;}
 #'     \item{`"outer"`}{the gradients with respect to `p` and `psi` of `f + sum(M * H) / 2`, where `H` is the Hessian with
 #'       respect to `psi` and `M` a fixed matrix (with `M` the inverse of `H`, the derivative of `f + log|H| / 2`);}
 #'     \item{`"cross"`}{the gradient with respect to `p` of `sum(M * g)`, where `g` is the gradient with respect to `psi`
@@ -70,7 +71,11 @@ lumos_unit_marginal <- function(chunks, p, psi = NULL, extra = NULL, threads = 1
     fs <- if (is.function(ch[[what]])) list(ch[[what]]) else ch[[what]]
     if (is.null(fs)) return(vector("list", if (is.function(ch$one)) 1L else length(ch$one)))
     q <- if (what == "one") 1L else ch$nodes$size(3)
-    u <- ch$nodes[, , 1:q, drop = FALSE]$permute(c(3L, 1L, 2L))$contiguous()
+    u <- if (ch$nodes$size(3) == 0L) {
+      torch::torch_zeros(c(1L, ch$nodes$shape[1:2]), dtype = p$dtype, device = p$device)
+    } else {
+      ch$nodes[, , 1:q, drop = FALSE]$permute(c(3L, 1L, 2L))$contiguous()
+    }
     # the chunks share one function: the first one is checked against the eager run
     lapply(fs, pointer, list(start(p), start(psi), start(u)), check = i == 1L)
   }
@@ -79,7 +84,7 @@ lumos_unit_marginal <- function(chunks, p, psi = NULL, extra = NULL, threads = 1
     if (!is.null(extra)) pointer(extra, list(start(p), start(psi)), check = TRUE),
     lapply(idx, record, "one"), lapply(idx, record, "all"),
     lapply(chunks, `[[`, "nodes"), lapply(chunks, `[[`, "logw")))
-  modes <- c(f = 0L, fg = 1L, fgh = 2L, outer = 3L, cross = 4L, gp = 5L)
+  modes <- c(f = 0L, fg = 1L, fgh = 2L, outer = 3L, cross = 4L, gp = 5L, hess = 6L)
   function(mode, p, psi = NULL, M = NULL) {
     stopifnot(mode %in% names(modes))
     if (mode %in% c("outer", "cross") && is.null(M)) stop("lumos_unit_marginal: mode \"", mode, "\" needs `M`", call. = FALSE)

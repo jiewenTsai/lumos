@@ -84,7 +84,12 @@ Tensor log_joint(const Comp& c, const Tensor& p, const Tensor& psi, const Tensor
 void solve_mode(Comp& c, const Tensor& p, const Tensor& psi) {
   if (c.p_at.defined() && at::equal(c.p_at, p) && at::equal(c.psi_at, psi)) return;
   Tensor u = c.u;
-  if (!log_joint(c, p, psi, u).isfinite().all().item<bool>()) u = at::zeros_like(u);
+  {  // per unit: start from zero where the last mode is not finite or lower than zero (the rule of the R path), so
+     // that a unit with two modes does not stay at the one an earlier evaluation happened to reach
+    Tensor zero = at::zeros_like(u), lw = log_joint(c, p, psi, u);
+    u = at::where(lw.isfinite().logical_not().logical_or(log_joint(c, p, psi, zero) > lw).unsqueeze(1), zero, u);
+  }
+  int kicks = 0;
   for (int it = 0; it < 50; ++it) {
     Tensor ur = u.detach().clone().requires_grad_(true);
     GH s = grad_hess(c, p, psi, ur, false);
@@ -102,6 +107,22 @@ void solve_mode(Comp& c, const Tensor& p, const Tensor& psi) {
     if (big < 1e-3) {  // quadratic convergence: one step of 1e-6 leaves 1e-12
       u = ur.detach() + step;
       if (big < 1e-6) {
+        Tensor bad = std::get<1>(ch).ne(0);
+        if (bad.any().item<bool>() && kicks < 3) {
+          // stationary but not a maximum (u = 0 under a model that is symmetric in u): leave along the direction of
+          // largest positive curvature, sign fixed so that the result does not depend on the eigen solver
+          Tensor v = std::get<1>(at::linalg_eigh(0.5 * (A + A.mT()))).select(2, 0);
+          v = v * v.gather(1, v.abs().argmax(1, true)).sign();
+          Tensor base = log_joint(c, p, psi, u), moved = at::zeros_like(bad);
+          for (double h = 0.5; h > 1e-4; h *= 0.5) {
+            Tensor tr = u + h * v;
+            Tensor ok = bad.logical_and(moved.logical_not()).logical_and(log_joint(c, p, psi, tr) > base);
+            u = at::where(ok.unsqueeze(1), tr, u);
+            moved = moved.logical_or(ok);
+          }
+          ++kicks;
+          if (moved.any().item<bool>()) continue;
+        }
         c.u = u;
         c.p_at = p.detach().clone();
         c.psi_at = psi.detach().clone();
@@ -126,12 +147,22 @@ void solve_mode(Comp& c, const Tensor& p, const Tensor& psi) {
 
 // log of the integral, per unit
 Tensor log_integral(const Comp& c, const Tensor& z, const Tensor& logw, const Tensor& p, const Tensor& psi, int k) {
+  // no nodes: the maximum over u, not the integral (for a lower bound, u holds the variational parameters). The function
+  // is flat there (envelope theorem), so one step less is enough: none for gradients, one for Hessians
+  bool max_only = z.size(2) == 0;
+  if (max_only && k > 0) --k;
   Tensor u = c.u.detach().clone().requires_grad_(true);
   for (int i = 0; i < k; ++i) {
     GH s = grad_hess(c, p, psi, u, true);
     u = u - at::linalg_solve(s.H, s.g.unsqueeze(2)).squeeze(2);
   }
-  Tensor L = at::linalg_cholesky(-grad_hess(c, p, psi, u, k > 0).H);
+  if (max_only) return tape_replay(c.one, {p, psi, u.unsqueeze(0)})[0].squeeze(1);
+  auto ch = at::linalg_cholesky_ex(-grad_hess(c, p, psi, u, k > 0).H);
+  Tensor L = std::get<0>(ch);
+  int64_t n_bad = std::get<1>(ch).ne(0).sum().item<int64_t>();
+  if (n_bad > 0)
+    throw std::runtime_error("unit marginal: for " + std::to_string(n_bad) + " of " + std::to_string(u.size(0)) +
+                             " units the point found is not a maximum of the log joint density (flat or with several modes)");
   if (k == 0) {
     u = u.detach();
     L = L.detach();
@@ -155,7 +186,7 @@ Tensor marginal(const Chunk& c, const Tensor& p, const Tensor& psi, int k) {
 }
 
 // mode 0: f. 1: f, df/dpsi. 2: f, df/dpsi, d2f/dpsi2. 3: d/d(p, psi) of f + 1/2 sum(M * d2f/dpsi2), M fixed.
-// 4: d/dp of M'(df/dpsi). 5: df/dp.
+// 4: d/dp of M'(df/dpsi). 5: df/dp. 6: d2f/dp2.
 template <class F>
 Vec derive(F f, int mode, const Tensor& p0, const Tensor& psi0, const Tensor& M) {
   if (mode == 0) {
@@ -163,10 +194,16 @@ Vec derive(F f, int mode, const Tensor& p0, const Tensor& psi0, const Tensor& M)
     return {f(p0, psi0, 0)};
   }
   at::AutoGradMode on(true);
-  bool wp = mode >= 3, wu = mode != 5;
+  bool wp = mode >= 3, wu = mode < 5;
   Tensor p = p0.detach().clone().requires_grad_(wp), psi = psi0.detach().clone().requires_grad_(wu);
   Tensor y = f(p, psi, mode == 1 || mode == 5 ? 1 : 2);
   if (mode == 5) return {grad(y, {p}, false, false)[0]};
+  if (mode == 6) {
+    Tensor g = grad(y, {p}, true, true)[0], H = at::zeros({p.size(0), p.size(0)}, p.options());
+    if (g.requires_grad())
+      for (int64_t j = 0; j < p.size(0); ++j) H.select(0, j).copy_(grad(g.select(0, j), {p}, false, true)[0]);
+    return {H};
+  }
   if (mode == 1) return {y.detach(), grad(y, {psi}, false, false)[0]};
   Tensor g = grad(y, {psi}, true, true)[0];
   if (mode == 4) return {grad((M * g).sum(), {p}, false, false)[0]};

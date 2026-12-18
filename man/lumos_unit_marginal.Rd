@@ -35,6 +35,7 @@ A function of `(mode, p, psi = NULL, M = NULL)` returning a list of tensors. `mo
     \item{`"fg"`}{value and gradient with respect to `psi`;}
     \item{`"fgh"`}{value, gradient and Hessian with respect to `psi`;}
     \item{`"gp"`}{the gradient with respect to `p`;}
+    \item{`"hess"`}{the Hessian with respect to `p`;}
     \item{`"outer"`}{the gradients with respect to `p` and `psi` of `f + sum(M * H) / 2`, where `H` is the Hessian with
       respect to `psi` and `M` a fixed matrix (with `M` the inverse of `H`, the derivative of `f + log|H| / 2`);}
     \item{`"cross"`}{the gradient with respect to `p` of `sum(M * g)`, where `g` is the gradient with respect to `psi`
