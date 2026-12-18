@@ -74,3 +74,39 @@ test_that("lumos_chees_hmc handles 8-Schools non-centered hierarchical funnel", 
   expect_true(res$summary$sd[1L] > 2.5 && res$summary$sd[1L] < 4.2)
   expect_lt(max(res$summary$rhat), 1.03)
 })
+
+test_that("lumos_batched_mala handles n_chains = 1 and escapes out-of-bounds initial chains", {
+  skip_if_not_installed("torch")
+  # 1. n_chains = 1 with adapt_mass = TRUE and precond = NULL must not NaN/crash
+  vg_1d <- function(z) list(lp = -0.5 * rowSums(z^2), grad = -z)
+  r1 <- lumos_batched_mala(val_grad_fn = vg_1d, init = c(0, 0), n_chains = 1L,
+    n_warmup = 40L, n_samples = 40L, precond = NULL, adapt_mass = TRUE, seed = 7L)
+  expect_true(all(is.finite(r1$summary$mean)))
+  expect_true(all(is.na(r1$summary$rhat)))
+
+  # 2. Explicit matrix init with chain 1 outside box (cur$lp = -Inf) must escape, not freeze
+  vg_box <- function(z) {
+    ok <- apply(abs(z) <= 2.0, 1L, all)
+    lp <- ifelse(ok, -0.5 * rowSums(z^2), -Inf)
+    gr <- ifelse(ok, -z, 0.0)
+    list(lp = lp, grad = matrix(gr, nrow = nrow(z), ncol = ncol(z)))
+  }
+  init_m <- rbind(c(2.5, 0.0), matrix(0.0, nrow = 7L, ncol = 2L))
+  rb <- lumos_batched_mala(val_grad_fn = vg_box, init = init_m, n_chains = 8L,
+    n_warmup = 100L, n_samples = 150L, step_size = 0.5, precond = diag(2), seed = 11L)
+  expect_true(all(abs(rb$draws[, 1L, ]) <= 2.0))
+  expect_lt(max(rb$summary$rhat), 1.06)
+  expect_lt(max(abs(rb$summary$mean)), 0.15)
+
+  # 3. Vector init near box boundary (init = 14.9, box +-15) sanitizes non-finite jittered chains
+  vg_b15 <- function(z) {
+    ok <- apply(abs(z) <= 15.0, 1L, all)
+    lp <- ifelse(ok, -0.5 * rowSums((z - 14.5)^2), -Inf)
+    gr <- ifelse(ok, -(z - 14.5), 0.0)
+    list(lp = lp, grad = matrix(gr, nrow = nrow(z), ncol = ncol(z)))
+  }
+  rb15 <- lumos_batched_mala(val_grad_fn = vg_b15, init = c(14.9, 14.9), n_chains = 16L,
+    n_warmup = 120L, n_samples = 200L, step_size = 0.6, precond = diag(2), init_sd = 0.5, seed = 13L)
+  expect_true(all(abs(rb15$draws) <= 15.0))
+  expect_lt(max(rb15$summary$rhat), 1.06)
+})

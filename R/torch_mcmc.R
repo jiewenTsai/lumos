@@ -46,7 +46,41 @@ mcmc_init_whitened <- function(init, n_chains, init_sd, pc, to_w, dev) {
   w0 + torch::torch_randn(c(n_chains, d), dtype = torch::torch_float64(), device = dev) * init_sd
 }
 
-# Build whitening / preconditioning map z = mu + L %*% w (or z = w * s)
+mcmc_sanitize_init <- function(w, cur, init, init_sd, to_w, eval_w, dev) {
+  C <- w$shape[1L]
+  D <- w$shape[2L]
+  ok <- torch::torch_isfinite(cur$lp) & torch::torch_isfinite(cur$grad)$all(dim = 2L)
+  if (!isTRUE(as.logical(ok$all()$item()))) {
+    is_vec_init <- !(is.matrix(init) || (inherits(init, "torch_tensor") && init$ndim == 2L))
+    if (is_vec_init) {
+      z0 <- if (inherits(init, "torch_tensor")) {
+        init$to(dtype = torch::torch_float64(), device = dev)$unsqueeze(1L)
+      } else {
+        torch::torch_tensor(as.numeric(init), dtype = torch::torch_float64(), device = dev)$clone()$unsqueeze(1L)
+      }
+      w_base <- to_w(z0)$expand(c(C, D))$clone()
+      for (r in seq_len(6L)) {
+        if (isTRUE(as.logical(ok$all()$item()))) break
+        sd_r <- if (r < 6L) init_sd * (0.5^r) else 0.0
+        w_try <- if (sd_r > 0) {
+          w_base + torch::torch_randn(c(C, D), dtype = torch::torch_float64(), device = dev) * sd_r
+        } else {
+          w_base$clone()
+        }
+        w <- torch::torch_where(ok$unsqueeze(2L), w, w_try)
+        cur <- eval_w(w)
+        ok <- torch::torch_isfinite(cur$lp) & torch::torch_isfinite(cur$grad)$all(dim = 2L)
+      }
+    }
+    # For any chain still non-finite (e.g. user-supplied out-of-bounds matrix row), zero its gradient
+    # so random-walk proposals can step back into finite support cleanly instead of poisoning mean_fwd.
+    if (!isTRUE(as.logical(ok$all()$item()))) {
+      cur$lp <- torch::torch_where(ok, cur$lp, torch::torch_full_like(cur$lp, -Inf))
+      cur$grad <- torch::torch_where(ok$unsqueeze(2L), cur$grad, torch::torch_zeros_like(cur$grad))
+    }
+  }
+  list(w = w, cur = cur)
+}
 mcmc_make_precond <- function(d, precond, dev) {
   if (is.null(precond)) {
     return(list(
@@ -119,9 +153,9 @@ mcmc_diagnostics <- function(draws, par_names = NULL) {
       var_hat <- ((N - 1) / N) * W + (1 / N) * B
       out$rhat[j] <- if (W > 0) sqrt(var_hat / W) else 1.0
 
-      # Bulk ESS via split-chain autocorrelation (Geyer's initial positive sequence)
+      # Bulk ESS via split-chain autocorrelation (Geyer 1992 initial monotone positive sequence)
       if (var_hat > 0) {
-        max_lag <- min(N - 1L, 100L)
+        max_lag <- N - 1L
         # Average autocovariance across M split chains
         sp_c <- sweep(sp, 2L, chain_means, "-")
         rho <- numeric(max_lag)
@@ -130,18 +164,19 @@ mcmc_diagnostics <- function(draws, par_names = NULL) {
                                sp_c[(lag + 1L):N, , drop = FALSE]) / N)
           rho[lag] <- 1 - (W - acov) / var_hat
         }
-        # Sum consecutive pairs while positive
-        tau_sum <- 0
-        k <- 1L
+        # Even-odd pairs: P_0 = 1 + rho[1], P_m = rho[2m] + rho[2m+1] (guaranteed >= 0 for reversible chains)
+        p_prev <- if (max_lag >= 1L && is.finite(rho[1L])) 1 + rho[1L] else 1
+        pair_sum <- p_prev
+        k <- 2L
         while (k + 1L <= max_lag) {
           pair <- rho[k] + rho[k + 1L]
           if (!is.finite(pair) || pair <= 0) break
-          tau_sum <- tau_sum + pair
+          if (pair > p_prev) pair <- p_prev
+          pair_sum <- pair_sum + pair
+          p_prev <- pair
           k <- k + 2L
         }
-        tau <- max(1, -1 + 2 * tau_sum + (if (k == 1L) 2 else 0))
-        # Standard Geyer formula: tau = 1 + 2 * sum_{t=1}^{2K+1} rho_t
-        tau <- max(1, 1 + 2 * tau_sum)
+        tau <- max(1.0, -1.0 + 2.0 * pair_sum)
         out$ess[j] <- min(M * N, (M * N) / tau)
       } else {
         out$ess[j] <- M * N
@@ -216,12 +251,16 @@ lumos_batched_mala <- function(log_prob_fn = NULL, init, n_chains = 32L, n_warmu
   w <- mcmc_init_whitened(init, n_chains, init_sd, pc, to_w, dev)
   C <- w$shape[1L]
   cur <- eval_w(w)
+  init_fix <- mcmc_sanitize_init(w, cur, init, init_sd, to_w, eval_w, dev)
+  w <- init_fix$w
+  cur <- init_fix$cur
 
   # Dual averaging state (Hoffman & Gelman 2014): when preconditioned/whitened, step_size is already O(1)
   log_eps <- log(step_size)
   mu_da <- log((if (!is.null(precond)) 2.0 else 10.0) * step_size)
   log_eps_bar <- log_eps
   H_da <- 0
+  m_da <- 0L
   gamma_da <- 0.05; t0_da <- 10; kappa_da <- 0.75
 
   draws <- array(NA_real_, dim = c(n_samples, C, D))
@@ -246,10 +285,13 @@ lumos_batched_mala <- function(log_prob_fn = NULL, init, n_chains = 32L, n_warmu
     lq_fwd <- -0.5 * torch::torch_sum(xi^2, dim = 2L)
     log_alpha <- (prop$lp - cur$lp) + (lq_rev - lq_fwd)
 
-    # Reject any non-finite chain cleanly
-    finite_ok <- torch::torch_isfinite(log_alpha) &
-      torch::torch_isfinite(prop$grad)$all(dim = 2L)
-    safe_la <- torch::torch_where(finite_ok, log_alpha, torch::torch_full_like(log_alpha, -Inf))
+    # Reject any non-finite proposal cleanly; allow finite proposals to escape cur$lp = -Inf (log_alpha = +Inf -> accept prob 1)
+    prop_ok <- torch::torch_isfinite(prop$lp) &
+      torch::torch_isfinite(prop$grad)$all(dim = 2L) &
+      torch::torch_isfinite(lq_rev) &
+      torch::torch_isfinite(lq_fwd) &
+      !torch::torch_isnan(log_alpha)
+    safe_la <- torch::torch_where(prop_ok, torch::torch_clamp(log_alpha, max = 0.0), torch::torch_full_like(log_alpha, -Inf))
     alpha_prob <- torch::torch_clamp(torch::torch_exp(safe_la), max = 1.0)
     u_rand <- torch::torch_rand(C, dtype = torch::torch_float64(), device = dev)
     accept <- torch::torch_log(u_rand) < safe_la
@@ -263,7 +305,7 @@ lumos_batched_mala <- function(log_prob_fn = NULL, init, n_chains = 32L, n_warmu
 
     if (it <= n_warmup) {
       # Dual averaging step-size update
-      m_da <- it
+      m_da <- m_da + 1L
       eta_da <- 1 / (m_da + t0_da)
       H_da <- (1 - eta_da) * H_da + eta_da * (target_accept - mean_acc)
       log_eps <- mu_da - (sqrt(m_da) / gamma_da) * H_da
@@ -271,8 +313,8 @@ lumos_batched_mala <- function(log_prob_fn = NULL, init, n_chains = 32L, n_warmu
       w_bar <- m_da^(-kappa_da)
       log_eps_bar <- w_bar * log_eps + (1 - w_bar) * log_eps_bar
 
-      # Mid-warmup diagonal mass preconditioning from cross-chain SD
-      if (isTRUE(adapt_mass) && is.null(precond) && it == mass_mid) {
+      # Mid-warmup diagonal mass preconditioning from cross-chain SD (requires C >= 2)
+      if (isTRUE(adapt_mass) && is.null(precond) && C >= 2L && it == mass_mid) {
         z_cur <- to_z(w)
         sd_est <- torch::torch_clamp(z_cur$std(dim = 1L), min = 1e-3, max = 1e3)
         pc$scale <- sd_est$detach()
@@ -280,7 +322,9 @@ lumos_batched_mala <- function(log_prob_fn = NULL, init, n_chains = 32L, n_warmu
         cur <- eval_w(w)
         # Reset dual averaging cleanly for new scale
         mu_da <- log(10 * exp(log_eps))
+        log_eps_bar <- log_eps
         H_da <- 0
+        m_da <- 0L
       }
       if (it == n_warmup) log_eps <- log_eps_bar
     } else {
@@ -372,12 +416,16 @@ lumos_chees_hmc <- function(log_prob_fn = NULL, init, n_chains = 32L, n_warmup =
   w <- mcmc_init_whitened(init, n_chains, init_sd, pc, to_w, dev)
   C <- w$shape[1L]
   cur <- eval_w(w)
+  init_fix <- mcmc_sanitize_init(w, cur, init, init_sd, to_w, eval_w, dev)
+  w <- init_fix$w
+  cur <- init_fix$cur
 
   # Dual averaging for step size
   log_eps <- log(step_size)
   mu_da <- log(10 * step_size)
   log_eps_bar <- log_eps
   H_da <- 0
+  m_da <- 0L
   gamma_da <- 0.05; t0_da <- 10; kappa_da <- 0.75
 
   # ChEES trajectory length adaptation state (log_T = log(num_leapfrog * eps))
@@ -423,9 +471,11 @@ lumos_chees_hmc <- function(log_prob_fn = NULL, init, n_chains = 32L, n_warmup =
     kin0 <- 0.5 * torch::torch_sum(r0^2, dim = 2L)
     kin1 <- 0.5 * torch::torch_sum(r_p^2, dim = 2L)
     log_alpha <- (prop_lp - cur$lp) - (kin1 - kin0)
-    finite_ok <- torch::torch_isfinite(log_alpha) &
-      torch::torch_isfinite(prop_g)$all(dim = 2L)
-    safe_la <- torch::torch_where(finite_ok, log_alpha, torch::torch_full_like(log_alpha, -Inf))
+    prop_ok <- torch::torch_isfinite(prop_lp) &
+      torch::torch_isfinite(prop_g)$all(dim = 2L) &
+      torch::torch_isfinite(kin1) &
+      !torch::torch_isnan(log_alpha)
+    safe_la <- torch::torch_where(prop_ok, torch::torch_clamp(log_alpha, max = 0.0), torch::torch_full_like(log_alpha, -Inf))
     alpha_prob <- torch::torch_clamp(torch::torch_exp(safe_la), max = 1.0)
     u_rand <- torch::torch_rand(C, dtype = torch::torch_float64(), device = dev)
     accept <- torch::torch_log(u_rand) < safe_la
@@ -463,7 +513,7 @@ lumos_chees_hmc <- function(log_prob_fn = NULL, init, n_chains = 32L, n_warmup =
     acc_hist[it] <- mean_acc
 
     if (it <= n_warmup) {
-      m_da <- it
+      m_da <- m_da + 1L
       eta_da <- 1 / (m_da + t0_da)
       H_da <- (1 - eta_da) * H_da + eta_da * (target_accept - mean_acc)
       log_eps <- mu_da - (sqrt(m_da) / gamma_da) * H_da
@@ -471,14 +521,16 @@ lumos_chees_hmc <- function(log_prob_fn = NULL, init, n_chains = 32L, n_warmup =
       w_bar <- m_da^(-kappa_da)
       log_eps_bar <- w_bar * log_eps + (1 - w_bar) * log_eps_bar
 
-      if (isTRUE(adapt_mass) && is.null(precond) && it %in% mass_pts) {
+      if (isTRUE(adapt_mass) && is.null(precond) && C >= 2L && it %in% mass_pts) {
         z_cur <- to_z(w)
         sd_est <- torch::torch_clamp(z_cur$std(dim = 1L), min = 1e-3, max = 1e3)
         pc$scale <- sd_est$detach()
         w <- to_w(z_cur)
         cur <- eval_w(w)
         mu_da <- log(10 * exp(log_eps))
+        log_eps_bar <- log_eps
         H_da <- 0
+        m_da <- 0L
       }
       if (it == n_warmup) {
         log_eps <- log_eps_bar
