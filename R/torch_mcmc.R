@@ -11,8 +11,8 @@ mcmc_eval_val_grad <- function(log_prob_fn, z, val_grad_fn = NULL) {
     z_m <- as.matrix(z$detach()$to(device = "cpu"))
     rg <- val_grad_fn(z_m)
     dev <- z$device
-    lp_t <- torch::torch_tensor(as.numeric(rg$lp), dtype = torch::torch_float64(), device = dev)
-    gr_t <- torch::torch_tensor(as.matrix(rg$grad), dtype = torch::torch_float64(), device = dev)
+    lp_t <- torch::torch_tensor(as.numeric(rg$lp), dtype = torch::torch_float64(), device = dev)$clone()
+    gr_t <- torch::torch_tensor(as.matrix(rg$grad), dtype = torch::torch_float64(), device = dev)$clone()
     return(list(lp = lp_t, grad = gr_t))
   }
   z_req <- z$detach()$requires_grad_(TRUE)
@@ -37,11 +37,11 @@ mcmc_init_whitened <- function(init, n_chains, init_sd, pc, to_w, dev) {
     return(to_w(z0))
   }
   if (is.matrix(init)) {
-    return(to_w(torch::torch_tensor(init, dtype = torch::torch_float64(), device = dev)))
+    return(to_w(torch::torch_tensor(init, dtype = torch::torch_float64(), device = dev)$clone()))
   }
   v <- as.numeric(init)
   d <- length(v)
-  z0 <- torch::torch_tensor(v, dtype = torch::torch_float64(), device = dev)$unsqueeze(1L)
+  z0 <- torch::torch_tensor(v, dtype = torch::torch_float64(), device = dev)$clone()$unsqueeze(1L)
   w0 <- to_w(z0)$expand(c(n_chains, d))$clone()
   w0 + torch::torch_randn(c(n_chains, d), dtype = torch::torch_float64(), device = dev) * init_sd
 }
@@ -56,9 +56,9 @@ mcmc_make_precond <- function(d, precond, dev) {
   }
   if (is.matrix(precond) || (inherits(precond, "torch_tensor") && precond$ndim == 2L)) {
     cov_t <- if (inherits(precond, "torch_tensor")) {
-      precond$to(dtype = torch::torch_float64(), device = dev)
+      precond$to(dtype = torch::torch_float64(), device = dev)$clone()
     } else {
-      torch::torch_tensor(precond, dtype = torch::torch_float64(), device = dev)
+      torch::torch_tensor(precond, dtype = torch::torch_float64(), device = dev)$clone()
     }
     ch <- torch::linalg_cholesky_ex(cov_t)
     L <- ch[[1L]]
@@ -70,9 +70,9 @@ mcmc_make_precond <- function(d, precond, dev) {
     return(list(mode = "full", L = L))
   }
   sd_t <- if (inherits(precond, "torch_tensor")) {
-    precond$to(dtype = torch::torch_float64(), device = dev)
+    precond$to(dtype = torch::torch_float64(), device = dev)$clone()
   } else {
-    torch::torch_tensor(as.numeric(precond), dtype = torch::torch_float64(), device = dev)
+    torch::torch_tensor(as.numeric(precond), dtype = torch::torch_float64(), device = dev)$clone()
   }
   list(mode = "diag", scale = torch::torch_clamp(sd_t, min = 1e-4))
 }
@@ -217,9 +217,9 @@ lumos_batched_mala <- function(log_prob_fn = NULL, init, n_chains = 32L, n_warmu
   C <- w$shape[1L]
   cur <- eval_w(w)
 
-  # Dual averaging state (Hoffman & Gelman 2014)
+  # Dual averaging state (Hoffman & Gelman 2014): when preconditioned/whitened, step_size is already O(1)
   log_eps <- log(step_size)
-  mu_da <- log(10 * step_size)
+  mu_da <- log((if (!is.null(precond)) 2.0 else 10.0) * step_size)
   log_eps_bar <- log_eps
   H_da <- 0
   gamma_da <- 0.05; t0_da <- 10; kappa_da <- 0.75
@@ -396,7 +396,8 @@ lumos_chees_hmc <- function(log_prob_fn = NULL, init, n_chains = 32L, n_warmup =
     eps <- exp(log_eps)
     L_nom <- max(1L, min(max_leapfrog, as.integer(round(exp(log_T) / eps))))
     L_it <- if (isTRUE(jitter) && L_nom > 1L) {
-      sample(seq.int(max(1L, ceiling(L_nom * 0.5)), L_nom), 1L)
+      lo_l <- max(1L, as.integer(ceiling(L_nom * 0.5)))
+      as.integer(torch::torch_randint(lo_l, L_nom + 1L, size = 1L)$item())
     } else {
       L_nom
     }
