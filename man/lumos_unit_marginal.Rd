@@ -78,7 +78,7 @@ and keeps the general way if either differs; with one node, or few, the second a
 
 \item{fns}{List of independent closures returned by \code{lumos_unit_marginal_data()} to evaluate in parallel.}
 
-\item{mode}{Evaluation mode string (including \code{"fgp"} for value and outer gradient in one pass).}
+\item{mode}{Evaluation mode string (including \code{"fgp"} for value and outer gradient in one pass, and \code{"laplace_psi"} / \code{"laplace_psi_f"} for full per-chain C++ Laplace solve over \code{psi}).}
 
 \item{p_list}{List of outer parameter tensors, one per element of \code{fns}.}
 
@@ -97,7 +97,9 @@ A function of `(mode, p, psi = NULL, M = NULL)` returning a list of tensors. `mo
     \item{`"outer"`}{the gradients with respect to `p` and `psi` of `f + sum(M * H) / 2`, where `H` is the Hessian with
       respect to `psi` and `M` a fixed matrix (with `M` the inverse of `H`, the derivative of `f + log|H| / 2`);}
     \item{`"cross"`}{the gradient with respect to `p` of `sum(M * g)`, where `g` is the gradient with respect to `psi`
-      and `M` a fixed vector.}
+      and `M` a fixed vector;}
+    \item{`"laplace_psi"`}{runs the damped Newton Laplace solve over `psi` inside C++ and returns \code{list(f_lap, g_p, s_hat, H)};}
+    \item{`"laplace_psi_f"`}{same as `"laplace_psi"`, without the outer gradient \code{list(f_lap, s_hat, H)}.}
   }
   It stops with an error when a unit has no mode or the Hessian at the mode is not negative definite. The recording
   itself fails when the function reads the value of a tensor in R; see [lumos_tape()].

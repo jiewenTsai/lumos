@@ -19,6 +19,7 @@
 #include <torch/torch.h>
 
 #include <atomic>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <memory>
@@ -758,26 +759,12 @@ std::vector<void*> core_um_learned(void* h, void* p_, void* m_, void* s_, int wi
   return out;
 }
 
-std::vector<void*> core_um_eval(void* h, int mode, void* p_, void* psi_, void* m_, int threads) {
-  if (std::getenv("LUMOS_UM_CUTINFO")) {  // measurement only
-    static std::atomic<int> once{0};
-    if (once.fetch_add(1) == 0) {
-      auto* mm = static_cast<Marginal*>(h);
-      const Comp& c0 = mm->chunks[0].comps[0];
-      void* tp = c0.all ? c0.all : c0.one;
-      if (std::getenv("LUMOS_UM_CUTOPS")) for (auto& l : core_tape_ops(tp)) std::fprintf(stderr, "op: %s\n", l.c_str());
-      for (int ip = 0; ip < 2; ++ip)
-        for (auto& l : core_tape_frontier(tp, ip, 2)) std::fprintf(stderr, "frontier input %d: %s\n", ip, l.c_str());
-    }
-  }
+static Vec um_eval_vec(Marginal* m, int mode_raw, const Tensor& p, const Tensor& psi, const Tensor& M, int threads) {
   // 16 added to the mode: take the Hessian in psi row by row where a chunk allows it (derive_rows)
-  bool rows = mode >= 16;
-  mode &= 15;
+  bool rows = mode_raw >= 16;
+  int mode = mode_raw & 15;
   bool fixed_p = mode == 7;  // falls back to mode 6 chunk by chunk
   if (fixed_p) mode = 6;
-  auto* m = static_cast<Marginal*>(h);
-  Tensor p = from_raw::Tensor(p_).detach(), psi = from_raw::Tensor(psi_).detach(), M;
-  if (m_) M = from_raw::Tensor(m_).detach();
   int off = m->extra ? 1 : 0, n = (int)m->chunks.size() + off;
   std::vector<Vec> res(n);
   std::atomic<int> next{0};
@@ -859,6 +846,117 @@ std::vector<void*> core_um_eval(void* h, int mode, void* p_, void* psi_, void* m
   Vec tot = res[0];
   for (int i = 1; i < n; ++i)
     for (size_t j = 0; j < tot.size(); ++j) tot[j] = tot[j] + res[i][j];
+  return tot;
+}
+
+// Per-chain damped Newton Laplace solve over psi inside C++ (avoids R lock-step barrier across chains).
+// Returns {f_lap, s_hat, H} if !need_grad, or {f_lap, g_p, s_hat, H} if need_grad.
+static Vec um_solve_psi_laplace(Marginal* m, bool rows, const Tensor& p, const Tensor& s0, int threads, bool need_grad) {
+  at::NoGradGuard ng;
+  int flag = rows ? 16 : 0;
+  Tensor s = s0.detach().clone();
+  Tensor none;
+  int64_t q = s.numel();
+  if (q == 0) throw std::runtime_error("unit marginal: laplace_psi requires a non-empty psi vector");
+  auto all_finite = [](const Tensor& t) { return t.isfinite().all().item<bool>(); };
+  Vec r = um_eval_vec(m, 2 | flag, p, s, none, threads);
+  if (!all_finite(r[0]) || !all_finite(r[1]) || !all_finite(r[2])) {
+    throw std::runtime_error("unit marginal: non-finite value, gradient, or Hessian at initial psi");
+  }
+  for (int it = 0; it < 50; ++it) {
+    Tensor H = 0.5 * (r[2] + r[2].t());
+    auto ch = at::linalg_cholesky_ex(H);
+    Tensor step;
+    if (std::get<1>(ch).item<int64_t>() == 0) {
+      step = -at::cholesky_solve(r[1].unsqueeze(1), std::get<0>(ch)).squeeze(1);
+    } else {
+      auto eg = at::linalg_eigh(H);
+      Tensor lam = std::get<0>(eg).abs().clamp_min(1e-6);
+      Tensor V = std::get<1>(eg);
+      step = -V.matmul(V.t().matmul(r[1].unsqueeze(1)) / lam.unsqueeze(1)).squeeze(1);
+    }
+    double f_old = r[0].item<double>();
+    double al = 1.0;
+    Vec rc;
+    bool accepted = false;
+    while (al >= 1e-6) {
+      Tensor s_try = s + al * step;
+      if (al == 1.0) {
+        try {
+          Vec cand = um_eval_vec(m, 2 | flag, p, s_try, none, threads);
+          if (all_finite(cand[0]) && all_finite(cand[1]) && all_finite(cand[2]) &&
+              cand[0].item<double>() <= f_old + 1e-10) {
+            rc = std::move(cand);
+            accepted = true;
+            break;
+          }
+        } catch (...) {
+        }
+      } else {
+        try {
+          Vec f_cand = um_eval_vec(m, 0 | flag, p, s_try, none, threads);
+          if (all_finite(f_cand[0]) && f_cand[0].item<double>() <= f_old + 1e-10) {
+            Vec cand = um_eval_vec(m, 2 | flag, p, s_try, none, threads);
+            if (all_finite(cand[0]) && all_finite(cand[1]) && all_finite(cand[2])) {
+              rc = std::move(cand);
+              accepted = true;
+              break;
+            }
+          }
+        } catch (...) {
+        }
+      }
+      al *= 0.5;
+    }
+    if (!accepted) {
+      throw std::runtime_error("unit marginal: inner solve for psi could not decrease the objective");
+    }
+    s = s + al * step;
+    r = std::move(rc);
+    if (step.abs().max().item<double>() * al < 1e-8) break;
+  }
+  double g_end = r[1].abs().max().item<double>();
+  double h_sc = 1.0 + r[2].abs().max().item<double>();
+  if (!std::isfinite(g_end) || g_end > 1e-4 * h_sc) {
+    throw std::runtime_error("unit marginal: inner solve for psi did not converge in 50 steps");
+  }
+  Tensor H = 0.5 * (r[2] + r[2].t());
+  auto ch = at::linalg_cholesky_ex(H);
+  if (std::get<1>(ch).item<int64_t>() != 0) {
+    throw std::runtime_error("unit marginal: the psi Hessian is not positive definite");
+  }
+  Tensor L = std::get<0>(ch);
+  const double half_log_2pi = 0.5 * std::log(2.0 * std::acos(-1.0));
+  Tensor f_lap = r[0] + L.diagonal().log().sum() - (double)q * half_log_2pi;
+  if (!need_grad) {
+    return {f_lap.detach(), s.detach(), H.detach()};
+  }
+  Tensor W = at::cholesky_inverse(L);
+  Vec a = um_eval_vec(m, 3 | flag, p, s, W, threads);
+  Tensor v = W.matmul(a[1]);
+  Vec cr = um_eval_vec(m, 4 | flag, p, s, v, threads);
+  return {f_lap.detach(), (a[0] - cr[0]).detach(), s.detach(), H.detach()};
+}
+
+std::vector<void*> core_um_eval(void* h, int mode, void* p_, void* psi_, void* m_, int threads) {
+  if (std::getenv("LUMOS_UM_CUTINFO")) {  // measurement only
+    static std::atomic<int> once{0};
+    if (once.fetch_add(1) == 0) {
+      auto* mm = static_cast<Marginal*>(h);
+      const Comp& c0 = mm->chunks[0].comps[0];
+      void* tp = c0.all ? c0.all : c0.one;
+      if (std::getenv("LUMOS_UM_CUTOPS")) for (auto& l : core_tape_ops(tp)) std::fprintf(stderr, "op: %s\n", l.c_str());
+      for (int ip = 0; ip < 2; ++ip)
+        for (auto& l : core_tape_frontier(tp, ip, 2)) std::fprintf(stderr, "frontier input %d: %s\n", ip, l.c_str());
+    }
+  }
+  auto* m = static_cast<Marginal*>(h);
+  Tensor p = from_raw::Tensor(p_).detach(), psi = from_raw::Tensor(psi_).detach(), M;
+  if (m_) M = from_raw::Tensor(m_).detach();
+  int base_mode = mode & 15;
+  Vec tot = (base_mode == 9 || base_mode == 10)
+    ? um_solve_psi_laplace(m, mode >= 16, p, psi, threads, base_mode == 9)
+    : um_eval_vec(m, mode, p, psi, M, threads);
   std::vector<void*> out;
   for (auto& t : tot) out.push_back(make_raw::Tensor(t.detach()));
   return out;

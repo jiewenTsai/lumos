@@ -92,7 +92,7 @@ lumos_unit_marginal <- function(chunks, p, psi = NULL, extra = NULL, threads = 1
     if (!is.null(extra)) pointer(extra, list(start(p), start(psi)), check = TRUE),
     lapply(idx, record, "one"), lapply(idx, record, "all"),
     lapply(chunks, `[[`, "nodes"), lapply(chunks, `[[`, "logw")))
-  modes <- c(f = 0L, fg = 1L, fgh = 2L, outer = 3L, cross = 4L, gp = 5L, hess = 6L, hess_fixed = 7L, fgp = 8L)
+  modes <- c(f = 0L, fg = 1L, fgh = 2L, outer = 3L, cross = 4L, gp = 5L, hess = 6L, hess_fixed = 7L, fgp = 8L, laplace_psi = 9L, laplace_psi_f = 10L)
   function(mode, p, psi = NULL, M = NULL) {
     stopifnot(mode %in% names(modes))
     if (mode %in% c("outer", "cross") && is.null(M)) stop("lumos_unit_marginal: mode \"", mode, "\" needs `M`", call. = FALSE)
@@ -166,7 +166,7 @@ lumos_unit_marginal_data <- function(lj, data, nodes, logw, p, psi = NULL, chunk
     if (length(tapes) == 1L) ptr(tapes[[1L]]) else lapply(tapes, ptr), unname(data), as.numeric(n_unit), as.numeric(chunk),
     # nodes [d, Q] and logw [Q]: the same for every unit. nodes [N, d, Q] and logw [N, Q]: each unit its own nodes.
     if (nodes$ndim == 3L) nodes$contiguous() else nodes$unsqueeze(1L)$contiguous(), if (logw$ndim == 2L) logw else logw$unsqueeze(1L), wm, shift, as.numeric(shift_scale)))
-  modes <- c(f = 0L, fg = 1L, fgh = 2L, outer = 3L, cross = 4L, gp = 5L, hess = 6L, hess_fixed = 7L, fgp = 8L)
+  modes <- c(f = 0L, fg = 1L, fgh = 2L, outer = 3L, cross = 4L, gp = 5L, hess = 6L, hess_fixed = 7L, fgp = 8L, laplace_psi = 9L, laplace_psi_f = 10L)
   # mode "learned": psi is not used; M is list(m, s) with each unit's centre [N, d] and scale [N, d, d] (lower triangle,
   # log scale on the diagonal) as parameters instead of solved ones. Returns f, df/dp, df/dm, df/ds ("learned_f": f only).
   out_fn <- function(mode, p, psi = NULL, M = NULL) {
@@ -186,7 +186,7 @@ lumos_unit_marginal_data <- function(lj, data, nodes, logw, p, psi = NULL, chunk
 # Evaluate a list of independent lumos_unit_marginal_data() closures in parallel across C++ threads.
 # Per-handle failures return NULL in that slot instead of aborting the other handles.
 lumos_unit_marginal_batch <- function(fns, mode, p_list, psi_list = NULL, M_list = NULL, threads = 1L) {
-  modes <- c(f = 0L, fg = 1L, fgh = 2L, outer = 3L, cross = 4L, gp = 5L, hess = 6L, hess_fixed = 7L, fgp = 8L)
+  modes <- c(f = 0L, fg = 1L, fgh = 2L, outer = 3L, cross = 4L, gp = 5L, hess = 6L, hess_fixed = 7L, fgp = 8L, laplace_psi = 9L, laplace_psi_f = 10L)
   stopifnot(is.list(fns), mode %in% names(modes), is.list(p_list), length(fns) == length(p_list))
   n <- length(fns)
   if (n == 0L) return(list())

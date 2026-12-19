@@ -191,3 +191,63 @@ test_that("mode fgp and lumos_unit_marginal_batch match sequential evaluations",
     expect_equal(num(rb[[c]][[2L]]), num(rs[[2L]]), tolerance = 1e-14)
   }
 })
+
+test_that("modes laplace_psi and laplace_psi_f match manual R Newton single and batched", {
+  skip_if_no_torch()
+  set.seed(17)
+  n <- 50L
+  J <- 4L
+  y <- f64(matrix(rbinom(n * J, 1L, 0.5), n, J))
+  gh <- elgm_gh(9)
+  z <- f64(sqrt(2) * gh$x)$unsqueeze(1L)
+  lw <- f64(log(gh$w) + gh$x^2 + 0.5 * log(2))
+  lj <- function(p, psi, u, y_dat) {
+    v <- u$squeeze(3L)$t()
+    eta <- p[1L]$exp() * v$unsqueeze(3L) - psi
+    (y_dat$unsqueeze(2L) * eta - torch::nnf_softplus(eta))$sum(dim = 3L) - 0.5 * v * v - 0.5 * log(2 * pi)
+  }
+  extra <- function(p, psi) 0.5 * psi$pow(2)$sum() + 0.5 * p[1L]$pow(2)
+  fns <- lapply(1:4, \(i) lumos_unit_marginal_data(lj, list(y), z, lw, f64(0), psi = f64(rep(0, J)), extra = extra, chunk = 25L))
+  ps <- list(f64(0.1), f64(-0.2), f64(0.35), f64(0.05))
+  ss <- lapply(1:4, \(i) f64(rep(0, J)))
+
+  manual_lap <- function(fn, p, s0) {
+    s <- s0$clone()
+    r <- fn("fgh", p, s)
+    for (it in 1:50) {
+      H <- 0.5 * (r[[3L]] + r[[3L]]$t())
+      ch <- torch::linalg_cholesky_ex(H)
+      step <- -torch::torch_cholesky_solve(r[[2L]]$unsqueeze(2L), ch$L)$squeeze(2L)
+      al <- 1
+      repeat {
+        rc <- fn("fgh", p, s + al * step)
+        if (num(rc[[1L]]) <= num(r[[1L]]) + 1e-10) break
+        al <- al * 0.5
+      }
+      s <- s + al * step
+      r <- rc
+      if (max(abs(num(step)) * al) < 1e-8) break
+    }
+    H <- 0.5 * (r[[3L]] + r[[3L]]$t())
+    L <- torch::linalg_cholesky_ex(H)$L
+    W <- torch::torch_cholesky_inverse(L)
+    f_lap <- num(r[[1L]]) + num(L$diag()$log()$sum()) - 0.5 * J * log(2 * pi)
+    a <- fn("outer", p, s, W)
+    v <- torch::torch_matmul(W, a[[2L]])
+    cr <- fn("cross", p, s, v)
+    list(f = f_lap, g = num(a[[1L]] - cr[[1L]]), s = num(s), H = num(H))
+  }
+
+  rb_g <- lumos_unit_marginal_batch(fns, "laplace_psi", ps, ss, threads = 2L)
+  rb_f <- lumos_unit_marginal_batch(fns, "laplace_psi_f", ps, ss, threads = 2L)
+  for (c in seq_along(fns)) {
+    ref <- manual_lap(fns[[c]], ps[[c]], ss[[c]])
+    expect_equal(num(rb_g[[c]][[1L]]), ref$f, tolerance = 1e-12)
+    expect_equal(num(rb_g[[c]][[2L]]), ref$g, tolerance = 1e-12)
+    expect_equal(num(rb_g[[c]][[3L]]), ref$s, tolerance = 1e-12)
+    expect_equal(num(rb_g[[c]][[4L]]), ref$H, tolerance = 1e-12)
+    expect_equal(num(rb_f[[c]][[1L]]), ref$f, tolerance = 1e-12)
+    expect_equal(num(rb_f[[c]][[2L]]), ref$s, tolerance = 1e-12)
+    expect_equal(num(rb_f[[c]][[3L]]), ref$H, tolerance = 1e-12)
+  }
+})
