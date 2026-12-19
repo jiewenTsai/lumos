@@ -587,8 +587,9 @@ Vec derive(F f, int mode, const Tensor& p0, const Tensor& psi0, const Tensor& M)
   at::AutoGradMode on(true);
   bool wp = mode >= 3, wu = mode < 5;
   Tensor p = p0.detach().clone().requires_grad_(wp), psi = psi0.detach().clone().requires_grad_(wu);
-  Tensor y = f(p, psi, mode == 1 || mode == 5 ? 1 : 2);
+  Tensor y = f(p, psi, mode == 1 || mode == 5 || mode == 8 ? 1 : 2);
   if (mode == 5) return {grad(y, {p}, false, false)[0]};
+  if (mode == 8) return {y.detach(), grad(y, {p}, false, false)[0]};
   if (mode == 6) {
     Tensor g = grad(y, {p}, true, true)[0], H = at::zeros({p.size(0), p.size(0)}, p.options());
     if (g.requires_grad())
@@ -860,5 +861,37 @@ std::vector<void*> core_um_eval(void* h, int mode, void* p_, void* psi_, void* m
     for (size_t j = 0; j < tot.size(); ++j) tot[j] = tot[j] + res[i][j];
   std::vector<void*> out;
   for (auto& t : tot) out.push_back(make_raw::Tensor(t.detach()));
+  return out;
+}
+
+// Evaluate C independent Marginal handles in parallel (one C++ thread per chain slice).
+// Per-chain failures return an empty vector instead of aborting other chains.
+std::vector<std::vector<void*>> core_um_eval_batch(const std::vector<void*>& hs, int mode,
+                                                   const std::vector<void*>& ps, const std::vector<void*>& psis,
+                                                   const std::vector<void*>& ms, int threads) {
+  int C = (int)hs.size();
+  std::vector<std::vector<void*>> out(C);
+  if (C == 0) return out;
+  int n_thr = std::min(std::max(threads, 1), C);
+  std::atomic<int> next{0};
+  auto work = [&]() {
+    for (int c; (c = next++) < C;) {
+      try {
+        out[c] = core_um_eval(hs[c], mode, ps[c], psis[c], ms[c], 1);
+      } catch (...) {
+        out[c].clear();
+      }
+    }
+  };
+  if (n_thr == 1) {
+    work();
+  } else {
+    int prev_threads = at::get_num_threads();
+    at::set_num_threads(1);
+    std::vector<std::thread> pool;
+    for (int t = 0; t < n_thr; ++t) pool.emplace_back(work);
+    for (auto& t : pool) t.join();
+    at::set_num_threads(prev_threads);
+  }
   return out;
 }

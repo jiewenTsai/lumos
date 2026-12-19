@@ -160,3 +160,34 @@ test_that("rows = TRUE: the Hessian in psi row by row is used only where it is a
   expect_equal(o[[1]], fd(\(v) g(v, num(psi)), 0.1), tolerance = 1e-7)
   expect_equal(o[[2]][2], fd(\(v) g(0.1, replace(num(psi), 2, v)), -0.2), tolerance = 1e-7)
 })
+
+test_that("mode fgp and lumos_unit_marginal_batch match sequential evaluations", {
+  skip_if_no_torch()
+  set.seed(11)
+  n <- 40L
+  J <- 4L
+  y <- f64(matrix(rbinom(n * J, 1L, 0.5), n, J))
+  gh <- elgm_gh(9)
+  z <- f64(sqrt(2) * gh$x)$unsqueeze(1L)
+  lw <- f64(log(gh$w) + gh$x^2 + 0.5 * log(2))
+  lj <- function(p, psi, u, y_dat) {
+    v <- u$squeeze(3L)$t()
+    eta <- p[1L]$exp() * v$unsqueeze(3L) + p[2L]
+    (y_dat$unsqueeze(2L) * eta - torch::nnf_softplus(eta))$sum(dim = 3L) - 0.5 * v * v - 0.5 * log(2 * pi)
+  }
+  fns <- lapply(1:4, \(i) lumos_unit_marginal_data(lj, list(y), z, lw, f64(c(0, 0)), chunk = 20L))
+  ps <- list(f64(c(0.1, -0.2)), f64(c(-0.3, 0.4)), f64(c(0.2, 0.1)), f64(c(0.0, -0.5)))
+
+  # Mode fgp vs separate f + gp
+  r_fgp <- fns[[1L]]("fgp", ps[[1L]])
+  expect_equal(num(r_fgp[[1L]]), num(fns[[1L]]("f", ps[[1L]])[[1L]]), tolerance = 0)
+  expect_equal(num(r_fgp[[2L]]), num(fns[[1L]]("gp", ps[[1L]])[[1L]]), tolerance = 0)
+
+  # Parallel batch across 4 handles vs sequential loop
+  rb <- lumos_unit_marginal_batch(fns, "fgp", ps, threads = 2L)
+  for (c in seq_along(fns)) {
+    rs <- fns[[c]]("fgp", ps[[c]])
+    expect_equal(num(rb[[c]][[1L]]), num(rs[[1L]]), tolerance = 1e-14)
+    expect_equal(num(rb[[c]][[2L]]), num(rs[[2L]]), tolerance = 1e-14)
+  }
+})

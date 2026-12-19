@@ -3,6 +3,7 @@
 \name{lumos_unit_marginal}
 \alias{lumos_unit_marginal}
 \alias{lumos_unit_marginal_data}
+\alias{lumos_unit_marginal_batch}
 \title{Integrate unit-level latent variables out of a log density}
 \usage{
 lumos_unit_marginal(chunks, p, psi = NULL, extra = NULL, threads = 1L, rows = TRUE)
@@ -23,6 +24,8 @@ lumos_unit_marginal_data(
   shift = NULL,
   shift_scale = 1
 )
+
+lumos_unit_marginal_batch(fns, mode, p_list, psi_list = NULL, M_list = NULL, threads = 1L)
 }
 \arguments{
 \item{chunks}{List with one element per chunk of `n` units, each a list with
@@ -72,6 +75,16 @@ and keeps the general way if either differs; with one node, or few, the second a
 \item{shift}{Optional \code{[N, d]} per-unit random shift tensor in \code{(0, 1)} for lazy shifted-Halton node generation.}
 
 \item{shift_scale}{Positive scalar multiplier applied to standard-normal shifted Halton nodes (default \code{1.0}); the log proposal density weight is adjusted accordingly.}
+
+\item{fns}{List of independent closures returned by \code{lumos_unit_marginal_data()} to evaluate in parallel.}
+
+\item{mode}{Evaluation mode string (including \code{"fgp"} for value and outer gradient in one pass).}
+
+\item{p_list}{List of outer parameter tensors, one per element of \code{fns}.}
+
+\item{psi_list}{Optional list of \code{psi} parameter tensors, one per element of \code{fns}.}
+
+\item{M_list}{Optional list of matrices or vectors for modes \code{"outer"} and \code{"cross"}.}
 }
 \value{
 A function of `(mode, p, psi = NULL, M = NULL)` returning a list of tensors. `mode` is

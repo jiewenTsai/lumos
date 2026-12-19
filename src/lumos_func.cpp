@@ -38,6 +38,9 @@ void* core_um_new_data(void* extra, const std::vector<void*>& tapes, const std::
 void core_um_free(void* h);
 std::vector<void*> core_um_learned(void* h, void* p, void* m, void* s, int with_grad, int threads);
 std::vector<void*> core_um_eval(void* h, int mode, void* p, void* psi, void* m, int threads);
+std::vector<std::vector<void*>> core_um_eval_batch(const std::vector<void*>& hs, int mode,
+                                                   const std::vector<void*>& ps, const std::vector<void*>& psis,
+                                                   const std::vector<void*>& ms, int threads);
 
 // C++ exceptions become R errors after the C++ frames have unwound.
 #define LUMOS_BEGIN \
@@ -331,10 +334,56 @@ SEXP lumos_um_eval(SEXP h, SEXP mode, SEXP p, SEXP psi, SEXP m, SEXP threads) {
   UNPROTECT(1);
   return out;
 }
+SEXP lumos_um_eval_batch(SEXP handles, SEXP mode, SEXP p_list, SEXP psi_list, SEXP m_list, SEXP threads) {
+  R_xlen_t C = Rf_xlength(handles);
+  if (Rf_xlength(p_list) != C || Rf_xlength(psi_list) != C) {
+    Rf_error("lumos: lumos_um_eval_batch requires equal-length handles, p_list, and psi_list");
+  }
+  int has_m = !Rf_isNull(m_list);
+  if (has_m && Rf_xlength(m_list) != C) {
+    Rf_error("lumos: lumos_um_eval_batch requires m_list of length %lld", (long long)C);
+  }
+  std::vector<std::vector<void*>> res;
+  LUMOS_BEGIN
+  std::vector<XPtrTorchTensor> k;
+  k.reserve((size_t)C * 3);
+  std::vector<void*> hs, ps, psis, ms;
+  hs.reserve((size_t)C);
+  ps.reserve((size_t)C);
+  psis.reserve((size_t)C);
+  ms.reserve((size_t)C);
+  for (R_xlen_t c = 0; c < C; ++c) {
+    hs.push_back(R_ExternalPtrAddr(VECTOR_ELT(handles, c)));
+    ps.push_back(raw(VECTOR_ELT(p_list, c), k));
+    psis.push_back(raw(VECTOR_ELT(psi_list, c), k));
+    if (has_m) {
+      SEXP mc = VECTOR_ELT(m_list, c);
+      ms.push_back(Rf_isNull(mc) ? nullptr : raw(mc, k));
+    } else {
+      ms.push_back(nullptr);
+    }
+  }
+  res = core_um_eval_batch(hs, Rf_asInteger(mode), ps, psis, ms, Rf_asInteger(threads));
+  LUMOS_END
+  SEXP out = PROTECT(Rf_allocVector(VECSXP, C));
+  for (R_xlen_t c = 0; c < C; ++c) {
+    if (res[c].empty()) {
+      SET_VECTOR_ELT(out, c, R_NilValue);
+    } else {
+      SEXP item = PROTECT(Rf_allocVector(VECSXP, res[c].size()));
+      for (size_t j = 0; j < res[c].size(); ++j) SET_VECTOR_ELT(item, j, XPtrTorchTensor(res[c][j]));
+      SET_VECTOR_ELT(out, c, item);
+      UNPROTECT(1);
+    }
+  }
+  UNPROTECT(1);
+  return out;
+}
 
 static const R_CallMethodDef call_methods[] = {
     {"lumos_um_new", (DL_FUNC)&lumos_um_new, 5},
     {"lumos_um_eval", (DL_FUNC)&lumos_um_eval, 6},
+    {"lumos_um_eval_batch", (DL_FUNC)&lumos_um_eval_batch, 6},
     {"lumos_um_new_data", (DL_FUNC)&lumos_um_new_data, 10},
     {"lumos_um_learned", (DL_FUNC)&lumos_um_learned, 6},
     {"lumos_fwad_enter", (DL_FUNC)&lumos_fwad_enter, 0},
