@@ -1,0 +1,172 @@
+#' Integrate unit-level latent variables out of a log density
+#'
+#' For models whose units (persons, groups) are independent given the parameters. The caller writes one R function of
+#' tensors: the log joint density of each unit at given values of its latent variables. `lumos_unit_marginal()` records
+#' it once with [lumos_tape()] and from then on works in C++: it solves each unit's mode by Newton's method, places the
+#' integration nodes there (adaptive quadrature, quasi-Monte Carlo, or the Laplace approximation with one node), sums
+#' them with `logsumexp`, and differentiates the result with libtorch autograd, including through the solve. No
+#' derivative is supplied by hand.
+#'
+#' The log marginal density is a sum over units, so the units can be split into chunks. Each chunk is differentiated on
+#' its own and its graph is then freed, which bounds memory by the largest chunk, and chunks run on several threads.
+#' Results are added in chunk order and do not depend on the number of threads.
+#'
+#' The objective is
+#' \deqn{f(p, \psi) = e(p, \psi) - \sum_i \Big\{ \mathrm{logsumexp}_q \big[ \log p(y_i, u_i + L_i^{-T} z_{iq}) +
+#' \log w_{iq} \big] - \log |L_i| \Big\}}
+#' (with latent classes, a `logsumexp` over classes of the braces), where \eqn{u_i} is the mode, \eqn{L_i L_i^T} is minus the Hessian there, and \eqn{e} is `extra`.
+#'
+#' @param chunks List with one element per chunk of `n` units, each a list with
+#'   \describe{
+#'     \item{`one`}{function of `(p, psi, u)`, with `u` of shape `[1, n, d]`, returning the `[n, 1]` tensor of log joint
+#'       densities. For a mixture, a list of such functions, one per latent class, each including the log class
+#'       probability: every class gets its own mode and nodes, and the classes are summed.}
+#'     \item{`all`}{optional: the same (function or list) for `u` of shape `[Q, n, d]`, returning `[n, Q]`. Without it the nodes are
+#'       evaluated one by one with `one`.}
+#'     \item{`nodes`}{`[n, d, Q]` tensor of nodes `z` on the standardised scale. For the Laplace approximation, one node
+#'       at zero.}
+#'     \item{`logw`}{`[n, Q]` or `[1, Q]` tensor of log weights: for nodes drawn from a density `q`, `-log(Q) - log q(z)`;
+#'       for the Laplace approximation, `d * log(2 * pi) / 2`.}
+#'   }
+#' @param p Parameter vector (tensor) at which to record.
+#' @param psi Optional second parameter vector, with respect to which Hessians are available.
+#' @param extra Optional function of `(p, psi)` returning a scalar added to `f`, such as minus a log prior.
+#' @param threads Number of threads over chunks.
+#' @param rows `TRUE` (default): where a chunk allows it, the Hessian with respect to `psi` (modes `"fgh"` and `"outer"`)
+#'   is put together from first and second derivatives of each row's contribution and the node weights, with the nodes
+#'   held where they are, instead of one backward pass per element of `psi`. The gradient is not affected. A chunk
+#'   allows it when `psi` enters the log joint density through elementwise operators on tensors that are linear in
+#'   `psi`, each element of which belongs to one unit and node, and when the chunk has one component and `all`. The first
+#'   evaluation of each chunk compares the result with the element-by-element Hessian at fixed nodes (the same
+#'   quantity, to 1e-8) and with the general Hessian (what holding the nodes costs, to 1e-3 of its largest element),
+#'   and keeps the general way if either differs; with one node, or few, the second always does. `FALSE`: always the general way, which also follows the nodes as `psi` changes.
+#' @return A function of `(mode, p, psi = NULL, M = NULL)` returning a list of tensors. `mode` is
+#'   \describe{
+#'     \item{`"f"`}{the value;}
+#'     \item{`"fg"`}{value and gradient with respect to `psi`;}
+#'     \item{`"fgh"`}{value, gradient and Hessian with respect to `psi`;}
+#'     \item{`"gp"`}{the gradient with respect to `p`;}
+#'     \item{`"hess"`}{the Hessian with respect to `p`;}
+#'     \item{`"outer"`}{the gradients with respect to `p` and `psi` of `f + sum(M * H) / 2`, where `H` is the Hessian with
+#'       respect to `psi` and `M` a fixed matrix (with `M` the inverse of `H`, the derivative of `f + log|H| / 2`);}
+#'     \item{`"cross"`}{the gradient with respect to `p` of `sum(M * g)`, where `g` is the gradient with respect to `psi`
+#'       and `M` a fixed vector.}
+#'   }
+#'   It stops with an error when a unit has no mode or the Hessian at the mode is not negative definite. The recording
+#'   itself fails when the function reads the value of a tensor in R; see [lumos_tape()].
+#' @examples
+#' \dontrun{
+#' # random intercepts, y[i] ~ normal(p[1] + u[g[i]], 1), u ~ normal(0, exp(p[2])); the Laplace approximation is exact
+#' lj <- function(p, psi, u) {
+#'   u <- u[1, , 1]
+#'   ll <- -0.5 * (y - p[1] - u[g])^2
+#'   out <- -0.5 * (u / p[2]$exp())^2 - p[2]
+#'   out$index_add(1, g, ll)$unsqueeze(2)
+#' }
+#' z <- torch_zeros(n, 1, 1, dtype = torch_float64())
+#' f <- lumos_unit_marginal(list(list(one = lj, nodes = z, logw = z[, , 1] + log(2 * pi) / 2)), p)
+#' f("f", p)[[1]]
+#' f("gp", p)[[1]]
+#' }
+#' @export
+lumos_unit_marginal <- function(chunks, p, psi = NULL, extra = NULL, threads = 1L, rows = TRUE) {
+  stopifnot(is.list(chunks), length(chunks) > 0L, inherits(p, "torch_tensor"))
+  none <- torch::torch_zeros(0L, dtype = p$dtype, device = p$device)
+  start <- \(x) (x %||% none)$detach()$clone()$requires_grad_(TRUE)
+  pointer <- function(f, inputs, check) environment(lumos_tape(f, inputs, check = check))$tp
+  record <- function(i, what) {
+    ch <- chunks[[i]]
+    fs <- if (is.function(ch[[what]])) list(ch[[what]]) else ch[[what]]
+    if (is.null(fs)) return(vector("list", if (is.function(ch$one)) 1L else length(ch$one)))
+    q <- if (what == "one") 1L else ch$nodes$size(3)
+    u <- if (ch$nodes$size(3) == 0L) {
+      torch::torch_zeros(c(1L, ch$nodes$shape[1:2]), dtype = p$dtype, device = p$device)
+    } else {
+      ch$nodes[, , 1:q, drop = FALSE]$permute(c(3L, 1L, 2L))$contiguous()
+    }
+    # the chunks share one function: the first one is checked against the eager run
+    lapply(fs, pointer, list(start(p), start(psi), start(u)), check = i == 1L)
+  }
+  idx <- seq_along(chunks)
+  h <- torch::with_enable_grad(.Call(C_lumos_um_new,
+    if (!is.null(extra)) pointer(extra, list(start(p), start(psi)), check = TRUE),
+    lapply(idx, record, "one"), lapply(idx, record, "all"),
+    lapply(chunks, `[[`, "nodes"), lapply(chunks, `[[`, "logw")))
+  modes <- c(f = 0L, fg = 1L, fgh = 2L, outer = 3L, cross = 4L, gp = 5L, hess = 6L)
+  function(mode, p, psi = NULL, M = NULL) {
+    stopifnot(mode %in% names(modes))
+    if (mode %in% c("outer", "cross") && is.null(M)) stop("lumos_unit_marginal: mode \"", mode, "\" needs `M`", call. = FALSE)
+    .Call(C_lumos_um_eval, h, modes[[mode]] + if (isTRUE(rows)) 16L else 0L, p, psi %||% none, M, as.integer(threads))
+  }
+}
+
+# One tape for every chunk, with the data as inputs (exp-advb, 2026-12-18; not exported).
+# lj: function of (p, psi, u, ...) with u of shape [Q, n, d] and ... the tensors of `data` restricted to the same n
+#   units, returning [n, Q]. It must not use the sizes of its inputs as numbers (the tape would keep them): the
+#   recording is replayed at another n and Q and compared with the eager run, and an error says so when they differ.
+# data: list of tensors whose first dimension is the unit. nodes: [d, Q]. logw: [Q]. The same nodes for every unit.
+# wm: NULL, or [M] weights of M node sets: the Q nodes are M sets of Q / M (set after set) and the objective is
+#   sum_m wm[m] logsumexp over the nodes of set m (ELBO with one node per set). The row-by-row Hessian is then not used.
+# Returns the same function of (mode, p, psi, M) as lumos_unit_marginal().
+lumos_unit_marginal_data <- function(lj, data, nodes, logw, p, psi = NULL, chunk = 2000L, extra = NULL, threads = 1L,
+                                     rows = TRUE, tol = 1e-9, wm = NULL) {
+  # lj: one function, or a list of functions, one per latent class (each including the log class probability): every
+  #   class gets its own mode and nodes, and the classes are summed with logsumexp. All classes read the same data.
+  ljs <- if (is.function(lj)) list(lj) else lj
+  stopifnot(is.list(ljs), length(ljs) > 0L, all(vapply(ljs, is.function, logical(1))), is.list(data), length(data) > 0L,
+    inherits(p, "torch_tensor"))
+  none <- torch::torch_zeros(0L, dtype = p$dtype, device = p$device)
+  start <- \(x) (x %||% none)$detach()$clone()$requires_grad_(TRUE)
+  n_unit <- data[[1L]]$shape[1L]
+  d <- nodes$shape[nodes$ndim - 1L]
+  inputs <- function(n, q, seed, from = 1L) {
+    torch::torch_manual_seed(seed)
+    c(list(start(p), start(psi), torch::torch_randn(c(q, n, d), dtype = p$dtype, device = p$device)$requires_grad_(TRUE)),
+      lapply(unname(data), \(t) t$narrow(1L, from, n)))
+  }
+  record <- function(lj) {
+    tape <- lumos_tape(lj, inputs(min(n_unit, 6L), 3L, 1L), check = TRUE)
+    for (sh in list(c(min(n_unit, 4L), 5L), c(min(n_unit, 5L), 1L))) {
+      x <- inputs(sh[1L], sh[2L], 2L, from = n_unit - sh[1L] + 1L)
+      one <- function(h) {
+        y <- do.call(h, x)
+        g <- torch::autograd_grad(y$sum(), x[1:3], allow_unused = TRUE)
+        c(as.numeric(y$detach()), unlist(lapply(g, \(t) if (torch::is_undefined_tensor(t)) numeric() else as.numeric(t$detach()))))
+      }
+      a <- one(tape)
+      b <- one(lj)
+      if (length(a) != length(b) || !(max(abs(a - b) / (1 + abs(b))) < tol)) {
+        stop("lumos_unit_marginal_data: the recording keeps the number of units or nodes it was made with (replay at ",
+          sh[1L], " units and ", sh[2L], " nodes differs from the function)", call. = FALSE)
+      }
+    }
+    # One forward pass over all the data: a function that branches on the data records only the branch of the first units.
+    torch::with_no_grad(for (a in seq(1L, n_unit, by = 5000L)) {
+      x <- inputs(min(5000L, n_unit - a + 1L), 2L, 3L, from = a)
+      b <- do.call(lj, x)
+      if (!(as.numeric(((do.call(tape, x) - b)$abs() / (1 + b$abs()))$max()$item()) < tol)) {
+        stop("lumos_unit_marginal_data: replay differs from the function on the full data (units from ", a,
+          "): does the function branch on the data?", call. = FALSE)
+      }
+    })
+    tape
+  }
+  tapes <- lapply(ljs, record)
+  ptr <- \(f) environment(f)$tp
+  h <- torch::with_enable_grad(.Call(C_lumos_um_new_data,
+    if (!is.null(extra)) ptr(lumos_tape(extra, list(start(p), start(psi)), check = TRUE)),
+    if (length(tapes) == 1L) ptr(tapes[[1L]]) else lapply(tapes, ptr), unname(data), as.numeric(n_unit), as.numeric(chunk),
+    # nodes [d, Q] and logw [Q]: the same for every unit. nodes [N, d, Q] and logw [N, Q]: each unit its own nodes.
+    if (nodes$ndim == 3L) nodes$contiguous() else nodes$unsqueeze(1L)$contiguous(), if (logw$ndim == 2L) logw else logw$unsqueeze(1L), wm))
+  modes <- c(f = 0L, fg = 1L, fgh = 2L, outer = 3L, cross = 4L, gp = 5L, hess = 6L)
+  # mode "learned": psi is not used; M is list(m, s) with each unit's centre [N, d] and scale [N, d, d] (lower triangle,
+  # log scale on the diagonal) as parameters instead of solved ones. Returns f, df/dp, df/dm, df/ds ("learned_f": f only).
+  function(mode, p, psi = NULL, M = NULL) {
+    if (mode %in% c("learned", "learned_f")) {
+      return(.Call(C_lumos_um_learned, h, p, M[[1L]], M[[2L]], as.integer(mode == "learned"), as.integer(threads)))
+    }
+    stopifnot(mode %in% names(modes))
+    if (mode %in% c("outer", "cross") && is.null(M)) stop("lumos_unit_marginal_data: mode \"", mode, "\" needs `M`", call. = FALSE)
+    .Call(C_lumos_um_eval, h, modes[[mode]] + if (isTRUE(rows)) 16L else 0L, p, psi %||% none, M, as.integer(threads))
+  }
+}

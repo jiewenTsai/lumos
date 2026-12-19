@@ -1,0 +1,53 @@
+--- lumos14/src/lumos_um.cpp	2026-12-19 01:03:42.861547207 +0800
++++ lumos16/src/lumos_um.cpp	2026-12-19 02:07:22.823497150 +0800
+@@ -276,6 +276,16 @@
+       return false;
+     }
+     Tensor cell = at::where(ok, (un.round() - 1) * Q + (nd.round() - 1), at::zeros_like(a0)).to(at::kLong);
++    // An element with a zero derivative (a masked row) has no cell of its own, so the cells followed the data and no two chunks
++    // could share them. When the tensor is laid out [unit, node, ...] and every other element sits in the cell of its place, take
++    // the cell of the place for all elements: equal chunks then keep one copy (review M2).
++    {
++      const auto S = cut.wide[b].sizes();
++      if (S.size() >= 2 && S[0] == n && S[1] == Q) {
++        Tensor pos = at::arange(a0.numel(), cell.options()).div(a0.numel() / (n * Q), "floor");
++        if (!at::logical_and(ok, cell.ne(pos)).any().item<bool>()) cell = pos;
++      }
++    }
+     // d(pre)/d(psi): must not depend on p or psi
+     const Tensor& pre = cut.pre[b];
+     int64_t R = pre.numel();
+@@ -462,8 +472,9 @@
+   for (int64_t a = 0; a < n_unit; a += chunk) {
+     int64_t n = std::min(chunk, n_unit - a);
+     Chunk c;
+-    c.z = z;
+-    c.logw = logw;
++    // z [1, d, Q] and logw [1, Q]: the same nodes for every unit. z [N, d, Q] and logw [N, Q]: each unit its own (views).
++    c.z = z.size(0) == n_unit && n_unit > 1 ? z.narrow(0, a, n) : z;
++    c.logw = logw.size(0) == n_unit && n_unit > 1 ? logw.narrow(0, a, n) : logw;
+     c.start = a;
+     c.n = n;
+     if (wm_) c.wm = from_raw::Tensor(wm_);
+--- lumos14/R/torch_um.R	2026-12-19 01:03:42.861652618 +0800
++++ lumos16/R/torch_um.R	2026-12-19 02:07:22.787577331 +0800
+@@ -118,7 +118,7 @@
+   none <- torch::torch_zeros(0L, dtype = p$dtype, device = p$device)
+   start <- \(x) (x %||% none)$detach()$clone()$requires_grad_(TRUE)
+   n_unit <- data[[1L]]$shape[1L]
+-  d <- nodes$shape[1L]
++  d <- nodes$shape[nodes$ndim - 1L]
+   inputs <- function(n, q, seed, from = 1L) {
+     torch::torch_manual_seed(seed)
+     c(list(start(p), start(psi), torch::torch_randn(c(q, n, d), dtype = p$dtype, device = p$device)$requires_grad_(TRUE)),
+@@ -155,7 +155,9 @@
+   ptr <- \(f) environment(f)$tp
+   h <- torch::with_enable_grad(.Call(C_lumos_um_new_data,
+     if (!is.null(extra)) ptr(lumos_tape(extra, list(start(p), start(psi)), check = TRUE)),
+-    if (length(tapes) == 1L) ptr(tapes[[1L]]) else lapply(tapes, ptr), unname(data), as.numeric(n_unit), as.numeric(chunk), nodes$unsqueeze(1L)$contiguous(), logw$unsqueeze(1L), wm))
++    if (length(tapes) == 1L) ptr(tapes[[1L]]) else lapply(tapes, ptr), unname(data), as.numeric(n_unit), as.numeric(chunk),
++    # nodes [d, Q] and logw [Q]: the same for every unit. nodes [N, d, Q] and logw [N, Q]: each unit its own nodes.
++    if (nodes$ndim == 3L) nodes$contiguous() else nodes$unsqueeze(1L)$contiguous(), if (logw$ndim == 2L) logw else logw$unsqueeze(1L), wm))
+   modes <- c(f = 0L, fg = 1L, fgh = 2L, outer = 3L, cross = 4L, gp = 5L, hess = 6L)
+   # mode "learned": psi is not used; M is list(m, s) with each unit's centre [N, d] and scale [N, d, d] (lower triangle,
+   # log scale on the diagonal) as parameters instead of solved ones. Returns f, df/dp, df/dm, df/ds ("learned_f": f only).

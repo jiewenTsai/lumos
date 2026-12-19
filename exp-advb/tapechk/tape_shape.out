@@ -1,0 +1,125 @@
+lumos 0.5.15  torch 0.17.0 
+
+== A. the engine's lj, recorded at n = 100, S = 5 ==
+<lumos_tape: 14 operators replayed (16 recorded, 2 folded, 0 dropped), 2 constants>
+  aten::unsqueeze | t:0i other -> 4
+  aten::mul.Tensor | t:5c t:4 -> 6
+  aten::einsum | other list:2i:6 other -> 7
+  aten::sub.Tensor | t:7 t:1i other -> 8
+  aten::unsqueeze | t:3i other -> 9
+  aten::mul.Tensor | t:9 t:8 -> 10
+  aten::softplus | t:8 other other -> 11
+  aten::sub.Tensor | t:10 t:11 other -> 12
+  aten::sum.dim_IntList | t:12 other other other -> 13
+  aten::pow.Tensor_Scalar | t:2i other -> 14
+  aten::sum.dim_IntList | t:14 other other other -> 15
+  aten::mul.Tensor | t:18c t:15 -> 19
+  aten::sub.Tensor | t:13 t:19 other -> 20
+  aten::sub.Scalar | t:20 other other -> 21
+A lj                               n=100 S= 5  out 100x5 (eager 100x5)  max|diff|: v=0.00e+00 ga=0.00e+00 gb=0.00e+00 gu=0.00e+00 gga=0.00e+00 ggb=0.00e+00 ggu=0.00e+00 huu=0.00e+00 ggga=0.00e+00 gggu=0.00e+00
+A lj                               n= 37 S= 5  out 37x5 (eager 37x5)  max|diff|: v=0.00e+00 ga=0.00e+00 gb=0.00e+00 gu=0.00e+00 gga=0.00e+00 ggb=0.00e+00 ggu=0.00e+00 huu=0.00e+00 ggga=0.00e+00 gggu=0.00e+00
+A lj                               n= 37 S= 3  out 37x3 (eager 37x3)  max|diff|: v=0.00e+00 ga=0.00e+00 gb=0.00e+00 gu=0.00e+00 gga=0.00e+00 ggb=0.00e+00 ggu=0.00e+00 huu=0.00e+00 ggga=0.00e+00 gggu=0.00e+00
+A lj                               n=100 S= 1  out 100x1 (eager 100x1)  max|diff|: v=0.00e+00 ga=0.00e+00 gb=0.00e+00 gu=0.00e+00 gga=0.00e+00 ggb=0.00e+00 ggu=0.00e+00 huu=0.00e+00 ggga=0.00e+00 gggu=0.00e+00
+A lj                               n=  1 S= 7  out 1x7 (eager 1x7)  max|diff|: v=0.00e+00 ga=0.00e+00 gb=0.00e+00 gu=0.00e+00 gga=0.00e+00 ggb=0.00e+00 ggu=0.00e+00 huu=0.00e+00 ggga=0.00e+00 gggu=0.00e+00
+A lj                               n=250 S=16  out 250x16 (eager 250x16)  max|diff|: v=0.00e+00 ga=0.00e+00 gb=0.00e+00 gu=0.00e+00 gga=0.00e+00 ggb=0.00e+00 ggu=0.00e+00 huu=0.00e+00 ggga=0.00e+00 gggu=0.00e+00
+
+== A2. same tape under no-grad and with float32 / wrong-shape inputs ==
+no-grad replay n=37 S=3: requires_grad = FALSE  max|diff| = 0 
+y with 36 rows against u with 37: lumos: The size of tensor a (36) must match the size of tensor b (37) at non-singleton dimension 0 [tape operator 6: aten::mul.Tensor] 
+
+== B. variants that might bake the shape in; all recorded at n = 100, S = 5 ==
+-- B1 reshape(c(n,S)) from u$shape: 15 ops, 2 consts
+B1 reshape(c(n,S)) from u$shape    n=100 S= 5  out 100x5 (eager 100x5)  max|diff|: v=0.00e+00 ga=0.00e+00 gb=0.00e+00 gu=0.00e+00 gga=0.00e+00 ggb=0.00e+00 ggu=0.00e+00 huu=0.00e+00 ggga=0.00e+00 gggu=0.00e+00
+B1 reshape(c(n,S)) from u$shape    n= 37 S= 5  ERROR: lumos: shape '[100, 5]' is invalid for input of size 185 [tape operator 15: aten::reshape]
+B1 reshape(c(n,S)) from u$shape    n= 37 S= 3  ERROR: lumos: shape '[100, 5]' is invalid for input of size 111 [tape operator 15: aten::reshape]
+-- B2 reshape(c(-1,S)) S from shape: 15 ops, 2 consts
+B2 reshape(c(-1,S)) S from shape   n=100 S= 5  out 100x5 (eager 100x5)  max|diff|: v=0.00e+00 ga=0.00e+00 gb=0.00e+00 gu=0.00e+00 gga=0.00e+00 ggb=0.00e+00 ggu=0.00e+00 huu=0.00e+00 ggga=0.00e+00 gggu=0.00e+00
+B2 reshape(c(-1,S)) S from shape   n= 37 S= 5  out 37x5 (eager 37x5)  max|diff|: v=0.00e+00 ga=0.00e+00 gb=0.00e+00 gu=0.00e+00 gga=0.00e+00 ggb=0.00e+00 ggu=0.00e+00 huu=0.00e+00 ggga=0.00e+00 gggu=0.00e+00
+B2 reshape(c(-1,S)) S from shape   n= 37 S= 3  ERROR: lumos: shape '[-1, 5]' is invalid for input of size 111 [tape operator 15: aten::reshape]
+-- B3 reshape(c(n,-1)) n from shape: 15 ops, 2 consts
+B3 reshape(c(n,-1)) n from shape   n=100 S= 5  out 100x5 (eager 100x5)  max|diff|: v=0.00e+00 ga=0.00e+00 gb=0.00e+00 gu=0.00e+00 gga=0.00e+00 ggb=0.00e+00 ggu=0.00e+00 huu=0.00e+00 ggga=0.00e+00 gggu=0.00e+00
+B3 reshape(c(n,-1)) n from shape   n= 37 S= 5  ERROR: lumos: shape '[100, -1]' is invalid for input of size 185 [tape operator 15: aten::reshape]
+B3 reshape(c(n,-1)) n from shape   n= 37 S= 3  ERROR: lumos: shape '[100, -1]' is invalid for input of size 111 [tape operator 15: aten::reshape]
+-- B4 view(c(n,M,K)) as advb_chunk: 16 ops, 2 consts
+B4 view(c(n,M,K)) as advb_chunk    n=100 S= 5  out 100x5 (eager 100x5)  max|diff|: v=0.00e+00 ga=0.00e+00 gb=0.00e+00 gu=0.00e+00 gga=0.00e+00 ggb=0.00e+00 ggu=0.00e+00 huu=0.00e+00 ggga=0.00e+00 gggu=0.00e+00
+B4 view(c(n,M,K)) as advb_chunk    n= 37 S= 5  ERROR: lumos: shape '[100, 1, 5]' is invalid for input of size 185 [tape operator 15: aten::reshape]
+B4 view(c(n,M,K)) as advb_chunk    n= 37 S= 3  ERROR: lumos: shape '[100, 1, 5]' is invalid for input of size 111 [tape operator 15: aten::reshape]
+-- B5 expand(c(n,S,J)) explicit: 15 ops, 2 consts
+B5 expand(c(n,S,J)) explicit       n=100 S= 5  out 100x5 (eager 100x5)  max|diff|: v=0.00e+00 ga=0.00e+00 gb=0.00e+00 gu=0.00e+00 gga=0.00e+00 ggb=0.00e+00 ggu=0.00e+00 huu=0.00e+00 ggga=0.00e+00 gggu=0.00e+00
+B5 expand(c(n,S,J)) explicit       n= 37 S= 5  ERROR: lumos: The expanded size of the tensor (100) must match the existing size (37) at non-singleton dimension 0.  Target sizes: [100, 5, 6].  Tensor sizes: [37, 1, 6] [tape operator 2: aten::expand]
+B5 expand(c(n,S,J)) explicit       n= 37 S= 3  ERROR: lumos: The expanded size of the tensor (100) must match the existing size (37) at non-singleton dimension 0.  Target sizes: [100, 5, 6].  Tensor sizes: [37, 1, 6] [tape operator 2: aten::expand]
+-- B6 expand(c(-1,S,-1)): 15 ops, 2 consts
+B6 expand(c(-1,S,-1))              n=100 S= 5  out 100x5 (eager 100x5)  max|diff|: v=0.00e+00 ga=0.00e+00 gb=0.00e+00 gu=0.00e+00 gga=0.00e+00 ggb=0.00e+00 ggu=0.00e+00 huu=0.00e+00 ggga=0.00e+00 gggu=0.00e+00
+B6 expand(c(-1,S,-1))              n= 37 S= 5  out 37x5 (eager 37x5)  max|diff|: v=0.00e+00 ga=0.00e+00 gb=0.00e+00 gu=0.00e+00 gga=0.00e+00 ggb=0.00e+00 ggu=0.00e+00 huu=0.00e+00 ggga=0.00e+00 gggu=0.00e+00
+B6 expand(c(-1,S,-1))              n= 37 S= 3  ERROR: lumos: The size of tensor a (5) must match the size of tensor b (3) at non-singleton dimension 1 [tape operator 7: aten::mul.Tensor]
+-- B7 expand_as(eta): 15 ops, 2 consts
+B7 expand_as(eta)                  n=100 S= 5  out 100x5 (eager 100x5)  max|diff|: v=0.00e+00 ga=0.00e+00 gb=0.00e+00 gu=0.00e+00 gga=0.00e+00 ggb=0.00e+00 ggu=0.00e+00 huu=0.00e+00 ggga=0.00e+00 gggu=0.00e+00
+B7 expand_as(eta)                  n= 37 S= 5  out 37x5 (eager 37x5)  max|diff|: v=0.00e+00 ga=0.00e+00 gb=0.00e+00 gu=0.00e+00 gga=0.00e+00 ggb=0.00e+00 ggu=0.00e+00 huu=0.00e+00 ggga=0.00e+00 gggu=0.00e+00
+B7 expand_as(eta)                  n= 37 S= 3  out 37x3 (eager 37x3)  max|diff|: v=0.00e+00 ga=0.00e+00 gb=0.00e+00 gu=0.00e+00 gga=0.00e+00 ggb=0.00e+00 ggu=0.00e+00 huu=0.00e+00 ggga=0.00e+00 gggu=0.00e+00
+-- B8 + torch_zeros(c(n,S)): 15 ops, 3 consts
+B8 + torch_zeros(c(n,S))           n=100 S= 5  out 100x5 (eager 100x5)  max|diff|: v=0.00e+00 ga=0.00e+00 gb=0.00e+00 gu=0.00e+00 gga=0.00e+00 ggb=0.00e+00 ggu=0.00e+00 huu=0.00e+00 ggga=0.00e+00 gggu=0.00e+00
+B8 + torch_zeros(c(n,S))           n= 37 S= 5  ERROR: lumos: The size of tensor a (37) must match the size of tensor b (100) at non-singleton dimension 0 [tape operator 15: aten::add.Tensor]
+B8 + torch_zeros(c(n,S))           n= 37 S= 3  ERROR: lumos: The size of tensor a (3) must match the size of tensor b (5) at non-singleton dimension 1 [tape operator 15: aten::add.Tensor]
+-- B9 + torch_zeros_like(u[,,1]): 15 ops, 3 consts
+B9 + torch_zeros_like(u[,,1])      n=100 S= 5  out 100x5 (eager 100x5)  max|diff|: v=0.00e+00 ga=0.00e+00 gb=0.00e+00 gu=0.00e+00 gga=0.00e+00 ggb=0.00e+00 ggu=0.00e+00 huu=0.00e+00 ggga=0.00e+00 gggu=0.00e+00
+B9 + torch_zeros_like(u[,,1])      n= 37 S= 5  ERROR: lumos: The size of tensor a (37) must match the size of tensor b (100) at non-singleton dimension 0 [tape operator 15: aten::add.Tensor]
+B9 + torch_zeros_like(u[,,1])      n= 37 S= 3  ERROR: lumos: The size of tensor a (3) must match the size of tensor b (5) at non-singleton dimension 1 [tape operator 15: aten::add.Tensor]
+-- B10 u[, , 1] and u[, 1, ]: 23 ops, 2 consts
+B10 u[, , 1] and u[, 1, ]          n=100 S= 5  out 100x5 (eager 100x5)  max|diff|: v=0.00e+00 ga=0.00e+00 gb=0.00e+00 gu=0.00e+00 gga=0.00e+00 ggb=0.00e+00 ggu=0.00e+00 huu=0.00e+00 ggga=0.00e+00 gggu=1.14e-13
+B10 u[, , 1] and u[, 1, ]          n= 37 S= 5  out 37x5 (eager 37x5)  max|diff|: v=0.00e+00 ga=0.00e+00 gb=0.00e+00 gu=0.00e+00 gga=0.00e+00 ggb=0.00e+00 ggu=0.00e+00 huu=0.00e+00 ggga=0.00e+00 gggu=0.00e+00
+B10 u[, , 1] and u[, 1, ]          n= 37 S= 3  out 37x3 (eager 37x3)  max|diff|: v=0.00e+00 ga=0.00e+00 gb=0.00e+00 gu=0.00e+00 gga=0.00e+00 ggb=0.00e+00 ggu=0.00e+00 huu=0.00e+00 ggga=0.00e+00 gggu=0.00e+00
+-- B11 narrow(1, 1, n): 15 ops, 3 consts
+B11 narrow(1, 1, n)                n=100 S= 5  out 100x5 (eager 100x5)  max|diff|: v=0.00e+00 ga=0.00e+00 gb=0.00e+00 gu=0.00e+00 gga=0.00e+00 ggb=0.00e+00 ggu=0.00e+00 huu=0.00e+00 ggga=0.00e+00 gggu=0.00e+00
+B11 narrow(1, 1, n)                n= 37 S= 5  ERROR: lumos: start (0) + length (100) exceeds dimension size (37). [tape operator 1: aten::narrow.Tensor]
+B11 narrow(1, 1, n)                n= 37 S= 3  ERROR: lumos: start (0) + length (100) exceeds dimension size (37). [tape operator 1: aten::narrow.Tensor]
+-- B12 u[1:n, , ] slice: 16 ops, 2 consts
+B12 u[1:n, , ] slice               n=100 S= 5  out 100x5 (eager 100x5)  max|diff|: v=0.00e+00 ga=0.00e+00 gb=0.00e+00 gu=0.00e+00 gga=0.00e+00 ggb=0.00e+00 ggu=0.00e+00 huu=0.00e+00 ggga=0.00e+00 gggu=0.00e+00
+B12 u[1:n, , ] slice               n= 37 S= 5  out 37x5 (eager 37x5)  max|diff|: v=0.00e+00 ga=0.00e+00 gb=0.00e+00 gu=0.00e+00 gga=0.00e+00 ggb=0.00e+00 ggu=0.00e+00 huu=0.00e+00 ggga=0.00e+00 gggu=0.00e+00
+B12 u[1:n, , ] slice               n= 37 S= 3  out 37x3 (eager 37x3)  max|diff|: v=0.00e+00 ga=0.00e+00 gb=0.00e+00 gu=0.00e+00 gga=0.00e+00 ggb=0.00e+00 ggu=0.00e+00 huu=0.00e+00 ggga=0.00e+00 gggu=0.00e+00
+-- B13 mean over S (dim): 16 ops, 2 consts
+B13 mean over S (dim)              n=100 S= 5  out 100x4 (eager 100x4)  max|diff|: v=0.00e+00 ga=0.00e+00 gb=0.00e+00 gu=0.00e+00 gga=0.00e+00 ggb=0.00e+00 ggu=0.00e+00 huu=0.00e+00 ggga=0.00e+00 gggu=0.00e+00
+B13 mean over S (dim)              n= 37 S= 5  out 37x4 (eager 37x4)  max|diff|: v=0.00e+00 ga=0.00e+00 gb=0.00e+00 gu=0.00e+00 gga=0.00e+00 ggb=0.00e+00 ggu=0.00e+00 huu=0.00e+00 ggga=0.00e+00 gggu=0.00e+00
+B13 mean over S (dim)              n= 37 S= 3  out 37x4 (eager 37x4)  max|diff|: v=0.00e+00 ga=0.00e+00 gb=0.00e+00 gu=0.00e+00 gga=0.00e+00 ggb=0.00e+00 ggu=0.00e+00 huu=0.00e+00 ggga=0.00e+00 gggu=0.00e+00
+-- B14 sum / S (S read in R): 16 ops, 2 consts
+B14 sum / S (S read in R)          n=100 S= 5  out 100x1 (eager 100x1)  max|diff|: v=0.00e+00 ga=0.00e+00 gb=0.00e+00 gu=0.00e+00 gga=0.00e+00 ggb=0.00e+00 ggu=0.00e+00 huu=0.00e+00 ggga=0.00e+00 gggu=0.00e+00
+B14 sum / S (S read in R)          n= 37 S= 5  out 37x1 (eager 37x1)  max|diff|: v=0.00e+00 ga=0.00e+00 gb=0.00e+00 gu=0.00e+00 gga=0.00e+00 ggb=0.00e+00 ggu=0.00e+00 huu=0.00e+00 ggga=0.00e+00 gggu=0.00e+00
+B14 sum / S (S read in R)          n= 37 S= 3  out 37x1 (eager 37x1)  max|diff|: v=4.69e+00 ga=6.21e+00 gb=2.63e+00 gu=7.37e-01 gga=3.28e+02 ggb=1.77e+01 ggu=2.15e+01 huu=2.21e-01 ggga=1.82e+02 gggu=2.34e+01
+-- B15 logsumexp - log(S): 16 ops, 2 consts
+B15 logsumexp - log(S)             n=100 S= 5  out 100 (eager 100)  max|diff|: v=0.00e+00 ga=0.00e+00 gb=0.00e+00 gu=0.00e+00 gga=0.00e+00 ggb=0.00e+00 ggu=0.00e+00 huu=0.00e+00 ggga=0.00e+00 gggu=0.00e+00
+B15 logsumexp - log(S)             n= 37 S= 5  out 37 (eager 37)  max|diff|: v=0.00e+00 ga=0.00e+00 gb=0.00e+00 gu=0.00e+00 gga=0.00e+00 ggb=0.00e+00 ggu=0.00e+00 huu=0.00e+00 ggga=0.00e+00 gggu=0.00e+00
+B15 logsumexp - log(S)             n= 37 S= 3  out 37 (eager 37)  max|diff|: v=5.11e-01 ga=0.00e+00 gb=0.00e+00 gu=0.00e+00 gga=0.00e+00 ggb=0.00e+00 ggu=0.00e+00 huu=0.00e+00 ggga=0.00e+00 gggu=0.00e+00
+-- B16 index by arange(n): 17 ops, 3 consts
+B16 index by arange(n)             n=100 S= 5  out 100x5 (eager 100x5)  max|diff|: v=0.00e+00 ga=0.00e+00 gb=0.00e+00 gu=0.00e+00 gga=0.00e+00 ggb=0.00e+00 ggu=0.00e+00 huu=0.00e+00 ggga=0.00e+00 gggu=0.00e+00
+B16 index by arange(n)             n= 37 S= 5  ERROR: lumos: index 37 is out of bounds for dimension 0 with size 37 [tape operator 15: aten::index.Tensor]
+B16 index by arange(n)             n= 37 S= 3  ERROR: lumos: index 37 is out of bounds for dimension 0 with size 37 [tape operator 15: aten::index.Tensor]
+-- B17 index_add by id tensor: 15 ops, 4 consts
+B17 index_add by id tensor         n=100 S= 5  out 10x5 (eager 10x5)  max|diff|: v=0.00e+00 ga=0.00e+00 gb=0.00e+00 gu=0.00e+00 gga=0.00e+00 ggb=0.00e+00 ggu=0.00e+00 huu=0.00e+00 ggga=0.00e+00 gggu=0.00e+00
+B17 index_add by id tensor         n= 37 S= 5  ERROR: lumos: index_add_(): Number of indices (100) should be equal to source.size(dim): (37), for dim: 0 [tape operator 15: aten::index_add]
+B17 index_add by id tensor         n= 37 S= 3  ERROR: lumos: index_add_(): Number of indices (100) should be equal to source.size(dim): (37), for dim: 0 [tape operator 15: aten::index_add]
+-- B18 matmul instead of einsum: 15 ops, 2 consts
+B18 matmul instead of einsum       n=100 S= 5  out 100x5 (eager 100x5)  max|diff|: v=0.00e+00 ga=0.00e+00 gb=0.00e+00 gu=0.00e+00 gga=0.00e+00 ggb=0.00e+00 ggu=0.00e+00 huu=0.00e+00 ggga=0.00e+00 gggu=0.00e+00
+B18 matmul instead of einsum       n= 37 S= 5  out 37x5 (eager 37x5)  max|diff|: v=0.00e+00 ga=0.00e+00 gb=0.00e+00 gu=0.00e+00 gga=0.00e+00 ggb=0.00e+00 ggu=0.00e+00 huu=0.00e+00 ggga=0.00e+00 gggu=0.00e+00
+B18 matmul instead of einsum       n= 37 S= 3  out 37x3 (eager 37x3)  max|diff|: v=0.00e+00 ga=0.00e+00 gb=0.00e+00 gu=0.00e+00 gga=0.00e+00 ggb=0.00e+00 ggu=0.00e+00 huu=0.00e+00 ggga=0.00e+00 gggu=0.00e+00
+-- B19 flatten + unflatten: 16 ops, 2 consts
+B19 flatten + unflatten            n=100 S= 5  out 100x5 (eager 100x5)  max|diff|: v=0.00e+00 ga=0.00e+00 gb=0.00e+00 gu=0.00e+00 gga=0.00e+00 ggb=0.00e+00 ggu=0.00e+00 huu=0.00e+00 ggga=0.00e+00 gggu=0.00e+00
+B19 flatten + unflatten            n= 37 S= 5  ERROR: lumos: unflatten: Provided sizes [100, 5] don't multiply up to the size of dim 0 (185) in the input tensor [tape operator 16: aten::unflatten.int]
+B19 flatten + unflatten            n= 37 S= 3  ERROR: lumos: unflatten: Provided sizes [100, 5] don't multiply up to the size of dim 0 (111) in the input tensor [tape operator 16: aten::unflatten.int]
+-- B20 permute + contiguous + t: 17 ops, 2 consts
+B20 permute + contiguous + t       n=100 S= 5  out 100x5 (eager 100x5)  max|diff|: v=0.00e+00 ga=0.00e+00 gb=0.00e+00 gu=0.00e+00 gga=0.00e+00 ggb=0.00e+00 ggu=0.00e+00 huu=0.00e+00 ggga=0.00e+00 gggu=0.00e+00
+B20 permute + contiguous + t       n= 37 S= 5  out 37x5 (eager 37x5)  max|diff|: v=0.00e+00 ga=0.00e+00 gb=0.00e+00 gu=0.00e+00 gga=0.00e+00 ggb=0.00e+00 ggu=0.00e+00 huu=0.00e+00 ggga=0.00e+00 gggu=0.00e+00
+B20 permute + contiguous + t       n= 37 S= 3  out 37x3 (eager 37x3)  max|diff|: v=0.00e+00 ga=0.00e+00 gb=0.00e+00 gu=0.00e+00 gga=0.00e+00 ggb=0.00e+00 ggu=0.00e+00 huu=0.00e+00 ggga=0.00e+00 gggu=0.00e+00
+
+== C. operators of tape A that carry non-tensor arguments ==
+(printed as 'other'; their values are stored as recorded)
+  aten::unsqueeze | t:0i other -> 4
+  aten::einsum | other list:2i:6 other -> 7
+  aten::sub.Tensor | t:7 t:1i other -> 8
+  aten::unsqueeze | t:3i other -> 9
+  aten::softplus | t:8 other other -> 11
+  aten::sub.Tensor | t:10 t:11 other -> 12
+  aten::sum.dim_IntList | t:12 other other other -> 13
+  aten::pow.Tensor_Scalar | t:2i other -> 14
+  aten::sum.dim_IntList | t:14 other other other -> 15
+  aten::sub.Tensor | t:13 t:19 other -> 20
+  aten::sub.Scalar | t:20 other other -> 21
+exit 0

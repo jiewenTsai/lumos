@@ -1,0 +1,117 @@
+--- lumos20/src/lumos_um.cpp	2026-12-19 18:33:38.653217562 +0800
++++ lumos21/src/lumos_um.cpp	2026-12-19 19:02:07.232488317 +0800
+@@ -66,6 +66,9 @@
+   std::shared_ptr<RowsPool> pool;  // shared by the chunks of a marginal made with the data as inputs, or null
+   // per cut tensor, before it is spread over the nodes: the place of every element [E], column of psi [R, m], d/dpsi [R, m]
+   Vec rows_ridx, rows_pcol, rows_pjac;
++  // p only: tensors whose shape differs from the main one. Their pairs are taken with one pass per parameter they carry
++  std::vector<char> rows_odd;
++  Vec rows_pJ;  // d/dp of an odd tensor before it is spread [R, K], undefined for the others
+   bool rows_red = false;  // all cut tensors spread the same way: the pair sums can be taken after summing over the nodes
+   Vec rows_cell, rows_col, rows_jac;  // per cut tensor: unit * Q + node [E], column of psi [E, m] (K: none), d/dpsi [E, m]
+ };
+@@ -287,10 +290,19 @@
+     return false;
+   }
+   int64_t n = lj.size(0), Q = lj.size(1), K = par.size(0);
+-  for (auto& w : cut.wide)
+-    if (w.sizes() != cut.wide[0].sizes()) {
+-      c.rows_why = "the tensors that carry psi have different shapes";
+-      return false;
++  // the main shape: the one with the most elements. Tensors of another shape are odd (p only)
++  size_t main = 0;
++  for (size_t b = 1; b < cut.wide.size(); ++b)
++    if (cut.wide[b].numel() > cut.wide[main].numel()) main = b;
++  c.rows_odd.assign(cut.wide.size(), 0);
++  c.rows_pJ.assign(cut.wide.size(), Tensor());
++  for (size_t b = 0; b < cut.wide.size(); ++b)
++    if (cut.wide[b].sizes() != cut.wide[main].sizes()) {
++      if (ip == 1) {
++        c.rows_why = "the tensors that carry psi have different shapes";
++        return false;
++      }
++      c.rows_odd[b] = 1;
+     }
+   Tensor wn = at::arange(1, n + 1, lj.options()).unsqueeze(1), wq = at::arange(1, Q + 1, lj.options()).unsqueeze(0);
+   Vec g0 = grad(lj.sum(), cut.wide, false, true), g1 = grad((lj * wn).sum(), cut.wide, false, true),
+@@ -351,10 +363,11 @@
+     c.rows_ridx.push_back(ridx);
+     c.rows_pcol.push_back(col);
+     c.rows_pjac.push_back(jv);
++    if (c.rows_odd[b]) c.rows_pJ[b] = J;
+   }
+   c.rows_red = std::getenv("LUMOS_UM_NO_RED") == nullptr;
+-  for (size_t b = 1; c.rows_red && b < c.rows_ridx.size(); ++b)
+-    c.rows_red = c.rows_pcol[b].size(0) == c.rows_pcol[0].size(0) && at::equal(c.rows_ridx[b], c.rows_ridx[0]);
++  for (size_t b = 0; c.rows_red && b < c.rows_ridx.size(); ++b)
++    if (!c.rows_odd[b]) c.rows_red = c.rows_pcol[b].size(0) == c.rows_pcol[main].size(0) && at::equal(c.rows_ridx[b], c.rows_ridx[main]);
+   return true;
+ }
+ #include <chrono>
+@@ -373,16 +386,19 @@
+   t1 = tm_now(); tml.t[0] += t1 - t0; t0 = t1;
+   Vec g = grad(lj.sum(), cut.wide, true, true);
+   t1 = tm_now(); tml.t[1] += t1 - t0; t0 = t1;
++  auto odd = [&](int64_t b) { return !c.rows_odd.empty() && c.rows_odd[b]; };
+   Tensor flat = at::zeros({n * Q * K1}, lj.options()), flat2 = at::zeros({K1 * K1}, lj.options()), pif = pi.flatten();
+   for (int64_t b = 0; b < B; ++b) {
+     Tensor gb = g[b].flatten();
+     for (int64_t j = 0; j < c.rows_col[b].size(1); ++j)
+       flat = flat.index_add(0, c.rows_cell[b] * K1 + c.rows_col[b].select(1, j), gb * c.rows_jac[b].select(1, j));
+     t1 = tm_now(); tml.t[2] += t1 - t0; t0 = t1;
++    if (odd(b)) continue;
+     Vec hs = grad(g[b].sum(), cut.wide, graph, true);
+     t1 = tm_now(); tml.t[3] += t1 - t0; t0 = t1;
+     Tensor pie = pif.index_select(0, c.rows_cell[b]);
+     for (int64_t d = 0; d < B; ++d) {
++      if (odd(d)) continue;
+       Tensor wbd = hs[d].flatten() * pie;
+       if (c.rows_red) {
+         // the columns and the derivatives in psi do not change over the nodes: sum the weights over the nodes first
+@@ -403,15 +419,44 @@
+   Tensor G = flat.view({n, Q, K1}).narrow(2, 0, K), Gw = G * pi.unsqueeze(2), gbar = Gw.sum(1);
+   Tensor cov = at::einsum("nqk,nql->kl", {Gw, G}) - gbar.t().mm(gbar);
+   Tensor E = flat2.view({K1, K1}).narrow(0, 0, K).narrow(1, 0, K);
++  // odd tensors: for every parameter one carries, one pass gives its pairs with all tensors (exact for any shapes)
++  {
++    Tensor Rm = at::zeros({K, K1}, lj.options()), Ro = at::zeros({K, K1}, lj.options());
++    bool any = false;
++    for (int64_t b = 0; b < B; ++b) {
++      if (!odd(b)) continue;
++      any = true;
++      const Tensor& Jb = c.rows_pJ[b];
++      Tensor used = Jb.ne(0).any(0);
++      for (int64_t k = 0; k < K; ++k) {
++        if (!used[k].item<bool>()) continue;
++        Tensor wk = Jb.select(1, k).index_select(0, c.rows_ridx[b]).view_as(g[b]);
++        Vec hs = grad((g[b] * wk).sum(), cut.wide, false, true);
++        for (int64_t d = 0; d < B; ++d) {
++          Tensor wd = hs[d].flatten() * pif.index_select(0, c.rows_cell[d]), row = at::zeros({K1}, lj.options());
++          for (int64_t j2 = 0; j2 < c.rows_col[d].size(1); ++j2)
++            row = row.index_add(0, c.rows_col[d].select(1, j2), wd * c.rows_jac[d].select(1, j2));
++          (odd(d) ? Ro : Rm).select(0, k).add_(row);
++        }
++      }
++    }
++    if (any) {
++      Tensor rm = Rm.narrow(1, 0, K);
++      E = E + rm + rm.t() + Ro.narrow(1, 0, K);
++    }
++  }
+   t1 = tm_now(); tml.t[5] += t1 - t0;
+   if (tm) { std::fprintf(stderr, "rows_hess graph %d | blocks %lld | replay %.3f | grad1 %.3f | index_add g %.3f | grad2 %.3f | index_add pairs %.3f | cov %.3f\n", (int)graph, (long long)B, tml.t[0], tml.t[1], tml.t[2], tml.t[3], tml.t[4], tml.t[5]); tml = TmLog(); }
+   if (ip == 0) {
+     // the tensors that carry p are functions h(p): add sum_r dF/dh_r * d2h_r/dp2 (zero when h is linear). The graph from
+     // p to h is small (no units, no nodes), so one pass per element of p costs little.
+     Tensor F = -at::logsumexp(S, {1}).sum();
+-    Vec w = grad(F, cut.pre, false, true);
++    // dF/dh through the spread tensors, not straight from h: one h may be computed from another, and each must be held
++    // fixed while the other moves
++    Vec w = grad(F, cut.wide, false, true);
+     Tensor s2 = at::zeros({}, lj.options());
+-    for (int64_t b = 0; b < B; ++b) s2 = s2 + (w[b].detach() * cut.pre[b]).sum();
++    for (int64_t b = 0; b < B; ++b)
++      s2 = s2 + (at::zeros({cut.pre[b].numel()}, lj.options()).index_add(0, c.rows_ridx[b], w[b].detach().flatten()) * cut.pre[b].flatten()).sum();
+     Tensor g2 = grad(s2, {p}, true, true)[0], H2 = at::zeros({K, K}, lj.options());
+     if (g2.requires_grad())
+       for (int64_t j = 0; j < K; ++j) H2.select(0, j).copy_(grad(g2.select(0, j), {p}, false, true)[0]);

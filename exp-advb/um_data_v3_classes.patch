@@ -1,0 +1,153 @@
+--- lumos13/src/lumos_um.cpp	2026-12-18 22:20:15.320263892 +0800
++++ lumos14/src/lumos_um.cpp	2026-12-19 01:03:42.861547207 +0800
+@@ -451,8 +451,10 @@
+ // One tape for every chunk, with the data as inputs: tape of (p, psi, u[Q, n, d], data...) -> [n, Q], replayable at any
+ // n and Q. data: tensors whose first dimension is the unit. z: [1, d, Q], logw: [1, Q], the same for every unit.
+ // Nothing is kept per chunk but views of the data, the last modes and (with rows) the row index of the Hessian.
+-void* core_um_new_data(void* extra, void* tape, const std::vector<void*>& data, int64_t n_unit, int64_t chunk, void* z_,
+-                       void* logw_, void* wm_) {
++// tapes: one, or one per latent class (each including the log class probability): every class gets its own mode and
++// nodes, and the classes are summed with logsumexp. All classes read the same data.
++void* core_um_new_data(void* extra, const std::vector<void*>& tapes, const std::vector<void*>& data, int64_t n_unit,
++                       int64_t chunk, void* z_, void* logw_, void* wm_) {
+   auto* m = new Marginal();
+   m->extra = extra;
+   Tensor z = from_raw::Tensor(z_), logw = from_raw::Tensor(logw_);
+@@ -465,13 +467,15 @@
+     c.start = a;
+     c.n = n;
+     if (wm_) c.wm = from_raw::Tensor(wm_);
+-    Comp q;
+-    q.one = tape;
+-    q.all = tape;
+-    q.pool = pool;
+-    for (void* d : data) q.dat.push_back(from_raw::Tensor(d).narrow(0, a, n));
+-    q.u = at::zeros({n, z.size(1)}, z.options());
+-    c.comps.push_back(std::move(q));
++    for (void* tape : tapes) {
++      Comp q;
++      q.one = tape;
++      q.all = tape;
++      q.pool = pool;
++      for (void* d : data) q.dat.push_back(from_raw::Tensor(d).narrow(0, a, n));
++      q.u = at::zeros({n, z.size(1)}, z.options());
++      c.comps.push_back(std::move(q));
++    }
+     m->chunks.push_back(std::move(c));
+   }
+   return m;
+@@ -501,6 +505,7 @@
+           if (with_grad) res[i].push_back(grad(y, {p}, false, false)[0]);
+         } else {
+           Chunk& c = mg->chunks[i - off];
++          if (c.comps.size() != 1) throw std::runtime_error("unit marginal: learned centres and scales do not take latent classes");
+           const Comp& q = c.comps[0];
+           Tensor m = m0.narrow(0, c.start, c.n).clone().requires_grad_(with_grad != 0);
+           Tensor s = s0.narrow(0, c.start, c.n).clone().requires_grad_(with_grad != 0);
+--- lumos13/src/lumos_func.cpp	2026-12-18 22:20:15.320375033 +0800
++++ lumos14/src/lumos_func.cpp	2026-12-19 01:03:24.920509576 +0800
+@@ -33,8 +33,8 @@
+ std::vector<std::string> core_tape_ops(void* h);
+ void* core_um_new(void* extra, const std::vector<std::vector<void*>>& one, const std::vector<std::vector<void*>>& all,
+                   const std::vector<void*>& nodes, const std::vector<void*>& logw);
+-void* core_um_new_data(void* extra, void* tape, const std::vector<void*>& data, int64_t n_unit, int64_t chunk, void* z,
+-                       void* logw, void* wm);
++void* core_um_new_data(void* extra, const std::vector<void*>& tapes, const std::vector<void*>& data, int64_t n_unit,
++                       int64_t chunk, void* z, void* logw, void* wm);
+ void core_um_free(void* h);
+ std::vector<void*> core_um_learned(void* h, void* p, void* m, void* s, int with_grad, int threads);
+ std::vector<void*> core_um_eval(void* h, int mode, void* p, void* psi, void* m, int threads);
+@@ -290,7 +290,15 @@
+   std::vector<void*> d;
+   for (R_xlen_t j = 0; j < Rf_xlength(data); ++j) d.push_back(raw(VECTOR_ELT(data, j), k));
+   void *zr = raw(z, k), *wr = raw(logw, k), *mr = Rf_isNull(wm) ? nullptr : raw(wm, k);
+-  h = core_um_new_data(Rf_isNull(extra) ? nullptr : R_ExternalPtrAddr(extra), R_ExternalPtrAddr(tape), d,
++  // tape: one external pointer, or a list of them (one per latent class)
++  std::vector<void*> tp;
++  if (TYPEOF(tape) == VECSXP) {
++    for (R_xlen_t j = 0; j < Rf_xlength(tape); ++j) tp.push_back(R_ExternalPtrAddr(VECTOR_ELT(tape, j)));
++  } else {
++    tp.push_back(R_ExternalPtrAddr(tape));
++  }
++  if (tp.empty()) throw std::runtime_error("unit marginal: no tape");
++  h = core_um_new_data(Rf_isNull(extra) ? nullptr : R_ExternalPtrAddr(extra), tp, d,
+                        (int64_t)Rf_asReal(n_unit), (int64_t)Rf_asReal(chunk), zr, wr, mr);
+   LUMOS_END
+   SEXP prot = PROTECT(Rf_list2(extra, tape));
+--- lumos13/R/torch_um.R	2026-12-18 22:40:16.930294791 +0800
++++ lumos14/R/torch_um.R	2026-12-19 01:03:42.861652618 +0800
+@@ -110,7 +110,11 @@
+ # Returns the same function of (mode, p, psi, M) as lumos_unit_marginal().
+ lumos_unit_marginal_data <- function(lj, data, nodes, logw, p, psi = NULL, chunk = 2000L, extra = NULL, threads = 1L,
+                                      rows = TRUE, tol = 1e-9, wm = NULL) {
+-  stopifnot(is.function(lj), is.list(data), length(data) > 0L, inherits(p, "torch_tensor"))
++  # lj: one function, or a list of functions, one per latent class (each including the log class probability): every
++  #   class gets its own mode and nodes, and the classes are summed with logsumexp. All classes read the same data.
++  ljs <- if (is.function(lj)) list(lj) else lj
++  stopifnot(is.list(ljs), length(ljs) > 0L, all(vapply(ljs, is.function, logical(1))), is.list(data), length(data) > 0L,
++    inherits(p, "torch_tensor"))
+   none <- torch::torch_zeros(0L, dtype = p$dtype, device = p$device)
+   start <- \(x) (x %||% none)$detach()$clone()$requires_grad_(TRUE)
+   n_unit <- data[[1L]]$shape[1L]
+@@ -120,34 +124,38 @@
+     c(list(start(p), start(psi), torch::torch_randn(c(q, n, d), dtype = p$dtype, device = p$device)$requires_grad_(TRUE)),
+       lapply(unname(data), \(t) t$narrow(1L, from, n)))
+   }
+-  tape <- lumos_tape(lj, inputs(min(n_unit, 6L), 3L, 1L), check = TRUE)
+-  for (sh in list(c(min(n_unit, 4L), 5L), c(min(n_unit, 5L), 1L))) {
+-    x <- inputs(sh[1L], sh[2L], 2L, from = n_unit - sh[1L] + 1L)
+-    one <- function(h) {
+-      y <- do.call(h, x)
+-      g <- torch::autograd_grad(y$sum(), x[1:3], allow_unused = TRUE)
+-      c(as.numeric(y$detach()), unlist(lapply(g, \(t) if (torch::is_undefined_tensor(t)) numeric() else as.numeric(t$detach()))))
+-    }
+-    a <- one(tape)
+-    b <- one(lj)
+-    if (length(a) != length(b) || !(max(abs(a - b) / (1 + abs(b))) < tol)) {
+-      stop("lumos_unit_marginal_data: the recording keeps the number of units or nodes it was made with (replay at ",
+-        sh[1L], " units and ", sh[2L], " nodes differs from the function)", call. = FALSE)
++  record <- function(lj) {
++    tape <- lumos_tape(lj, inputs(min(n_unit, 6L), 3L, 1L), check = TRUE)
++    for (sh in list(c(min(n_unit, 4L), 5L), c(min(n_unit, 5L), 1L))) {
++      x <- inputs(sh[1L], sh[2L], 2L, from = n_unit - sh[1L] + 1L)
++      one <- function(h) {
++        y <- do.call(h, x)
++        g <- torch::autograd_grad(y$sum(), x[1:3], allow_unused = TRUE)
++        c(as.numeric(y$detach()), unlist(lapply(g, \(t) if (torch::is_undefined_tensor(t)) numeric() else as.numeric(t$detach()))))
++      }
++      a <- one(tape)
++      b <- one(lj)
++      if (length(a) != length(b) || !(max(abs(a - b) / (1 + abs(b))) < tol)) {
++        stop("lumos_unit_marginal_data: the recording keeps the number of units or nodes it was made with (replay at ",
++          sh[1L], " units and ", sh[2L], " nodes differs from the function)", call. = FALSE)
++      }
+     }
++    # One forward pass over all the data: a function that branches on the data records only the branch of the first units.
++    torch::with_no_grad(for (a in seq(1L, n_unit, by = 5000L)) {
++      x <- inputs(min(5000L, n_unit - a + 1L), 2L, 3L, from = a)
++      b <- do.call(lj, x)
++      if (!(as.numeric(((do.call(tape, x) - b)$abs() / (1 + b$abs()))$max()$item()) < tol)) {
++        stop("lumos_unit_marginal_data: replay differs from the function on the full data (units from ", a,
++          "): does the function branch on the data?", call. = FALSE)
++      }
++    })
++    tape
+   }
+-  # One forward pass over all the data: a function that branches on the data records only the branch of the first units.
+-  torch::with_no_grad(for (a in seq(1L, n_unit, by = 5000L)) {
+-    x <- inputs(min(5000L, n_unit - a + 1L), 2L, 3L, from = a)
+-    b <- do.call(lj, x)
+-    if (!(as.numeric(((do.call(tape, x) - b)$abs() / (1 + b$abs()))$max()$item()) < tol)) {
+-      stop("lumos_unit_marginal_data: replay differs from the function on the full data (units from ", a,
+-        "): does the function branch on the data?", call. = FALSE)
+-    }
+-  })
++  tapes <- lapply(ljs, record)
+   ptr <- \(f) environment(f)$tp
+   h <- torch::with_enable_grad(.Call(C_lumos_um_new_data,
+     if (!is.null(extra)) ptr(lumos_tape(extra, list(start(p), start(psi)), check = TRUE)),
+-    ptr(tape), unname(data), as.numeric(n_unit), as.numeric(chunk), nodes$unsqueeze(1L)$contiguous(), logw$unsqueeze(1L), wm))
++    if (length(tapes) == 1L) ptr(tapes[[1L]]) else lapply(tapes, ptr), unname(data), as.numeric(n_unit), as.numeric(chunk), nodes$unsqueeze(1L)$contiguous(), logw$unsqueeze(1L), wm))
+   modes <- c(f = 0L, fg = 1L, fgh = 2L, outer = 3L, cross = 4L, gp = 5L, hess = 6L)
+   # mode "learned": psi is not used; M is list(m, s) with each unit's centre [N, d] and scale [N, d, d] (lower triangle,
+   # log scale on the diagonal) as parameters instead of solved ones. Returns f, df/dp, df/dm, df/ds ("learned_f": f only).

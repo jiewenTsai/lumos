@@ -1,0 +1,183 @@
+--- lumos18/src/lumos_um.cpp	2026-12-19 15:30:11.821084922 +0800
++++ lumos20/src/lumos_um.cpp	2026-12-19 18:33:38.653217562 +0800
+@@ -52,6 +52,7 @@
+ // which gradients are zero, possibly on the data: equal ones are found by comparing, not assumed)
+ struct RowsPool {
+   std::mutex mu;
++  std::atomic<int> outer{0};  // row by row Hessian in p: 0 not tried, 1 usable, -1 not usable
+   std::vector<std::vector<Vec>> sets;
+ };
+ struct Comp {
+@@ -273,15 +274,19 @@
+   Tensor x = u.unsqueeze(0) + at::linalg_solve_triangular(L.mT(), z, true).permute({2, 0, 1});
+   return graph ? x : x.detach();
+ }
+-bool rows_setup(Comp& c, const Tensor& x, const Tensor& logw, const Tensor& p0, const Tensor& psi0) {
++// ip: the input the derivatives are taken in. 1: psi (its tensors must be linear in psi, so the index is kept).
++// 0: p (any smooth function of p; the index holds at p0 only and rows_hess adds the curvature of that function)
++bool rows_setup(Comp& c, const Tensor& x, const Tensor& logw, const Tensor& p0, const Tensor& psi0, int ip = 1) {
+   Tensor p = p0.detach().clone().requires_grad_(true), psi = psi0.detach().clone().requires_grad_(true);
++  const Tensor& par = ip == 0 ? p : psi;
+   TapeCut cut;
++  cut.i_par = ip;
+   Tensor lj = tape_replay_cut(c.all, in3(c, p, psi, x), &cut)[0];
+   if (cut.wide.empty()) {
+     c.rows_why = cut.why.empty() ? "psi does not enter the log joint density through a tensor of its own" : cut.why;
+     return false;
+   }
+-  int64_t n = lj.size(0), Q = lj.size(1), K = psi.size(0);
++  int64_t n = lj.size(0), Q = lj.size(1), K = par.size(0);
+   for (auto& w : cut.wide)
+     if (w.sizes() != cut.wide[0].sizes()) {
+       c.rows_why = "the tensors that carry psi have different shapes";
+@@ -320,13 +325,13 @@
+     const Tensor& pre = cut.pre[b];
+     int64_t R = pre.numel();
+     Tensor w = at::zeros_like(pre).requires_grad_(true);
+-    Tensor gT = torch::autograd::grad({pre}, {psi}, {w}, true, true, true)[0];
++    Tensor gT = torch::autograd::grad({pre}, {par}, {w}, true, true, true)[0];
+     if (!gT.defined()) {
+       c.rows_why = "a tensor that carries psi has no derivative in psi";
+       return false;
+     }
+-    Tensor chk = torch::autograd::grad({pre.sum()}, {psi}, {}, true, true, true)[0];
+-    if (chk.requires_grad()) {
++    Tensor chk = torch::autograd::grad({pre.sum()}, {par}, {}, true, true, true)[0];
++    if (ip == 1 && chk.requires_grad()) {
+       c.rows_why = "a tensor that carries psi is not linear in psi";
+       return false;
+     }
+@@ -356,12 +361,13 @@
+ static double tm_now() { return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
+ struct TmLog { double t[8] = {0}; };
+ static thread_local TmLog tml;
+-Tensor rows_hess(const Comp& c, const Tensor& x, const Tensor& logw, const Tensor& p, const Tensor& psi, bool graph) {
++Tensor rows_hess(const Comp& c, const Tensor& x, const Tensor& logw, const Tensor& p, const Tensor& psi, bool graph, int ip = 1) {
+   bool tm = std::getenv("LUMOS_UM_TIME") != nullptr; double t0 = tm_now(), t1;
+   TapeCut cut;
++  cut.i_par = ip;
+   Tensor lj = tape_replay_cut(c.all, in3(c, p, psi, x), &cut)[0];
+   if (cut.wide.size() != c.rows_cell.size()) throw std::runtime_error("unit marginal: the cut of the tape changed");
+-  int64_t n = lj.size(0), Q = lj.size(1), K = psi.size(0), K1 = K + 1, B = (int64_t)cut.wide.size();
++  int64_t n = lj.size(0), Q = lj.size(1), K = (ip == 0 ? p : psi).size(0), K1 = K + 1, B = (int64_t)cut.wide.size();
+   Tensor S = lj + logw;
+   Tensor pi = (S - at::logsumexp(S, {1}, true)).exp();
+   t1 = tm_now(); tml.t[0] += t1 - t0; t0 = t1;
+@@ -399,12 +405,24 @@
+   Tensor E = flat2.view({K1, K1}).narrow(0, 0, K).narrow(1, 0, K);
+   t1 = tm_now(); tml.t[5] += t1 - t0;
+   if (tm) { std::fprintf(stderr, "rows_hess graph %d | blocks %lld | replay %.3f | grad1 %.3f | index_add g %.3f | grad2 %.3f | index_add pairs %.3f | cov %.3f\n", (int)graph, (long long)B, tml.t[0], tml.t[1], tml.t[2], tml.t[3], tml.t[4], tml.t[5]); tml = TmLog(); }
++  if (ip == 0) {
++    // the tensors that carry p are functions h(p): add sum_r dF/dh_r * d2h_r/dp2 (zero when h is linear). The graph from
++    // p to h is small (no units, no nodes), so one pass per element of p costs little.
++    Tensor F = -at::logsumexp(S, {1}).sum();
++    Vec w = grad(F, cut.pre, false, true);
++    Tensor s2 = at::zeros({}, lj.options());
++    for (int64_t b = 0; b < B; ++b) s2 = s2 + (w[b].detach() * cut.pre[b]).sum();
++    Tensor g2 = grad(s2, {p}, true, true)[0], H2 = at::zeros({K, K}, lj.options());
++    if (g2.requires_grad())
++      for (int64_t j = 0; j < K; ++j) H2.select(0, j).copy_(grad(g2.select(0, j), {p}, false, true)[0]);
++    return -(E + cov) + H2;
++  }
+   return -(E + cov);
+ }
+ // one backward pass per element of psi, nodes fixed: the reference for the check
+-Tensor fixed_hess(const Comp& c, const Tensor& x, const Tensor& logw, const Tensor& p, const Tensor& psi0) {
+-  Tensor psi = psi0.detach().clone().requires_grad_(true);
+-  Tensor y = -at::logsumexp(tape_replay(c.all, in3(c, p.detach(), psi, x))[0] + logw, {1}).sum();
++Tensor fixed_hess(const Comp& c, const Tensor& x, const Tensor& logw, const Tensor& p, const Tensor& psi0, int ip = 1) {
++  Tensor psi = (ip == 0 ? p : psi0).detach().clone().requires_grad_(true);
++  Tensor y = -at::logsumexp(tape_replay(c.all, ip == 0 ? in3(c, psi, psi0.detach(), x) : in3(c, p.detach(), psi, x))[0] + logw, {1}).sum();
+   Tensor g = grad(y, {psi}, true, true)[0], H = at::zeros({psi.size(0), psi.size(0)}, psi.options());
+   if (g.requires_grad())
+     for (int64_t j = 0; j < psi.size(0); ++j) H.select(0, j).copy_(grad(g.select(0, j), {psi}, false, true)[0]);
+@@ -465,8 +483,48 @@
+   return out;
+ }
+ 
++// Mode 7 for one chunk: the Hessian in p of minus the sum of the log integrals, row by row with the nodes held fixed
++// (one more Newton step from the mode found, as fixed_nodes does). Empty when the chunk cannot be done this way.
++// The first chunk to come here compares the result with one pass per element of p, on a few units.
++Tensor hess_p_rows(Chunk& ch, const Tensor& p0, const Tensor& psi0) {
++  if (ch.comps.size() != 1 || ch.z.size(2) < 2 || ch.wm.defined()) return {};
++  const Comp& c0 = ch.comps[0];
++  if (!c0.all || !c0.pool || c0.pool->outer.load() < 0 || p0.size(0) == 0) return {};
++  at::AutoGradMode on(true);
++  Tensor x = fixed_nodes(c0, ch.z, p0.detach(), psi0.detach(), false);
++  Comp c = c0;  // the index is made for this call only: it holds at p0
++  if (!rows_setup(c, x, ch.logw, p0, psi0, 0)) {
++    c0.pool->outer = -1;
++    if (std::getenv("LUMOS_UM_ROWS_INFO")) std::fprintf(stderr, "unit marginal rows in p: %s\n", c.rows_why.c_str());
++    return {};
++  }
++  if (c0.pool->outer.load() == 0) {
++    int64_t m = std::min<int64_t>(x.size(1), 4);
++    Comp s = c0;
++    for (Tensor& t : s.dat) t = t.narrow(0, 0, m);
++    Tensor xs = x.narrow(1, 0, m), lw = ch.logw.size(0) > 1 ? ch.logw.narrow(0, 0, m) : ch.logw;
++    bool ok = rows_setup(s, xs, lw, p0, psi0, 0);
++    double d = 0, sc = 1;
++    if (ok) {
++      Tensor Hs = rows_hess(s, xs, lw, p0.detach().clone().requires_grad_(true), psi0.detach(), false, 0).detach();
++      Tensor Hr = fixed_hess(s, xs, lw, p0, psi0, 0);
++      d = (Hs - Hr).abs().max().item<double>();
++      sc = 1 + Hr.abs().max().item<double>();
++      ok = d <= 1e-8 * sc;
++    }
++    if (std::getenv("LUMOS_UM_ROWS_INFO"))
++      std::fprintf(stderr, "unit marginal rows in p: %s (%.3g)\n", ok ? "in use" : "differs from the Hessian taken element by element", d / sc);
++    if (!ok) {
++      c0.pool->outer = -1;
++      return {};
++    }
++    c0.pool->outer = 1;
++  }
++  return rows_hess(c, x, ch.logw, p0.detach().clone().requires_grad_(true), psi0.detach(), false, 0).detach();
++}
++
+ // mode 0: f. 1: f, df/dpsi. 2: f, df/dpsi, d2f/dpsi2. 3: d/d(p, psi) of f + 1/2 sum(M * d2f/dpsi2), M fixed.
+-// 4: d/dp of M'(df/dpsi). 5: df/dp. 6: d2f/dp2.
++// 4: d/dp of M'(df/dpsi). 5: df/dp. 6: d2f/dp2. 7 (core_um_eval): d2f/dp2 with the nodes held fixed, row by row.
+ template <class F>
+ Vec derive(F f, int mode, const Tensor& p0, const Tensor& psi0, const Tensor& M) {
+   if (mode == 0) {
+@@ -654,6 +712,8 @@
+   // 16 added to the mode: take the Hessian in psi row by row where a chunk allows it (derive_rows)
+   bool rows = mode >= 16;
+   mode &= 15;
++  bool fixed_p = mode == 7;  // falls back to mode 6 chunk by chunk
++  if (fixed_p) mode = 6;
+   auto* m = static_cast<Marginal*>(h);
+   Tensor p = from_raw::Tensor(p_).detach(), psi = from_raw::Tensor(psi_).detach(), M;
+   if (m_) M = from_raw::Tensor(m_).detach();
+@@ -697,6 +757,10 @@
+             }
+             res[i] = derive_rows(c, mode, p, psi, M);
+           }
++          if (fixed_p) {
++            Tensor H = hess_p_rows(c, p, psi);
++            if (H.defined()) res[i] = {H};
++          }
+           if (res[i].empty()) res[i] = general(mode);
+           for (Tensor& t : res[i]) t = t.detach();
+         }
+--- lumos18/R/torch_um.R	2026-12-19 02:54:32.760872798 +0800
++++ lumos20/R/torch_um.R	2026-12-19 18:33:38.653312107 +0800
+@@ -92,7 +92,7 @@
+     if (!is.null(extra)) pointer(extra, list(start(p), start(psi)), check = TRUE),
+     lapply(idx, record, "one"), lapply(idx, record, "all"),
+     lapply(chunks, `[[`, "nodes"), lapply(chunks, `[[`, "logw")))
+-  modes <- c(f = 0L, fg = 1L, fgh = 2L, outer = 3L, cross = 4L, gp = 5L, hess = 6L)
++  modes <- c(f = 0L, fg = 1L, fgh = 2L, outer = 3L, cross = 4L, gp = 5L, hess = 6L, hess_fixed = 7L)
+   function(mode, p, psi = NULL, M = NULL) {
+     stopifnot(mode %in% names(modes))
+     if (mode %in% c("outer", "cross") && is.null(M)) stop("lumos_unit_marginal: mode \"", mode, "\" needs `M`", call. = FALSE)
+@@ -161,7 +161,7 @@
+     if (length(tapes) == 1L) ptr(tapes[[1L]]) else lapply(tapes, ptr), unname(data), as.numeric(n_unit), as.numeric(chunk),
+     # nodes [d, Q] and logw [Q]: the same for every unit. nodes [N, d, Q] and logw [N, Q]: each unit its own nodes.
+     if (nodes$ndim == 3L) nodes$contiguous() else nodes$unsqueeze(1L)$contiguous(), if (logw$ndim == 2L) logw else logw$unsqueeze(1L), wm, shift))
+-  modes <- c(f = 0L, fg = 1L, fgh = 2L, outer = 3L, cross = 4L, gp = 5L, hess = 6L)
++  modes <- c(f = 0L, fg = 1L, fgh = 2L, outer = 3L, cross = 4L, gp = 5L, hess = 6L, hess_fixed = 7L)
+   # mode "learned": psi is not used; M is list(m, s) with each unit's centre [N, d] and scale [N, d, d] (lower triangle,
+   # log scale on the diagonal) as parameters instead of solved ones. Returns f, df/dp, df/dm, df/ds ("learned_f": f only).
+   function(mode, p, psi = NULL, M = NULL) {

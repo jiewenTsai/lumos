@@ -1,0 +1,155 @@
+--- lumos16/R/torch_um.R	2026-12-19 02:07:22.787577331 +0800
++++ lumos17/R/torch_um.R	2026-12-19 02:54:32.760872798 +0800
+@@ -109,7 +109,10 @@
+ #   sum_m wm[m] logsumexp over the nodes of set m (ELBO with one node per set). The row-by-row Hessian is then not used.
+ # Returns the same function of (mode, p, psi, M) as lumos_unit_marginal().
+ lumos_unit_marginal_data <- function(lj, data, nodes, logw, p, psi = NULL, chunk = 2000L, extra = NULL, threads = 1L,
+-                                     rows = TRUE, tol = 1e-9, wm = NULL) {
++                                     rows = TRUE, tol = 1e-9, wm = NULL, shift = NULL) {
++  # shift: NULL, or [N, d]. Then `nodes` [d, Q] is a point set in (0, 1) that every unit moves by its own shift (modulo 1)
++  #   before it is turned into normal nodes, and `logw` [Q] is added to minus the log normal density of those nodes.
++  #   The nodes of a chunk are made when the chunk is worked on, so none is kept per unit.
+   # lj: one function, or a list of functions, one per latent class (each including the log class probability): every
+   #   class gets its own mode and nodes, and the classes are summed with logsumexp. All classes read the same data.
+   ljs <- if (is.function(lj)) list(lj) else lj
+@@ -157,7 +160,7 @@
+     if (!is.null(extra)) ptr(lumos_tape(extra, list(start(p), start(psi)), check = TRUE)),
+     if (length(tapes) == 1L) ptr(tapes[[1L]]) else lapply(tapes, ptr), unname(data), as.numeric(n_unit), as.numeric(chunk),
+     # nodes [d, Q] and logw [Q]: the same for every unit. nodes [N, d, Q] and logw [N, Q]: each unit its own nodes.
+-    if (nodes$ndim == 3L) nodes$contiguous() else nodes$unsqueeze(1L)$contiguous(), if (logw$ndim == 2L) logw else logw$unsqueeze(1L), wm))
++    if (nodes$ndim == 3L) nodes$contiguous() else nodes$unsqueeze(1L)$contiguous(), if (logw$ndim == 2L) logw else logw$unsqueeze(1L), wm, shift))
+   modes <- c(f = 0L, fg = 1L, fgh = 2L, outer = 3L, cross = 4L, gp = 5L, hess = 6L)
+   # mode "learned": psi is not used; M is list(m, s) with each unit's centre [N, d] and scale [N, d, d] (lower triangle,
+   # log scale on the diagonal) as parameters instead of solved ones. Returns f, df/dp, df/dm, df/ds ("learned_f": f only).
+--- lumos16/src/lumos_um.cpp	2026-12-19 02:07:22.823497150 +0800
++++ lumos17/src/lumos_um.cpp	2026-12-19 02:54:32.760644208 +0800
+@@ -68,10 +68,33 @@
+ struct Chunk {
+   std::vector<Comp> comps;
+   Tensor z, logw;  // [n, d, Q], [n or 1, Q]
++  // Defined: z holds a point set in (0, 1), [1, d, Q], and every unit moves it by its own shift [n, d] (modulo 1). The
++  // normal nodes of the chunk are made when the chunk is worked on and dropped after, so no node is kept per unit.
++  Tensor shift;
+   int64_t start = 0, n = 0;  // units of this chunk (set by core_um_new_data)
+   Tensor wm;       // undefined: one node set. [M]: Q = M * K nodes in M sets (set after set); the integral becomes
+                    // sum_m wm[m] logsumexp_k (...), which is the ELBO with K = 1 and an importance-weighted objective otherwise
+ };
++// Makes the nodes of a chunk with shifts for as long as it lives: z = qnorm(frac(base + shift)), and the weights
++// logw - log phi(z).
++struct ChunkNodes {
++  Chunk& c;
++  Tensor z0, w0;
++  explicit ChunkNodes(Chunk& ch) : c(ch) {
++    if (!c.shift.defined()) return;
++    at::NoGradGuard ng;
++    z0 = c.z;
++    w0 = c.logw;
++    Tensor u = (z0 + c.shift.unsqueeze(2)).frac().clamp(1e-12, 1 - 1e-12);
++    c.z = (2 * u - 1).erfinv() * std::sqrt(2.0);
++    c.logw = w0 + 0.5 * c.z.pow(2).sum(1) + 0.5 * c.z.size(1) * std::log(2 * M_PI);
++  }
++  ~ChunkNodes() {
++    if (!c.shift.defined()) return;
++    c.z = z0;
++    c.logw = w0;
++  }
++};
+ struct Marginal {
+   void* extra;  // tape of (p, psi) -> scalar added to f, or null
+   std::vector<Chunk> chunks;
+@@ -464,7 +487,7 @@
+ // tapes: one, or one per latent class (each including the log class probability): every class gets its own mode and
+ // nodes, and the classes are summed with logsumexp. All classes read the same data.
+ void* core_um_new_data(void* extra, const std::vector<void*>& tapes, const std::vector<void*>& data, int64_t n_unit,
+-                       int64_t chunk, void* z_, void* logw_, void* wm_) {
++                       int64_t chunk, void* z_, void* logw_, void* wm_, void* shift_) {
+   auto* m = new Marginal();
+   m->extra = extra;
+   Tensor z = from_raw::Tensor(z_), logw = from_raw::Tensor(logw_);
+@@ -478,6 +501,7 @@
+     c.start = a;
+     c.n = n;
+     if (wm_) c.wm = from_raw::Tensor(wm_);
++    if (shift_) c.shift = from_raw::Tensor(shift_).narrow(0, a, n);
+     for (void* tape : tapes) {
+       Comp q;
+       q.one = tape;
+@@ -516,6 +540,7 @@
+           if (with_grad) res[i].push_back(grad(y, {p}, false, false)[0]);
+         } else {
+           Chunk& c = mg->chunks[i - off];
++          ChunkNodes nodes_now(c);
+           if (c.comps.size() != 1) throw std::runtime_error("unit marginal: learned centres and scales do not take latent classes");
+           const Comp& q = c.comps[0];
+           Tensor m = m0.narrow(0, c.start, c.n).clone().requires_grad_(with_grad != 0);
+@@ -605,6 +630,7 @@
+           res[i] = derive([&](const Tensor& a, const Tensor& b, int) { return tape_replay(m->extra, {a, b})[0].sum(); }, mode, p, psi, M);
+         } else {
+           Chunk& c = m->chunks[i - off];
++          ChunkNodes nodes_now(c);
+           {
+             at::AutoGradMode on(true);
+             for (Comp& q : c.comps) solve_mode(q, p, psi, c.z.size(2) == 0 ? 1e-6 : 1e-3);
+--- lumos16/src/lumos_func.cpp	2026-12-19 02:07:22.787843132 +0800
++++ lumos17/src/lumos_func.cpp	2026-12-19 02:54:59.836132548 +0800
+@@ -34,7 +34,7 @@
+ void* core_um_new(void* extra, const std::vector<std::vector<void*>>& one, const std::vector<std::vector<void*>>& all,
+                   const std::vector<void*>& nodes, const std::vector<void*>& logw);
+ void* core_um_new_data(void* extra, const std::vector<void*>& tapes, const std::vector<void*>& data, int64_t n_unit,
+-                       int64_t chunk, void* z, void* logw, void* wm);
++                       int64_t chunk, void* z, void* logw, void* wm, void* shift);
+ void core_um_free(void* h);
+ std::vector<void*> core_um_learned(void* h, void* p, void* m, void* s, int with_grad, int threads);
+ std::vector<void*> core_um_eval(void* h, int mode, void* p, void* psi, void* m, int threads);
+@@ -283,13 +283,13 @@
+   return out;
+ }
+ // one tape for all chunks, data as inputs (core_um_new_data). The tapes are protected by the result; the data tensors are held by the chunks.
+-SEXP lumos_um_new_data(SEXP extra, SEXP tape, SEXP data, SEXP n_unit, SEXP chunk, SEXP z, SEXP logw, SEXP wm) {
++SEXP lumos_um_new_data(SEXP extra, SEXP tape, SEXP data, SEXP n_unit, SEXP chunk, SEXP z, SEXP logw, SEXP wm, SEXP shift) {
+   void* h = nullptr;
+   LUMOS_BEGIN
+   std::vector<XPtrTorchTensor> k;
+   std::vector<void*> d;
+   for (R_xlen_t j = 0; j < Rf_xlength(data); ++j) d.push_back(raw(VECTOR_ELT(data, j), k));
+-  void *zr = raw(z, k), *wr = raw(logw, k), *mr = Rf_isNull(wm) ? nullptr : raw(wm, k);
++  void *zr = raw(z, k), *wr = raw(logw, k), *mr = Rf_isNull(wm) ? nullptr : raw(wm, k), *sr = Rf_isNull(shift) ? nullptr : raw(shift, k);
+   // tape: one external pointer, or a list of them (one per latent class)
+   std::vector<void*> tp;
+   if (TYPEOF(tape) == VECSXP) {
+@@ -299,7 +299,7 @@
+   }
+   if (tp.empty()) throw std::runtime_error("unit marginal: no tape");
+   h = core_um_new_data(Rf_isNull(extra) ? nullptr : R_ExternalPtrAddr(extra), tp, d,
+-                       (int64_t)Rf_asReal(n_unit), (int64_t)Rf_asReal(chunk), zr, wr, mr);
++                       (int64_t)Rf_asReal(n_unit), (int64_t)Rf_asReal(chunk), zr, wr, mr, sr);
+   LUMOS_END
+   SEXP prot = PROTECT(Rf_list2(extra, tape));
+   SEXP out = PROTECT(R_MakeExternalPtr(h, R_NilValue, prot));
+@@ -335,7 +335,7 @@
+ static const R_CallMethodDef call_methods[] = {
+     {"lumos_um_new", (DL_FUNC)&lumos_um_new, 5},
+     {"lumos_um_eval", (DL_FUNC)&lumos_um_eval, 6},
+-    {"lumos_um_new_data", (DL_FUNC)&lumos_um_new_data, 8},
++    {"lumos_um_new_data", (DL_FUNC)&lumos_um_new_data, 9},
+     {"lumos_um_learned", (DL_FUNC)&lumos_um_learned, 6},
+     {"lumos_fwad_enter", (DL_FUNC)&lumos_fwad_enter, 0},
+     {"lumos_fwad_exit", (DL_FUNC)&lumos_fwad_exit, 1},
+--- lumos16/src/lumos_stub.cpp	2026-12-19 02:07:22.787901421 +0800
++++ lumos17/src/lumos_stub.cpp	2026-12-19 02:54:32.760825310 +0800
+@@ -39,13 +39,13 @@
+ 
+ SEXP lumos_um_new(SEXP, SEXP, SEXP, SEXP, SEXP) { return lumos_unavailable(); }
+ SEXP lumos_um_eval(SEXP, SEXP, SEXP, SEXP, SEXP, SEXP) { return lumos_unavailable(); }
+-SEXP lumos_um_new_data(SEXP, SEXP, SEXP, SEXP, SEXP, SEXP, SEXP, SEXP) { return lumos_unavailable(); }
++SEXP lumos_um_new_data(SEXP, SEXP, SEXP, SEXP, SEXP, SEXP, SEXP, SEXP, SEXP) { return lumos_unavailable(); }
+ SEXP lumos_um_learned(SEXP, SEXP, SEXP, SEXP, SEXP, SEXP) { return lumos_unavailable(); }
+ 
+ static const R_CallMethodDef call_methods[] = {
+     {"lumos_um_new", (DL_FUNC)&lumos_um_new, 5},
+     {"lumos_um_eval", (DL_FUNC)&lumos_um_eval, 6},
+-    {"lumos_um_new_data", (DL_FUNC)&lumos_um_new_data, 8},
++    {"lumos_um_new_data", (DL_FUNC)&lumos_um_new_data, 9},
+     {"lumos_um_learned", (DL_FUNC)&lumos_um_learned, 6},
+     {"lumos_fwad_enter", (DL_FUNC)&lumos_fwad_enter, 0},
+     {"lumos_fwad_exit", (DL_FUNC)&lumos_fwad_exit, 1},
