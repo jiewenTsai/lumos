@@ -39,10 +39,14 @@ SEXP lumos_sobol_(SEXP, SEXP, SEXP, SEXP);       // lumos_sobol.cpp (plain C++, 
 
 SEXP lumos_um_new(SEXP, SEXP, SEXP, SEXP, SEXP) { return lumos_unavailable(); }
 SEXP lumos_um_eval(SEXP, SEXP, SEXP, SEXP, SEXP, SEXP) { return lumos_unavailable(); }
+SEXP lumos_um_new_data(SEXP, SEXP, SEXP, SEXP, SEXP, SEXP, SEXP, SEXP, SEXP, SEXP) { return lumos_unavailable(); }
+SEXP lumos_um_learned(SEXP, SEXP, SEXP, SEXP, SEXP, SEXP) { return lumos_unavailable(); }
 
 static const R_CallMethodDef call_methods[] = {
     {"lumos_um_new", (DL_FUNC)&lumos_um_new, 5},
     {"lumos_um_eval", (DL_FUNC)&lumos_um_eval, 6},
+    {"lumos_um_new_data", (DL_FUNC)&lumos_um_new_data, 10},
+    {"lumos_um_learned", (DL_FUNC)&lumos_um_learned, 6},
     {"lumos_fwad_enter", (DL_FUNC)&lumos_fwad_enter, 0},
     {"lumos_fwad_exit", (DL_FUNC)&lumos_fwad_exit, 1},
     {"lumos_fwd_grad_enabled", (DL_FUNC)&lumos_fwd_grad_enabled, 0},

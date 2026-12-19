@@ -2,9 +2,27 @@
 % Please edit documentation in R/torch_um.R
 \name{lumos_unit_marginal}
 \alias{lumos_unit_marginal}
+\alias{lumos_unit_marginal_data}
 \title{Integrate unit-level latent variables out of a log density}
 \usage{
 lumos_unit_marginal(chunks, p, psi = NULL, extra = NULL, threads = 1L, rows = TRUE)
+
+lumos_unit_marginal_data(
+  lj,
+  data,
+  nodes,
+  logw,
+  p,
+  psi = NULL,
+  chunk = 2000L,
+  extra = NULL,
+  threads = 1L,
+  rows = TRUE,
+  tol = 1e-09,
+  wm = NULL,
+  shift = NULL,
+  shift_scale = 1
+)
 }
 \arguments{
 \item{chunks}{List with one element per chunk of `n` units, each a list with
@@ -36,6 +54,24 @@ allows it when \code{psi} enters the log joint density through elementwise opera
 evaluation of each chunk compares the result with the element-by-element Hessian at fixed nodes (the same
 quantity, to 1e-8) and with the general Hessian (what holding the nodes costs, to 1e-3 of its largest element),
 and keeps the general way if either differs; with one node, or few, the second always does. \code{FALSE}: always the general way, which also follows the nodes as \code{psi} changes.}
+
+\item{lj}{For \code{lumos_unit_marginal_data()}: a function of \code{(p, psi, u, ...)} where \code{u} has shape \code{[Q, n, d]} and \code{...} are the chunked data tensors, returning \code{[n, Q]}; or a list of such functions, one per latent class.}
+
+\item{data}{List of unit-indexed data tensors whose first dimension has length \code{N}.}
+
+\item{nodes}{Node tensor of shape \code{[d, Q]} (shared across units) or \code{[N, d, Q]} (per-unit), or uniform \code{(0, 1)} Halton points \code{[d, Q]} when \code{shift} is supplied.}
+
+\item{logw}{Log quadrature/importance weights of shape \code{[Q]} or \code{[N, Q]}.}
+
+\item{chunk}{Maximum number of units per chunk.}
+
+\item{tol}{Numeric tolerance used to verify shape-independence of the recorded tape on two alternate sizes.}
+
+\item{wm}{Optional vector of length \code{M} combining \code{M} node groups (ELBO / IWAE objectives).}
+
+\item{shift}{Optional \code{[N, d]} per-unit random shift tensor in \code{(0, 1)} for lazy shifted-Halton node generation.}
+
+\item{shift_scale}{Positive scalar multiplier applied to standard-normal shifted Halton nodes (default \code{1.0}); the log proposal density weight is adjusted accordingly.}
 }
 \value{
 A function of `(mode, p, psi = NULL, M = NULL)` returning a list of tensors. `mode` is

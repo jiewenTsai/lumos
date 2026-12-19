@@ -33,7 +33,10 @@ std::vector<double> core_tape_info(void* h);
 std::vector<std::string> core_tape_ops(void* h);
 void* core_um_new(void* extra, const std::vector<std::vector<void*>>& one, const std::vector<std::vector<void*>>& all,
                   const std::vector<void*>& nodes, const std::vector<void*>& logw);
+void* core_um_new_data(void* extra, const std::vector<void*>& tapes, const std::vector<void*>& data, int64_t n_unit,
+                       int64_t chunk, void* z, void* logw, void* wm, void* shift, double shift_scale);
 void core_um_free(void* h);
+std::vector<void*> core_um_learned(void* h, void* p, void* m, void* s, int with_grad, int threads);
 std::vector<void*> core_um_eval(void* h, int mode, void* p, void* psi, void* m, int threads);
 
 // C++ exceptions become R errors after the C++ frames have unwound.
@@ -279,6 +282,43 @@ SEXP lumos_um_new(SEXP extra, SEXP one, SEXP all, SEXP nodes, SEXP logw) {
   UNPROTECT(2);
   return out;
 }
+// one tape for all chunks, data as inputs (core_um_new_data). The tapes are protected by the result; the data tensors are held by the chunks.
+SEXP lumos_um_new_data(SEXP extra, SEXP tape, SEXP data, SEXP n_unit, SEXP chunk, SEXP z, SEXP logw, SEXP wm, SEXP shift, SEXP shift_scale) {
+  void* h = nullptr;
+  LUMOS_BEGIN
+  std::vector<XPtrTorchTensor> k;
+  std::vector<void*> d;
+  for (R_xlen_t j = 0; j < Rf_xlength(data); ++j) d.push_back(raw(VECTOR_ELT(data, j), k));
+  void *zr = raw(z, k), *wr = raw(logw, k), *mr = Rf_isNull(wm) ? nullptr : raw(wm, k), *sr = Rf_isNull(shift) ? nullptr : raw(shift, k);
+  // tape: one external pointer, or a list of them (one per latent class)
+  std::vector<void*> tp;
+  if (TYPEOF(tape) == VECSXP) {
+    for (R_xlen_t j = 0; j < Rf_xlength(tape); ++j) tp.push_back(R_ExternalPtrAddr(VECTOR_ELT(tape, j)));
+  } else {
+    tp.push_back(R_ExternalPtrAddr(tape));
+  }
+  if (tp.empty()) throw std::runtime_error("unit marginal: no tape");
+  h = core_um_new_data(Rf_isNull(extra) ? nullptr : R_ExternalPtrAddr(extra), tp, d,
+                       (int64_t)Rf_asReal(n_unit), (int64_t)Rf_asReal(chunk), zr, wr, mr, sr, Rf_asReal(shift_scale));
+  LUMOS_END
+  SEXP prot = PROTECT(Rf_list2(extra, tape));
+  SEXP out = PROTECT(R_MakeExternalPtr(h, R_NilValue, prot));
+  R_RegisterCFinalizerEx(out, um_fin, TRUE);
+  UNPROTECT(2);
+  return out;
+}
+SEXP lumos_um_learned(SEXP h, SEXP p, SEXP m, SEXP s, SEXP with_grad, SEXP threads) {
+  std::vector<void*> res;
+  LUMOS_BEGIN
+  std::vector<XPtrTorchTensor> k;
+  void *pr = raw(p, k), *mr = raw(m, k), *sr = raw(s, k);
+  res = core_um_learned(R_ExternalPtrAddr(h), pr, mr, sr, Rf_asInteger(with_grad), Rf_asInteger(threads));
+  LUMOS_END
+  SEXP out = PROTECT(Rf_allocVector(VECSXP, res.size()));
+  for (size_t j = 0; j < res.size(); ++j) SET_VECTOR_ELT(out, j, XPtrTorchTensor(res[j]));
+  UNPROTECT(1);
+  return out;
+}
 SEXP lumos_um_eval(SEXP h, SEXP mode, SEXP p, SEXP psi, SEXP m, SEXP threads) {
   std::vector<void*> res;
   LUMOS_BEGIN
@@ -295,6 +335,8 @@ SEXP lumos_um_eval(SEXP h, SEXP mode, SEXP p, SEXP psi, SEXP m, SEXP threads) {
 static const R_CallMethodDef call_methods[] = {
     {"lumos_um_new", (DL_FUNC)&lumos_um_new, 5},
     {"lumos_um_eval", (DL_FUNC)&lumos_um_eval, 6},
+    {"lumos_um_new_data", (DL_FUNC)&lumos_um_new_data, 10},
+    {"lumos_um_learned", (DL_FUNC)&lumos_um_learned, 6},
     {"lumos_fwad_enter", (DL_FUNC)&lumos_fwad_enter, 0},
     {"lumos_fwad_exit", (DL_FUNC)&lumos_fwad_exit, 1},
     {"lumos_fwd_grad_enabled", (DL_FUNC)&lumos_fwd_grad_enabled, 0},

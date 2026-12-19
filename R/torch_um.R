@@ -92,10 +92,89 @@ lumos_unit_marginal <- function(chunks, p, psi = NULL, extra = NULL, threads = 1
     if (!is.null(extra)) pointer(extra, list(start(p), start(psi)), check = TRUE),
     lapply(idx, record, "one"), lapply(idx, record, "all"),
     lapply(chunks, `[[`, "nodes"), lapply(chunks, `[[`, "logw")))
-  modes <- c(f = 0L, fg = 1L, fgh = 2L, outer = 3L, cross = 4L, gp = 5L, hess = 6L)
+  modes <- c(f = 0L, fg = 1L, fgh = 2L, outer = 3L, cross = 4L, gp = 5L, hess = 6L, hess_fixed = 7L)
   function(mode, p, psi = NULL, M = NULL) {
     stopifnot(mode %in% names(modes))
     if (mode %in% c("outer", "cross") && is.null(M)) stop("lumos_unit_marginal: mode \"", mode, "\" needs `M`", call. = FALSE)
+    .Call(C_lumos_um_eval, h, modes[[mode]] + if (isTRUE(rows)) 16L else 0L, p, psi %||% none, M, as.integer(threads))
+  }
+}
+
+# One tape for every chunk, with the data as inputs (exp-advb, 2026-12-18; not exported).
+# lj: function of (p, psi, u, ...) with u of shape [Q, n, d] and ... the tensors of `data` restricted to the same n
+#   units, returning [n, Q]. It must not use the sizes of its inputs as numbers (the tape would keep them): the
+#   recording is replayed at another n and Q and compared with the eager run, and an error says so when they differ.
+# data: list of tensors whose first dimension is the unit. nodes: [d, Q]. logw: [Q]. The same nodes for every unit.
+# wm: NULL, or [M] weights of M node sets: the Q nodes are M sets of Q / M (set after set) and the objective is
+#   sum_m wm[m] logsumexp over the nodes of set m (ELBO with one node per set). The row-by-row Hessian is then not used.
+# Returns the same function of (mode, p, psi, M) as lumos_unit_marginal().
+lumos_unit_marginal_data <- function(lj, data, nodes, logw, p, psi = NULL, chunk = 2000L, extra = NULL, threads = 1L,
+                                     rows = TRUE, tol = 1e-9, wm = NULL, shift = NULL, shift_scale = 1.0) {
+  # shift: NULL, or [N, d]. Then `nodes` [d, Q] is a point set in (0, 1) that every unit moves by its own shift (modulo 1)
+  #   before it is turned into normal nodes, and `logw` [Q] is added to minus the log normal density of those nodes.
+  #   The nodes of a chunk are made when the chunk is worked on, so none is kept per unit.
+  # lj: one function, or a list of functions, one per latent class (each including the log class probability): every
+  #   class gets its own mode and nodes, and the classes are summed with logsumexp. All classes read the same data.
+  ljs <- if (is.function(lj)) list(lj) else lj
+  stopifnot(is.list(ljs), length(ljs) > 0L, all(vapply(ljs, is.function, logical(1))), is.list(data), length(data) > 0L,
+    inherits(p, "torch_tensor"))
+  old_rng <- torch::torch_get_rng_state()
+  on.exit(torch::torch_set_rng_state(old_rng), add = TRUE)
+  none <- torch::torch_zeros(0L, dtype = p$dtype, device = p$device)
+  start <- \(x) (x %||% none)$detach()$clone()$requires_grad_(TRUE)
+  n_unit <- data[[1L]]$shape[1L]
+  d <- nodes$shape[nodes$ndim - 1L]
+  inputs <- function(n, q, seed, from = 1L) {
+    torch::torch_manual_seed(seed)
+    c(list(start(p), start(psi), torch::torch_randn(c(q, n, d), dtype = p$dtype, device = p$device)$requires_grad_(TRUE)),
+      lapply(unname(data), \(t) t$narrow(1L, from, n)))
+  }
+  record <- function(lj) {
+    n1 <- min(n_unit, 6L)
+    n2 <- if (n_unit <= 4L && n_unit >= 2L) n_unit - 1L else min(n_unit, 4L)
+    n3 <- if (n_unit <= 5L && n_unit >= 2L) max(1L, n_unit - 1L) else min(n_unit, 5L)
+    tape <- lumos_tape(lj, inputs(n1, 3L, 1L), check = TRUE)
+    for (sh in list(c(n2, 5L), c(n3, 1L))) {
+      x <- inputs(sh[1L], sh[2L], 2L, from = n_unit - sh[1L] + 1L)
+      one <- function(h) {
+        y <- do.call(h, x)
+        g <- torch::autograd_grad(y$sum(), x[1:3], allow_unused = TRUE)
+        c(as.numeric(y$detach()), unlist(lapply(g, \(t) if (torch::is_undefined_tensor(t)) numeric() else as.numeric(t$detach()))))
+      }
+      a <- one(tape)
+      b <- one(lj)
+      if (length(a) != length(b) || !isTRUE(max(abs(a - b) / (1 + abs(b))) < tol)) {
+        stop("lumos_unit_marginal_data: the recording keeps the number of units or nodes it was made with (replay at ",
+          sh[1L], " units and ", sh[2L], " nodes differs from the function)", call. = FALSE)
+      }
+    }
+    # One forward pass over all the data: a function that branches on the data records only the branch of the first units.
+    torch::with_no_grad(for (a in seq(1L, n_unit, by = 5000L)) {
+      x <- inputs(min(5000L, n_unit - a + 1L), 2L, 3L, from = a)
+      b <- do.call(lj, x)
+      if (!isTRUE(as.numeric(((do.call(tape, x) - b)$abs() / (1 + b$abs()))$max()$item()) < tol)) {
+        stop("lumos_unit_marginal_data: replay differs from the function on the full data (units from ", a,
+          "): does the function branch on the data?", call. = FALSE)
+      }
+    })
+    tape
+  }
+  tapes <- lapply(ljs, record)
+  ptr <- \(f) environment(f)$tp
+  h <- torch::with_enable_grad(.Call(C_lumos_um_new_data,
+    if (!is.null(extra)) ptr(lumos_tape(extra, list(start(p), start(psi)), check = TRUE)),
+    if (length(tapes) == 1L) ptr(tapes[[1L]]) else lapply(tapes, ptr), unname(data), as.numeric(n_unit), as.numeric(chunk),
+    # nodes [d, Q] and logw [Q]: the same for every unit. nodes [N, d, Q] and logw [N, Q]: each unit its own nodes.
+    if (nodes$ndim == 3L) nodes$contiguous() else nodes$unsqueeze(1L)$contiguous(), if (logw$ndim == 2L) logw else logw$unsqueeze(1L), wm, shift, as.numeric(shift_scale)))
+  modes <- c(f = 0L, fg = 1L, fgh = 2L, outer = 3L, cross = 4L, gp = 5L, hess = 6L, hess_fixed = 7L)
+  # mode "learned": psi is not used; M is list(m, s) with each unit's centre [N, d] and scale [N, d, d] (lower triangle,
+  # log scale on the diagonal) as parameters instead of solved ones. Returns f, df/dp, df/dm, df/ds ("learned_f": f only).
+  function(mode, p, psi = NULL, M = NULL) {
+    if (mode %in% c("learned", "learned_f")) {
+      return(.Call(C_lumos_um_learned, h, p, M[[1L]], M[[2L]], as.integer(mode == "learned"), as.integer(threads)))
+    }
+    stopifnot(mode %in% names(modes))
+    if (mode %in% c("outer", "cross") && is.null(M)) stop("lumos_unit_marginal_data: mode \"", mode, "\" needs `M`", call. = FALSE)
     .Call(C_lumos_um_eval, h, modes[[mode]] + if (isTRUE(rows)) 16L else 0L, p, psi %||% none, M, as.integer(threads))
   }
 }
