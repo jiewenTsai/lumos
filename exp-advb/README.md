@@ -135,3 +135,17 @@ R 原型的數值確認之後才寫 C++。先做第 1 項的可行性檢查，�
 - 起因：6 維 IWVI 的估計值離 MLE 32 SE，在那一點算 Hessian 時整個退回一般算法，之後在 MLE 上也不再嘗試（jaba.torch 實驗記錄 TE315）
 
 在 lib49 上：lumos 既有測試通過 928、失敗 0、略過 1。jaba.torch 的 exp-advb 檢查 22 個檔 160 項全過。
+
+
+## 第十版：重尾提案縮放、極端鑑別度收斂、執行緒安全與 Batched MALA 對接（2026-12-20，副本 lumos23，library lib_advb2）
+
+`um_data_cumulative_lumos23.patch`：對 HEAD f19a662 的完整累積修改（903 行，涵蓋第一至第十版）。本版新增與修正：
+
+- `shift_scale`（`lumos_unit_marginal_data(..., shift_scale = 1.0)`、`lumos_um_new_data` 引數從 9 改為 10）：平移 Halton 轉成標準常態節點後乘上純量 `shift_scale`，並同步把權重改為對應該縮放常態的負對數密度（預設由 `exp-advb` 傳入 `1.3`，消除 4–6 維二元模式的重要性權重重尾問題，純 MADL）
+- `solve_mode()` 收斂強化：絕對梯度門檻改 `1e-6`、加入 Newton decrement `< 1e-8` 判準、線搜尋折半由 12 次提高到 30 次、最大步數 80（修補第二次審查缺陷 4：鑑別度 `a = 1500` 時 R 與 C++ 邊際值相對差由 `3.32e-2` 降至 `3.12e-10`）
+- `rows_setup()` 弱導數多數防線：僅當超過半數元素具備強導數（`n_known * 2 >= n_ok`）時才允許弱元素依位置補齊，防止全零張量誤判
+- 執行緒安全與防禦：`hess_p_rows()` 的 4 單位一次檢驗改以 `std::mutex` double-checked locking 保護，且 4 單位內建檢查建不出索引時不再永久鎖死 `pool->outer`；`core_um_new_data()` 對輸入資料與節點張量 `.detach()` 並檢查 `n_unit >= 1`、`chunk >= 1`、`shift_scale > 0`；工作執行緒加 `catch (...)`；`at::set_num_threads` 在執行緒外保存並還原
+- `R/torch_um.R`：錄製檢驗前後保存並還原全域 Torch RNG 狀態，修正 `n_unit <= 4` 形狀檢查與 NaN 防護
+- 另從 `origin/feat/batched-mala` 無衝突合入 `R/torch_mcmc.R`、`NAMESPACE` 與 `tests/testthat/test-batched-mcmc.R`，供 `exp-advb/R/mala.R` 外層抽樣呼叫
+
+在 `work20261220/lib_advb2` 上：lumos 測試（11 檔，含 `test-batched-mcmc.R`）通過 949、失敗 0、錯誤 0、略過 1。jaba.torch 的 exp-advb 回歸（24 個檔，含 `check_audit_fixes` 與 `check_mala`）172 項全過、0 項失敗（實驗記錄 TE317–TE319）。
