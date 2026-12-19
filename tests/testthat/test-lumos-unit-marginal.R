@@ -1,6 +1,6 @@
 # lumos_unit_marginal(): the caller gives the log joint density of each unit; the rest runs in C++
 
-f64 <- function(x, ...) torch::torch_tensor(x, dtype = torch::torch_float64(), ...)
+f64 <- function(x, ...) torch::torch_tensor(x, dtype = torch::torch_float64(), ...)$clone()
 num <- function(x) as.numeric(x$cpu())
 
 # y[i] ~ N(psi + u[g], 1), u ~ N(0, exp(p)): the marginal is normal, so one node at the mode is exact
@@ -206,7 +206,7 @@ test_that("modes laplace_psi and laplace_psi_f match manual R Newton single and 
     eta <- p[1L]$exp() * v$unsqueeze(3L) - psi
     (y_dat$unsqueeze(2L) * eta - torch::nnf_softplus(eta))$sum(dim = 3L) - 0.5 * v * v - 0.5 * log(2 * pi)
   }
-  extra <- function(p, psi) 0.5 * psi$pow(2)$sum() + 0.5 * p[1L]$pow(2)
+  extra <- function(p, psi) psi$pow(2)$sum() * 0.5 + p[1L]$pow(2) * 0.5
   fns <- lapply(1:4, \(i) lumos_unit_marginal_data(lj, list(y), z, lw, f64(0), psi = f64(rep(0, J)), extra = extra, chunk = 25L))
   ps <- list(f64(0.1), f64(-0.2), f64(0.35), f64(0.05))
   ss <- lapply(1:4, \(i) f64(rep(0, J)))
@@ -249,5 +249,20 @@ test_that("modes laplace_psi and laplace_psi_f match manual R Newton single and 
     expect_equal(num(rb_f[[c]][[1L]]), ref$f, tolerance = 1e-12)
     expect_equal(num(rb_f[[c]][[2L]]), ref$s, tolerance = 1e-12)
     expect_equal(num(rb_f[[c]][[3L]]), ref$H, tolerance = 1e-12)
+  }
+
+  # Mode joint_fg single & batched matches eager autograd on (p, psi, u)
+  us <- lapply(1:4, \(i) f64(matrix(rnorm(n), n, 1L)))
+  rj <- lumos_unit_marginal_batch(fns, "joint_fg", ps, ss, M_list = us, threads = 2L)
+  for (c in seq_along(fns)) {
+    pr <- ps[[c]]$detach()$clone()$requires_grad_(TRUE)
+    sr <- ss[[c]]$detach()$clone()$requires_grad_(TRUE)
+    ur <- us[[c]]$detach()$clone()$requires_grad_(TRUE)
+    lp <- lj(pr, sr, ur$unsqueeze(1L), y)$sum() - extra(pr, sr)
+    gg <- torch::autograd_grad(lp, list(pr, sr, ur))
+    expect_equal(num(rj[[c]][[1L]]), num(lp), tolerance = 1e-13)
+    expect_equal(num(rj[[c]][[2L]]), num(gg[[1L]]), tolerance = 1e-13)
+    expect_equal(num(rj[[c]][[3L]]), num(gg[[2L]]), tolerance = 1e-13)
+    expect_equal(num(rj[[c]][[4L]]), num(gg[[3L]]), tolerance = 1e-13)
   }
 })
