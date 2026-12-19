@@ -938,29 +938,6 @@ static Vec um_solve_psi_laplace(Marginal* m, bool rows, const Tensor& p, const T
   return {f_lap.detach(), (a[0] - cr[0]).detach(), s.detach(), H.detach()};
 }
 
-// Joint-space log posterior and gradient wrt (p, psi, u) in one single Q = 1 pass (no mode solve, no quadrature).
-// u_in has shape [N, d]. Returns {lp, gp, gpsi, gu}.
-static Vec um_joint_fg(Marginal* m, const Tensor& p_in, const Tensor& psi_in, const Tensor& u_in) {
-  if (!u_in.defined()) throw std::runtime_error("unit marginal: mode \"joint_fg\" needs `M` (u of shape [N, d])");
-  at::AutoGradMode on(true);
-  Tensor p = p_in.detach().clone().requires_grad_(true);
-  Tensor psi = psi_in.detach().clone().requires_grad_(true);
-  Tensor u = u_in.detach().clone().requires_grad_(true);
-  Tensor lp = at::zeros({}, p.options());
-  if (m->extra) {
-    lp = lp - tape_replay(m->extra, {p, psi})[0].sum();
-  }
-  for (Chunk& c : m->chunks) {
-    if (c.comps.size() != 1) throw std::runtime_error("unit marginal: mode \"joint_fg\" requires a single latent class");
-    const Comp& q = c.comps[0];
-    void* tp = q.one ? q.one : q.all;
-    Tensor uc = u.narrow(0, c.start, c.n).unsqueeze(0);
-    lp = lp + tape_replay(tp, in3(q, p, psi, uc))[0].sum();
-  }
-  Vec g = grad(lp, {p, psi, u}, false, false);
-  return {lp.detach(), g[0].detach(), g[1].detach(), g[2].detach()};
-}
-
 std::vector<void*> core_um_eval(void* h, int mode, void* p_, void* psi_, void* m_, int threads) {
   if (std::getenv("LUMOS_UM_CUTINFO")) {  // measurement only
     static std::atomic<int> once{0};
@@ -977,11 +954,9 @@ std::vector<void*> core_um_eval(void* h, int mode, void* p_, void* psi_, void* m
   Tensor p = from_raw::Tensor(p_).detach(), psi = from_raw::Tensor(psi_).detach(), M;
   if (m_) M = from_raw::Tensor(m_).detach();
   int base_mode = mode & 15;
-  Vec tot = (base_mode == 11)
-    ? um_joint_fg(m, p, psi, M)
-    : ((base_mode == 9 || base_mode == 10)
-      ? um_solve_psi_laplace(m, mode >= 16, p, psi, threads, base_mode == 9)
-      : um_eval_vec(m, mode, p, psi, M, threads));
+  Vec tot = (base_mode == 9 || base_mode == 10)
+    ? um_solve_psi_laplace(m, mode >= 16, p, psi, threads, base_mode == 9)
+    : um_eval_vec(m, mode, p, psi, M, threads);
   std::vector<void*> out;
   for (auto& t : tot) out.push_back(make_raw::Tensor(t.detach()));
   return out;

@@ -250,19 +250,4 @@ test_that("modes laplace_psi and laplace_psi_f match manual R Newton single and 
     expect_equal(num(rb_f[[c]][[2L]]), ref$s, tolerance = 1e-12)
     expect_equal(num(rb_f[[c]][[3L]]), ref$H, tolerance = 1e-12)
   }
-
-  # Mode joint_fg single & batched matches eager autograd on (p, psi, u)
-  us <- lapply(1:4, \(i) f64(matrix(rnorm(n), n, 1L)))
-  rj <- lumos_unit_marginal_batch(fns, "joint_fg", ps, ss, M_list = us, threads = 2L)
-  for (c in seq_along(fns)) {
-    pr <- ps[[c]]$detach()$clone()$requires_grad_(TRUE)
-    sr <- ss[[c]]$detach()$clone()$requires_grad_(TRUE)
-    ur <- us[[c]]$detach()$clone()$requires_grad_(TRUE)
-    lp <- lj(pr, sr, ur$unsqueeze(1L), y)$sum() - extra(pr, sr)
-    gg <- torch::autograd_grad(lp, list(pr, sr, ur))
-    expect_equal(num(rj[[c]][[1L]]), num(lp), tolerance = 1e-13)
-    expect_equal(num(rj[[c]][[2L]]), num(gg[[1L]]), tolerance = 1e-13)
-    expect_equal(num(rj[[c]][[3L]]), num(gg[[2L]]), tolerance = 1e-13)
-    expect_equal(num(rj[[c]][[4L]]), num(gg[[3L]]), tolerance = 1e-13)
-  }
 })
