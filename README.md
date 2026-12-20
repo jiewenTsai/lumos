@@ -16,6 +16,9 @@
   - Out-of-place `float64` parameter transforms with exact log-abs-det Jacobians: `lumos_bijector_pos()`, `lumos_bijector_unit()`, `lumos_bijector_bounds()`, `lumos_bijector_ordered()`, `lumos_bijector_simplex()`, and `lumos_bijector_pd()` (log-Cholesky positive-definite matrices).
 - **Gaussian Quadrature & Cubature Rules (`torch_quad_rules.R`)**
   - 1D Golub–Welsch Gauss–Hermite (`lumos_ghq_1d()`), tensor-product multi-D wrapper (`lumos_ghq_nd()`), and scrambled Sobol points (`lumos_sobol()`).
+- **Unit-marginal estimation (`um_*.R`, new in 0.7.0)**
+  - The estimation engines that used to live in jaba.torch (`advb_*`): `lumos_nodes()`, `lumos_um_engine()`, `lumos_optimize()`, `lumos_setup()` + `lumos_fit()`, `lumos_draws()`, `lumos_report()`, `lumos_weak()`, `lumos_profile()`, `lumos_units()` and the `lumos_callback_*()` hooks. They take a functional model (a list with `par`, `lj`, optional `prior`, `data`, `transform = list(to_natural, to_unconstrained, names, kinds)`) and do not depend on any model language. See `?lumos_fit`. Without the function transforms (`lumos_ad_available() == FALSE`) the pure-R engine is used.
+- **Density and link tables (0.6.5)**: `lumos_lpdf()`, `lumos_links()`.
 - **Archived in 0.6.4**
   - The R6 posterior objects (`lumos_laplace_normal()` and relatives, `torch_post.R`), their deprecated `jaba_*` aliases, the standalone solvers (`lumos_laplace_solve()`, `lumos_schur_solve()`, `lumos_gva_solve()`), the Stroud-7 cubature and the `lumos_linpred*()` SIMD kernels had no callers and moved to the `jaba.torch-legacy` archive (`archive_20261220/`).
 

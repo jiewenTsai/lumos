@@ -1,0 +1,912 @@
+# exp-advb 引擎原型（R torch，2026-12-18）
+#
+# 一個目標函數的家族。每個單位 i 有一個 embedding（中心 c_i、尺度矩陣 A_i），節點是 u = c_i + A_i z：
+#
+#   obj_i = Σ_m wm[m] · logsumexp_k { log p(y_i, c_i + A_i z[m, k]) + logw[m, k] } + log|A_i|
+#
+#   K（log 裡面的節點數）、M（log 外面的組數）決定它是什麼：
+#     mml      M = 1，K = Q^d 個 Gauss-Hermite 節點
+#     laplace  M = 1，K = 1，z = 0
+#     elbo     K = 1，M = Q^d 組（權重是 Gauss-Hermite 權重），或 M 組固定抽樣
+#     iwae     M 組，每組 K 個固定抽樣
+#   embedding 怎麼來：
+#     solved   c_i 是眾數，A_i = L_i^{-T}，L_i L_i^T = −Hessian。每次求值重解，對解的過程求導
+#     learned  c_i、A_i 是參數（A_i 下三角，對角取 exp），和模式參數一起最佳化
+#
+# 引擎只認一個函數 lj(par, u, dat)：par 是具名的張量 list，u 是 [n, S, d]，dat 是這 n 個單位的資料（每個張量第一維是單位），
+# 回傳 [n, S] 的 log p(y_i, u)。資料是輸入，不是常數：同一個函數給每一塊用，沒有任何東西是每塊各存一份的。
+# 單位逐塊處理，每塊算完就放掉。留住的只有資料和 [N, d] 的眾數。
+
+# clone()：torch_tensor() 可能直接用 R 物件的記憶體。R 回收那個暫存物件之後張量的值會變（2026-12-18 遇到：logw 在求值之間改變）
+# R 的 NA 不能進張量：整數的 NA 會變成一個很大的負數，之後算出有限的垃圾數字（對抗審查 C2）
+um_t <- function(x) {
+  if (!inherits(x, "torch_tensor") && anyNA(x)) stop("lumos: missing values (NA) cannot go into a tensor; fill them with any finite number and pass a mask", call. = FALSE)
+  torch_tensor(x, dtype = dt64())$clone()
+}
+
+# 標準常態的 Gauss-Hermite：Σ w f(z) ≈ E_φ[f(z)]
+um_gh <- function(q) {
+  if (q == 1L) return(list(z = 0, w = 1))
+  jac <- matrix(0, q, q)
+  off <- sqrt(seq_len(q - 1L))
+  jac[cbind(1:(q - 1L), 2:q)] <- off
+  jac[cbind(2:q, 1:(q - 1L))] <- off
+  e <- eigen(jac, symmetric = TRUE)
+  list(z = e$values, w = e$vectors[1L, ]^2)
+}
+um_grid <- function(d, q) {
+  g <- um_gh(q)
+  idx <- as.matrix(expand.grid(rep(list(seq_len(q)), d)))
+  list(z = matrix(g$z[idx], ncol = d), w = apply(matrix(g$w[idx], ncol = d), 1L, prod))
+}
+log_phi <- function(z) -0.5 * rowSums(z^2) - 0.5 * ncol(z) * log(2 * pi)
+
+# 平移的節點表在一段單位上的實際節點（r：單位的編號，或 NULL 表示全部）。z [n, M, K, d]、logw [n, M, K]
+# qnorm 用 erfinv 寫，和 lumos 副本裡的算法相同；scale > 1 放寬提議常態尺度，避免二元模式尾端權重暴衝
+um_nodes_at <- function(nodes, r = NULL) {
+  if (!isTRUE(nodes$lazy)) return(nodes)
+  sh <- if (is.null(r)) nodes$shift else nodes$shift[r, , drop = FALSE]
+  n <- sh$shape[1L]
+  u <- (nodes$base$unsqueeze(1L) + sh$unsqueeze(2L))$frac()$clamp(1e-12, 1 - 1e-12)
+  z_std <- torch_erfinv(2 * u - 1) * sqrt(2)
+  sc <- nodes$scale %||% 1
+  z <- if (sc == 1) z_std else z_std * sc
+  out <- nodes
+  out$z <- z$reshape(c(n, nodes$M, nodes$K, nodes$d))
+  out$logw <- (-log(nodes$K) + 0.5 * z_std$pow(2)$sum(dim = 3L) + 0.5 * nodes$d * log(2 * pi) +
+    if (sc == 1) 0 else nodes$d * log(sc))$reshape(c(n, nodes$M, nodes$K))
+  out$lazy <- FALSE
+  out
+}
+
+# 節點表：z [M, K, d]、logw [M, K]、wm [M]
+# per_unit = n（只給 iwae）：每個單位各自的節點，z [n, M, K, d]、logw [n, M, K]。共用節點時抽樣誤差不會隨單位數平均掉（實驗記錄 TE276）
+# kind："rnorm" 或 "halton"（Halton 序列，每個單位各自隨機平移並打亂順序）
+um_nodes_n <- function(nodes) if (isTRUE(nodes$lazy)) nodes$shift$shape[1L] else nodes$z$shape[1L]
+um_halton <- function(q, d) {
+  primes <- c(2, 3, 5, 7, 11, 13, 17, 19, 23, 29)[seq_len(d)]
+  vapply(primes, \(b) {
+    i <- seq_len(q)
+    f <- 1
+    r <- numeric(q)
+    while (any(i > 0)) {
+      f <- f / b
+      r <- r + f * (i %% b)
+      i <- i %/% b
+    }
+    r
+  }, numeric(q))
+}
+um_with_seed <- function(seed, expr) {
+  old <- if (exists(".Random.seed", envir = globalenv())) get(".Random.seed", envir = globalenv())
+  on.exit(if (is.null(old)) rm(".Random.seed", envir = globalenv()) else assign(".Random.seed", old, envir = globalenv()))
+  set.seed(seed)
+  expr
+}
+lumos_nodes <- function(d, objective = c("mml", "laplace", "elbo", "iwae"), points = 9L, K = 1L, M = 1L, seed = 1L, per_unit = NULL,
+                       kind = c("rnorm", "halton"), scale = 1) {
+  objective <- match.arg(objective)
+  kind <- match.arg(kind)
+  if (!is.null(per_unit) && objective != "iwae") stop("lumos: per-unit nodes are for objective = \"iwae\" (M sets of K sampled nodes)", call. = FALSE)
+  # 每個單位各自的 Halton 節點：只存點集 base [Q, d]（0 到 1 之間）與每個單位的平移 shift [N, d]。常態節點在每塊要用的時候才算（um_nodes_at()），
+  # 所以留住的量是 N × d，不是 N × Q × d。M 組時照序列的順序每 K 個一組
+  if (!is.null(per_unit) && kind == "halton") {
+    n <- as.integer(per_unit)
+    sh <- um_with_seed(seed, matrix(runif(n * d), n))
+    return(list(base = um_t(um_halton(M * K, d)), shift = um_t(sh), wm = um_t(rep(1 / M, M)), M = as.integer(M), K = as.integer(K), d = d,
+      objective = objective, per_unit = TRUE, lazy = TRUE, seed = seed, scale = as.numeric(scale)))
+  }
+  if (!is.null(per_unit) || (objective == "iwae" && kind == "halton")) {
+    n <- if (is.null(per_unit)) 1L else as.integer(per_unit)
+    q <- M * K
+    zz <- um_with_seed(seed, if (kind == "rnorm") {
+      array(rnorm(n * q * d), c(n, q, d))
+    } else {
+      h <- um_halton(q, d)
+      u <- array(0, c(n, q, d))
+      # 每個單位：整個序列加一個隨機平移（mod 1），再把點的順序打亂（哪些點落在同一組是隨機的）
+      ord <- t(apply(matrix(runif(n * q), n), 1L, order))
+      for (k in seq_len(d)) u[, , k] <- matrix((h[as.integer(ord), k] + rep(runif(n), q)) %% 1, n)
+      qnorm(pmin(pmax(u, 1e-12), 1 - 1e-12))
+    })
+    lw <- -log(K) + 0.5 * apply(zz^2, c(1L, 2L), sum) + 0.5 * d * log(2 * pi)
+    z <- um_t(zz)$reshape(c(n, M, K, d))
+    logw <- um_t(lw)$reshape(c(n, M, K))
+    if (is.null(per_unit)) {
+      z <- z$squeeze(1L)
+      logw <- logw$squeeze(1L)
+    }
+    return(list(z = z, logw = logw, wm = um_t(rep(1 / M, M)), M = as.integer(M), K = as.integer(K), d = d, objective = objective, per_unit = !is.null(per_unit)))
+  }
+  if (objective == "mml") {
+    g <- um_grid(d, points)
+    z <- array(g$z, c(1L, nrow(g$z), d))
+    logw <- matrix(log(g$w) - log_phi(g$z), 1L)
+    wm <- 1
+  } else if (objective == "laplace") {
+    z <- array(0, c(1L, 1L, d))
+    logw <- matrix(0.5 * d * log(2 * pi), 1L, 1L)
+    wm <- 1
+  } else if (objective == "elbo") {
+    g <- um_grid(d, points)
+    z <- array(g$z, c(nrow(g$z), 1L, d))
+    logw <- matrix(-log_phi(g$z), ncol = 1L)
+    wm <- g$w
+  } else {
+    zz <- um_with_seed(seed, matrix(rnorm(M * K * d), ncol = d))
+    z <- array(zz, c(M, K, d))
+    logw <- matrix(-log(K) - log_phi(zz), M, K)
+    wm <- rep(1 / M, M)
+  }
+  list(z = um_t(z), logw = um_t(logw), wm = um_t(wm), M = dim(z)[1L], K = dim(z)[2L], d = d, objective = objective)
+}
+
+um_grad <- function(y, x, graph = FALSE) {
+  # y 不在圖上（例如常數的 Hessian 元素）時導數是 0
+  if (!y$requires_grad) return(lapply(x, torch_zeros_like))
+  g <- autograd_grad(y, x, create_graph = graph, retain_graph = TRUE, allow_unused = TRUE)
+  Map(\(gi, xi) if (is_undefined_tensor(gi)) torch_zeros_like(xi) else gi, g, x)
+}
+
+# lj 在 S = 1 的梯度與 Hessian（對 u）
+um_gh_u <- function(lj, par, u, dat, graph) {
+  d <- u$shape[2L]
+  g <- um_grad(lj(par, u$unsqueeze(2L), dat)$sum(), list(u), graph = TRUE)[[1L]]
+  H <- torch_stack(lapply(seq_len(d), \(j) um_grad(g[, j]$sum(), list(u), graph = graph)[[1L]]), dim = 3L)
+  list(g = g, H = H)
+}
+
+# 解的 embedding：不帶圖的 Newton 到收斂，再走 k 步帶圖的 Newton（k 步後前 2^k − 1 階導數正確）
+um_solve <- function(lj, par, u0, dat, k = 2L, tol = 1e-8, max_iter = 50L, tol_g = 1e-5) {
+  par0 <- lapply(par, \(t) t$detach())
+  u <- u0$detach()
+  f_at <- \(u) with_no_grad(lj(par0, u$unsqueeze(2L), dat)$squeeze(2L))
+  gh <- \(u) with_enable_grad(um_gh_u(lj, par0, u$detach()$requires_grad_(TRUE), dat, FALSE))
+  kicks <- 0L
+  for (it in seq_len(max_iter)) {
+    s <- gh(u)
+    # 不是凹的地方：把 -H 的特徵值換成絕對值（和 lumos 的 solve_mode 同一條規則），方向一定是上升方向
+    A_neg <- -0.5 * (s$H$detach() + s$H$detach()$transpose(2L, 3L))
+    eg <- linalg_eigh(A_neg)
+    lam <- eg[[1L]]$abs()$clamp(min = 1e-8)
+    step <- torch_matmul(eg[[2L]], torch_matmul(eg[[2L]]$transpose(2L, 3L), s$g$detach()$unsqueeze(3L)) / lam$unsqueeze(3L))$squeeze(3L)
+    f0 <- f_at(u)
+    al <- torch_ones(c(u$shape[1L], 1L), dtype = dt64())
+    for (h in 1:30) {
+      ok <- (f_at(u + al * step) >= f0 - 1e-12)$unsqueeze(2L)
+      if (as.logical(ok$all()$item())) break
+      al <- torch_where(ok, al, al * 0.5)
+    }
+    # 縮了 30 次還是變差的單位不動
+    al <- torch_where(ok, al, al * 0)
+    u <- u + al * step
+    big <- as.numeric(step$abs()$max()$item())
+    dec <- as.numeric((s$g$detach() * step)$sum(dim = 2L)$abs()$max()$item())
+    if (big < tol && dec < 1e-8) {
+      # 駐點但不是極大值（對稱雙峰的鞍點）：沿最大正曲率特徵向量跳離，對齊 C++ solve_mode 的 kicks 規則
+      bad <- eg[[1L]][, 1L] <= 0
+      if (as.logical(bad$any()$item()) && kicks < 3L) {
+        v <- eg[[2L]][, , 1L]
+        idx_m <- v$abs()$argmax(dim = 2L, keepdim = TRUE)
+        v <- v * v$gather(2L, idx_m)$sign()
+        base_f <- f_at(u)
+        moved <- torch_zeros_like(bad)
+        hh <- 0.5
+        while (hh > 1e-4) {
+          tr <- u + hh * v
+          ok_k <- bad & (!moved) & (f_at(tr) > base_f)
+          u <- torch_where(ok_k$unsqueeze(2L), tr, u)
+          moved <- moved | ok_k
+          hh <- hh * 0.5
+        }
+        kicks <- kicks + 1L
+        if (as.logical(moved$any()$item())) next
+      }
+      break
+    }
+  }
+  # 結束時每個單位都要是駐點：逐單位比較 |g_i| 與自身曲率 |H_i|（避免同塊內高曲率單位掩護未收斂單位，維持不依賴塊大小）
+  s_end <- gh(u)
+  g_u <- s_end$g$detach()$abs()$max(dim = 2L)[[1L]]
+  h_u <- s_end$H$detach()$abs()$amax(dim = c(2L, 3L))
+  bad_g <- (!torch_isfinite(g_u)) | (g_u > tol_g * (1 + h_u))
+  if (as.logical(bad_g$any()$item())) {
+    g_max <- as.numeric(g_u$max()$item())
+    stop(sprintf("lumos: the mode search did not converge for some units (max |gradient| %.2e)", g_max), call. = FALSE)
+  }
+  u_hat <- u$detach()
+  u <- u_hat$clone()$requires_grad_(TRUE)
+  for (i in seq_len(k)) {
+    s <- um_gh_u(lj, par, u, dat, TRUE)
+    u <- u - linalg_solve(s$H, s$g$unsqueeze(3L))$squeeze(3L)
+  }
+  H <- um_gh_u(lj, par, u, dat, k > 0L)$H
+  ch <- linalg_cholesky_ex(-0.5 * (H + H$transpose(2L, 3L)))
+  if (as.integer((ch$info != 0L)$sum()$item()) > 0L) stop("lumos: the point found is not a maximum for some units", call. = FALSE)
+  eye <- torch_eye(u$shape[2L], dtype = dt64())$unsqueeze(1L)$expand_as(ch$L)
+  A <- linalg_solve_triangular(ch$L, eye, upper = FALSE)$transpose(2L, 3L)
+  list(c = u, A = A, logdet = -torch_diagonal(ch$L, dim1 = 2L, dim2 = 3L)$log()$sum(dim = 2L), u_hat = u_hat)
+}
+
+# 學的 embedding：m [n, d]，s [n, d, d]（下三角，對角是 log 尺度）
+um_learned <- function(m, s) {
+  dg <- torch_diagonal(s, dim1 = 2L, dim2 = 3L)
+  A <- torch_tril(s, diagonal = -1L) + torch_diag_embed(dg$exp())
+  list(c = m, A = A, logdet = dg$sum(dim = 2L))
+}
+
+# 一塊單位各自的值 [n]：Σ_m wm·logsumexp_k{...} + log|A|
+um_unit <- function(lj, par, emb, dat, nodes) {
+  n <- emb$c$shape[1L]
+  if (isTRUE(nodes$per_unit)) {
+    u <- emb$c$unsqueeze(2L) + torch_einsum("nsj,nkj->nsk", list(nodes$z$reshape(c(n, nodes$M * nodes$K, nodes$d)), emb$A))
+    v <- lj(par, u, dat)$reshape(c(n, nodes$M, nodes$K)) + nodes$logw
+  } else {
+    z <- nodes$z$reshape(c(nodes$M * nodes$K, nodes$d))
+    u <- emb$c$unsqueeze(2L) + torch_einsum("sj,nkj->nsk", list(z, emb$A))
+    v <- lj(par, u, dat)$reshape(c(n, nodes$M, nodes$K)) + nodes$logw$unsqueeze(1L)
+  }
+  (torch_logsumexp(v, dim = 3L) * nodes$wm$unsqueeze(1L))$sum(dim = 2L) + emb$logdet
+}
+
+# 學的 embedding 沒有上界的組合（對抗審查 C4）：log 裡面有多個節點而組數少；或組數不超過維度（含 Laplace），
+# 這時有方向可以把尺度無限放大
+um_guard_learned <- function(nodes, allow_unbounded = FALSE) {
+  if (allow_unbounded) return(invisible())
+  if (nodes$M <= nodes$d) {
+    stop("lumos: with learned scales the objective has no upper bound unless there are more node sets than dimensions (M ",
+      nodes$M, ", d ", nodes$d, "); use embed = \"solved\" or more sets", call. = FALSE)
+  }
+  if (nodes$K > 1L && nodes$M < 30L) {
+    stop("lumos: with learned scales and several nodes inside the log, the objective has no upper bound unless many ",
+      "sets are averaged (M >= 30); use embed = \"solved\" or objective = \"elbo\"", call. = FALSE)
+  }
+}
+# 資料不能有 NA、NaN、Inf：遺漏值要用遮罩（對抗審查 C2：NaN 會算出有限的垃圾數字而不報錯）
+# 塊的大小要是正整數：小數會讓各塊重疊或漏掉單位而不報錯（第二次審查，缺陷 1）
+um_chunk_size <- function(chunk) {
+  if (length(chunk) != 1L || !is.finite(chunk) || chunk < 1 || chunk != round(chunk)) stop("lumos: chunk must be one positive whole number", call. = FALSE)
+  as.integer(chunk)
+}
+um_check_data <- function(data, n_unit = NULL) {
+  # 每個張量的第一維都是單位：列數不同時會靜靜只算前面的單位（第二次審查，缺陷 2）
+  rows <- vapply(data, \(t) t$shape[1L], 0)
+  if (length(unique(c(rows, n_unit))) > 1L) stop("lumos: every data tensor needs one row per unit; got ", paste(sprintf("%s: %d", names(data), rows), collapse = ", "),
+    if (!is.null(n_unit)) sprintf(" (n_unit %d)", n_unit), call. = FALSE)
+  for (nm in names(data)) {
+    t <- data[[nm]]
+    # R 的整數 NA 進到整數張量是一個很大的負數（第二次審查，缺陷 6）
+    if (!t$is_floating_point() && t$dtype != torch_bool() && t$numel() > 0L && !isTRUE(as.numeric(t$to(dtype = dt64())$min()$item()) > -2147483648)) {
+      stop("lumos: data `", nm, "` has missing values (an integer NA); fill them with any whole number and pass a mask", call. = FALSE)
+    }
+    if (t$is_floating_point() && !as.logical(torch_isfinite(t)$all()$item())) {
+      stop("lumos: data `", nm, "` has missing or non-finite values; fill them with any finite number and pass a mask", call. = FALSE)
+    }
+  }
+}
+# 取一塊單位（用 narrow：只剩一個單位時不會丟掉維度，對抗審查 M1）
+take <- function(t, r) t$narrow(1L, r[1L], length(r))
+
+# 引擎：data 是張量的 list（第一維是單位），prior(par) 是不屬於單位的項（回傳要加到目標上的純量，例如負的對數先驗）
+# lj 也可以是函數的 list，一個潛在類別一個（各自含類別機率的對數）：每個類別各自解眾數、各自放節點，
+# 單位的值是各類別的 logsumexp（混合）。只給解的 embedding
+um_engine <- function(lj, data, n_unit, d, nodes, embed = c("solved", "learned"), chunk = 1000L, prior = NULL,
+                        allow_unbounded = FALSE) {
+  embed <- match.arg(embed)
+  if (embed == "learned") um_guard_learned(nodes, allow_unbounded)
+  chunk <- um_chunk_size(chunk)
+  um_check_data(data, n_unit)
+  ljs <- if (is.function(lj)) list(lj) else lj
+  nc <- length(ljs)
+  lj <- ljs[[1L]]
+  # 學的 embedding 配潛在類別：每個單位每個類別各有一組中心與尺度。m 是 [N, nc × d]，s 是 [N, nc × d, d]（一個類別接一個類別）
+  # 每個類別各自的 ELBO，再對類別 logsumexp。它仍然是邊際對數概似的下界
+  learned_unit <- function(p, m, s, dat, nodes) {
+    if (nc == 1L) return(um_unit(lj, p, um_learned(m, s), dat, nodes))
+    torch_stack(lapply(seq_len(nc), \(i) um_unit(ljs[[i]], p, um_learned(m$narrow(2L, (i - 1L) * d + 1L, d), s$narrow(2L, (i - 1L) * d + 1L, d)), dat, nodes)),
+      dim = 2L)$logsumexp(2L)
+  }
+  # 每個單位各自的節點：每塊取自己的那一段
+  nodes_all <- nodes
+  nd_of <- function(r) {
+    if (!isTRUE(nodes_all$per_unit)) return(nodes_all)
+    if (isTRUE(nodes_all$lazy)) return(um_nodes_at(nodes_all, r))
+    out <- nodes_all
+    out$z <- take(nodes_all$z, r)
+    out$logw <- take(nodes_all$logw, r)
+    out
+  }
+  if (isTRUE(nodes$per_unit) && um_nodes_n(nodes) != n_unit) stop("lumos: per-unit nodes were made for ", um_nodes_n(nodes), " units, the data have ", n_unit, call. = FALSE)
+  st <- new.env(parent = emptyenv())
+  st$u <- torch_zeros(c(n_unit, d), dtype = dt64())
+  # 第 2 個類別起的眾數（第 1 個類別的在 st$u）
+  st$uc <- lapply(seq_len(nc - 1L), \(i) torch_zeros(c(n_unit, d), dtype = dt64()))
+  # 解的：一塊單位的目標（帶圖）。有類別時每個類別各解一次，再對類別 logsumexp。回傳 list(y, e)，e 是第 1 個類別的 embedding
+  solved <- function(p, r, dat, k) {
+    nodes <- nd_of(r)
+    e <- um_solve(lj, p, take(st$u, r), dat, k = k)
+    st$u[r, ] <- e$u_hat
+    if (nc == 1L) {
+      v <- um_unit(lj, p, e, dat, nodes)
+      return(list(y = -v$sum(), e = e, v = v))
+    }
+    vals <- list(um_unit(lj, p, e, dat, nodes))
+    for (i in seq_len(nc - 1L)) {
+      ei <- um_solve(ljs[[i + 1L]], p, take(st$uc[[i]], r), dat, k = k)
+      st$uc[[i]][r, ] <- ei$u_hat
+      vals[[i + 1L]] <- um_unit(ljs[[i + 1L]], p, ei, dat, nodes)
+    }
+    v <- torch_stack(vals, dim = 2L)$logsumexp(2L)
+    list(y = -v$sum(), e = e, v = v)
+  }
+  # 每個單位對目標的貢獻（負的對數值，長度 N，不含先驗）。給三明治標準誤用
+  unit_values <- function(par) {
+    if (embed != "solved") stop("lumos: unit_values() is for solved embeddings", call. = FALSE)
+    p <- lapply(par, \(t) t$detach())
+    out <- numeric(n_unit)
+    for (a in starts) {
+      tidy(a)
+      out[rows(a)] <- -as.numeric(with_enable_grad(solved(p, rows(a), slice(a), 0L))$v$detach())
+    }
+    out
+  }
+  starts <- seq(1L, n_unit, by = chunk)
+  slice <- function(a) lapply(data, \(t) t$narrow(1L, a, min(chunk, n_unit - a + 1L)))
+  rows <- function(a) a:min(n_unit, a + chunk - 1L)
+  req <- function(par) lapply(par, \(t) t$detach()$requires_grad_(TRUE))
+  # R 不知道 torch 張量佔多少記憶體，不會主動回收。每 gc_every 塊叫一次 gc()（環境變數 ADVB_GC_EVERY，預設 10，0 是不叫。實驗記錄 TE256）
+  gc_every <- as.integer(Sys.getenv("ADVB_GC_EVERY", "10"))
+  tidy <- function(a) if (gc_every > 0L && ((a - 1L) %/% chunk) %% gc_every == 0L) gc(FALSE)
+  # emb：learned 時是 list(m, s)
+  eval <- function(par, emb = NULL, grad = TRUE) {
+    f <- 0
+    g_par <- lapply(par, \(t) torch_zeros_like(t))
+    g_emb <- if (grad && embed == "learned") lapply(emb, \(t) torch_zeros_like(t))
+    for (a in starts) {
+      tidy(a)
+      dat <- slice(a)
+      r <- rows(a)
+      p <- if (grad) req(par) else lapply(par, \(t) t$detach())
+      if (embed == "solved") {
+        y <- with_enable_grad(solved(p, r, dat, if (grad) 2L else 0L))$y
+        if (grad) g_par <- Map(`+`, g_par, lapply(um_grad(y, unname(p)), \(t) t$detach()))
+      } else {
+        m <- take(emb$m, r)$detach()$requires_grad_(grad)
+        s <- take(emb$s, r)$detach()$requires_grad_(grad)
+        y <- if (grad) with_enable_grad(-learned_unit(p, m, s, dat, nd_of(r))$sum()) else
+          with_no_grad(-learned_unit(p, m, s, dat, nd_of(r))$sum())
+        if (grad) {
+          gg <- um_grad(y, c(unname(p), list(m, s)))
+          k <- length(p)
+          g_par <- Map(`+`, g_par, lapply(gg[seq_len(k)], \(t) t$detach()))
+          g_emb$m[r, ] <- gg[[k + 1L]]$detach()
+          g_emb$s[r, , ] <- gg[[k + 2L]]$detach()
+        }
+      }
+      f <- f + as.numeric(y$item())
+      y <- NULL
+    }
+    if (!is.null(prior)) {
+      p <- if (grad) req(par) else par
+      y <- with_enable_grad(prior(p))
+      f <- f + as.numeric(y$item())
+      if (grad) g_par <- Map(`+`, g_par, lapply(um_grad(y, unname(p)), \(t) t$detach()))
+    }
+    names(g_par) <- names(par)
+    list(f = f, g_par = if (grad) g_par, g_emb = g_emb)
+  }
+  # 目標對參數的二階導數（觀察訊息矩陣），逐塊用自動微分算，不用有限差分。只給解的 embedding
+  # 每塊：梯度帶圖，再對梯度的每個元素各做一次反向。兩步帶圖的 Newton 讓二階導數正確
+  # 列與行的順序和 lumos_pack() 相同
+  hess <- function(par) {
+    if (embed != "solved") stop("lumos: hess() is for solved embeddings", call. = FALSE)
+    np <- sum(vapply(par, \(t) t$numel(), 0))
+    H <- torch_zeros(c(np, np), dtype = dt64())
+    flat <- function(g) torch_cat(lapply(g, \(t) t$reshape(-1L)))
+    add <- function(y, p) {
+      g <- flat(um_grad(y, unname(p), graph = TRUE))
+      for (i in seq_len(np)) H[i, ] <- H[i, ] + flat(um_grad(g[i], unname(p)))$detach()
+    }
+    for (a in starts) {
+      tidy(a)
+      dat <- slice(a)
+      p <- req(par)
+      with_enable_grad(add(solved(p, rows(a), dat, 2L)$y, p))
+    }
+    if (!is.null(prior)) {
+      p <- req(par)
+      with_enable_grad(add(prior(p), p))
+    }
+    0.5 * (H + H$t())
+  }
+  # 學的 embedding 的共變數（線性反應）：把每個單位的中心與尺度消掉之後的 Hessian 的反矩陣
+  #   H = H_θθ − Σ_i H_θe,i H_ee,i⁻¹ H_eθ,i，e_i 是單位 i 的中心與尺度（單位之間互不相干，所以逐塊、逐單位消）
+  # 全部用自動微分。s 的上三角不進目標，那幾個方向的 Hessian 是 0，用 pinv 消掉
+  # 這是「embedding 跟著參數重新最佳化」的目標的曲率。目標是 ELBO 時它不是邊際概似的訊息矩陣
+  lr_hess <- function(par, emb) {
+    if (embed != "learned") stop("lumos: lr_hess() is for learned embeddings", call. = FALSE)
+    np <- sum(vapply(par, \(t) t$numel(), 0))
+    H <- torch_zeros(c(np, np), dtype = dt64())
+    flat <- function(g) torch_cat(lapply(g, \(t) t$reshape(-1L)))
+    for (a in starts) {
+      tidy(a)
+      dat <- slice(a)
+      r <- rows(a)
+      n <- length(r)
+      p <- req(par)
+      m <- take(emb$m, r)$detach()$requires_grad_(TRUE)
+      s <- take(emb$s, r)$detach()$requires_grad_(TRUE)
+      with_enable_grad({
+        y <- -learned_unit(p, m, s, dat, nd_of(r))$sum()
+        gg <- um_grad(y, c(unname(p), list(m, s)), graph = TRUE)
+        k <- length(p)
+        g_th <- flat(gg[seq_len(k)])
+        g_e <- torch_cat(list(gg[[k + 1L]]$reshape(c(n, -1L)), gg[[k + 2L]]$reshape(c(n, -1L))), dim = 2L)
+        q <- g_e$shape[2L]
+        Hte <- torch_zeros(c(np, n, q), dtype = dt64())
+        for (i in seq_len(np)) {
+          h <- um_grad(g_th[i], c(unname(p), list(m, s)), graph = TRUE)
+          H[i, ] <- H[i, ] + flat(h[seq_len(k)])$detach()
+          Hte[i, , ] <- torch_cat(list(h[[k + 1L]]$reshape(c(n, -1L)), h[[k + 2L]]$reshape(c(n, -1L))), dim = 2L)$detach()
+        }
+        Hee <- torch_zeros(c(n, q, q), dtype = dt64())
+        for (j in seq_len(q)) {
+          h <- um_grad(g_e[, j]$sum(), list(m, s), graph = TRUE)
+          Hee[, j, ] <- torch_cat(list(h[[1L]]$reshape(c(n, -1L)), h[[2L]]$reshape(c(n, -1L))), dim = 2L)$detach()
+        }
+      })
+      B <- Hte$permute(c(2L, 3L, 1L))
+      Hs <- 0.5 * (Hee + Hee$transpose(2L, 3L))
+      # 只取有效變分參數子空間（中心 m 與 s 的下三角）檢驗正定性，避免未收斂單位的負特徵值反方向放大資訊矩陣
+      ev_e <- linalg_eigvalsh(Hs)
+      if (as.logical((ev_e$min()$item() < -1e-6 * max(1, as.numeric(ev_e$abs()$max()$item()))))) {
+        stop("lumos: unit variational Hessian is not positive semidefinite (learned embeddings may not have converged)", call. = FALSE)
+      }
+      H <- H - torch_matmul(B$transpose(2L, 3L), torch_matmul(linalg_pinv(Hs, hermitian = TRUE), B))$sum(dim = 1L)
+    }
+    if (!is.null(prior)) {
+      p <- req(par)
+      with_enable_grad({
+        g <- flat(um_grad(prior(p), unname(p), graph = TRUE))
+        for (i in seq_len(np)) H[i, ] <- H[i, ] + flat(um_grad(g[i], unname(p), graph = TRUE))$detach()
+      })
+    }
+    0.5 * (H + H$t())
+  }
+  # 通用的逐塊走訪：每塊建好帶圖的目標 y（兩步帶圖 Newton，前三階導數正確），呼叫 fun(y, p)
+  # fun 回傳張量的 list，各塊相加。先驗項也會走一次（cx 是 NULL）。給 ψ 層用
+  pass <- function(par, fun) {
+    if (embed != "solved") stop("lumos: pass() is for solved embeddings", call. = FALSE)
+    acc <- NULL
+    add <- function(r) acc <<- if (is.null(acc)) r else Map(`+`, acc, r)
+    for (a in starts) {
+      tidy(a)
+      dat <- slice(a)
+      p <- req(par)
+      sv <- with_enable_grad(solved(p, rows(a), dat, 2L))
+      e <- sv$e
+      # cx：這一塊的節點（帶圖，跟著參數移動）、節點的對數權重、以及在任意節點上算 lj 的函數。給固定節點的算法用
+      # 有類別時不給（cx 是 NULL），ψ 層就走逐元素的 Hessian
+      cx <- if (nc == 1L && !isTRUE(nodes$per_unit)) list(dat = dat, e = e, ell = function(pp, x) lj(pp, x, dat),
+        x = function() e$c$unsqueeze(2L) + torch_einsum("sj,nkj->nsk", list(nodes$z$reshape(c(nodes$M * nodes$K, nodes$d)), e$A)),
+        lw = nodes$logw$reshape(-1L))
+      add(lapply(with_enable_grad(fun(sv$y, p, cx)), \(t) t$detach()))
+    }
+    if (!is.null(prior)) {
+      p <- req(par)
+      add(lapply(with_enable_grad(fun(prior(p), p, NULL)), \(t) t$detach()))
+    }
+    acc
+  }
+  list(eval = eval, hess = hess, lr_hess = lr_hess, pass = pass, unit_values = unit_values, state = st, embed = embed, nodes = nodes, n_unit = n_unit, d = d, objective = nodes$objective, n_class = nc)
+}
+
+# 把具名張量 list 和向量互轉，給 optim() 用
+# reshape(-1)：照 torch 的列優先順序攤平，和 lumos_unpack() 的 reshape 一致（as.numeric() 對矩陣是行優先）
+lumos_pack <- function(lst) unlist(lapply(lst, \(t) as.numeric(t$detach()$reshape(-1L)$cpu())), use.names = FALSE)
+lumos_unpack <- function(x, like) {
+  out <- list()
+  at <- 0L
+  for (nm in names(like)) {
+    n <- like[[nm]]$numel()
+    out[[nm]] <- um_t(x[at + seq_len(n)])$reshape(like[[nm]]$shape)
+    at <- at + n
+  }
+  out
+}
+# on_eval(f, n_eval)：每次求值之後呼叫，給流程層的 callback 用；支援參數下界 lower 與上界 upper
+um_optim <- function(eng, par, emb = NULL, maxit = 500L, on_eval = NULL, lower = -Inf, upper = Inf) {
+  like <- c(par, if (eng$embed == "learned") emb)
+  k <- length(par)
+  last <- new.env()
+  both <- function(x) {
+    if (!identical(x, last$x)) {
+      al <- lumos_unpack(x, like)
+      # 試探步出錯或不是有限值：大懲罰值、零梯度，讓 L-BFGS-B 縮步長（同 um_optim_cpp()）
+      r <- tryCatch(eng$eval(al[seq_len(k)], if (eng$embed == "learned") al[-seq_len(k)], grad = TRUE), error = \(e) NULL)
+      g <- if (!is.null(r)) lumos_pack(c(r$g_par, r$g_emb))
+      if (is.null(r) || !is.finite(r$f) || length(g) != length(x) || any(!is.finite(g))) {
+        last$x <- x
+        last$f <- um_penalty
+        last$g <- numeric(length(x))
+        return(last)
+      }
+      last$x <- x
+      last$f <- r$f
+      last$g <- g
+      last$n <- (if (is.null(last$n)) 0L else last$n) + 1L
+      if (!is.null(on_eval)) on_eval(r$f, last$n)
+    }
+    last
+  }
+  x0 <- lumos_pack(like)
+  np <- length(lumos_pack(par))
+  ne <- length(x0) - np
+  lo_p <- if (is.null(lower) || length(lower) == 0L) rep(-Inf, np) else rep_len(as.numeric(lower), np)
+  hi_p <- if (is.null(upper) || length(upper) == 0L) rep(Inf, np) else rep_len(as.numeric(upper), np)
+  lo <- c(lo_p, rep(-Inf, ne))
+  hi <- c(hi_p, rep(Inf, ne))
+  x0 <- pmin(pmax(x0, lo), hi)
+  o <- optim(x0, \(x) both(x)$f, \(x) both(x)$g, method = "L-BFGS-B", lower = lo, upper = hi, control = list(maxit = maxit, factr = 1e5))
+  if (identical(both(o$par)$f, um_penalty)) {
+    stop("lumos: the outer optimizer ended at a point where the objective cannot be evaluated", call. = FALSE)
+  }
+  al <- lumos_unpack(o$par, like)
+  list(par = al[seq_len(k)], emb = if (eng$embed == "learned") al[-seq_len(k)], value = o$value, convergence = o$convergence,
+    counts = o$counts)
+}
+
+# 三明治標準誤：V = H⁻¹ B H⁻¹，B = Σ_i g_i g_iᵀ，g_i 是單位 i 的貢獻對參數的梯度。目標不是邊際概似（Laplace、ELBO、IWAE）時用它（對抗審查 M5）
+# g_i 用每個單位的值做中央差分：2 × (參數個數) 次不帶梯度的求值，不需要每個單位各做一次反向
+# eng 要有 unit_values(par)（R 引擎）。H 是目標的 Hessian（含先驗），矩陣。回傳的 g_sum 是 Σ_i g_i，可以和引擎的梯度對照
+um_sandwich <- function(eng, par, H, h = 1e-4) {
+  if (!is.function(eng$unit_values)) stop("lumos: the sandwich needs an engine with unit_values() (the R engine)", call. = FALSE)
+  x <- lumos_pack(par)
+  G <- vapply(seq_along(x), \(i) {
+    hi <- h * (1 + abs(x[i]))
+    (eng$unit_values(lumos_unpack(replace(x, i, x[i] + hi), par)) - eng$unit_values(lumos_unpack(replace(x, i, x[i] - hi), par))) / (2 * hi)
+  }, numeric(length(eng$unit_values(par))))
+  B <- crossprod(G)
+  Hi <- solve(as.matrix(H))
+  V <- Hi %*% B %*% Hi
+  list(vcov = V, se = sqrt(diag(V)), B = B, g_sum = colSums(G), se_naive = sqrt(diag(Hi)))
+}
+
+
+# d = 0 引擎（無 integrate() 層）：涵蓋純外層 MLE/MAP、純 laplace()（透過 pass() 接 um_psi），
+# 以及純離散潛在類別 enumerate()（lj 為類別函數 list，各回傳 [n_unit, 1]）。
+um_engine_d0 <- function(lj = NULL, data = list(), prior = NULL, n_unit = 0L) {
+  ljs <- if (is.null(lj)) NULL else if (is.function(lj)) list(lj) else lj
+  has_cls <- !is.null(ljs) && length(ljs) > 0L
+  if (has_cls) {
+    um_check_data(data, n_unit)
+    if (is.null(n_unit) || n_unit < 1L) n_unit <- data[[1L]]$shape[1L]
+  }
+  zero_u <- if (has_cls) torch_zeros(c(as.integer(n_unit), 1L, 1L), dtype = dt64()) else NULL
+
+  eval_t <- function(p) {
+    val <- if (has_cls) {
+      if (length(ljs) == 1L) {
+        ljs[[1L]](p, zero_u, data)$squeeze(2L)$sum()$neg()
+      } else {
+        cls <- torch_stack(lapply(ljs, \(f) f(p, zero_u, data)$squeeze(2L)), dim = 2L)
+        torch_logsumexp(cls, dim = 2L)$sum()$neg()
+      }
+    } else {
+      torch_zeros(1L, dtype = dt64())$squeeze(1L)
+    }
+    if (!is.null(prior)) val <- val + prior(p)
+    val$reshape(integer(0))
+  }
+
+  pass <- function(par, fn) {
+    p <- lapply(par, \(t) t$detach()$clone()$requires_grad_(TRUE))
+    y <- with_enable_grad(eval_t(p))
+    with_enable_grad(fn(y, p, NULL))
+  }
+
+  eval <- function(par, emb = NULL, grad = TRUE) {
+    if (!grad) {
+      f <- with_no_grad(as.numeric(eval_t(par)$item()))
+      return(list(f = f, g_par = NULL, g_emb = NULL))
+    }
+    p <- lapply(par, \(t) t$detach()$clone()$requires_grad_(TRUE))
+    y <- with_enable_grad(eval_t(p))
+    gp <- um_grad(y, unname(p))
+    list(f = as.numeric(y$detach()$item()), g_par = stats::setNames(gp, names(par)), g_emb = NULL)
+  }
+
+  hess <- function(par, of = names(par)) {
+    p_of <- par[of]
+    x0 <- torch_cat(lapply(unname(p_of), \(t) t$detach()$reshape(-1L)))
+    if (x0$numel() == 0L) return(torch_zeros(c(0L, 0L), dtype = dt64()))
+    if (requireNamespace("lumos", quietly = TRUE) && isTRUE(lumos_ad_available())) {
+      f_of <- function(x) {
+        cur <- lapply(par, \(t) t$detach())
+        at <- 0L
+        for (nm in of) {
+          k <- cur[[nm]]$numel()
+          cur[[nm]] <- x$narrow(1L, at + 1L, k)$reshape(cur[[nm]]$shape)
+          at <- at + k
+        }
+        eval_t(cur)
+      }
+      H <- tryCatch(lumos_hessian(f_of)(x0), error = \(e) NULL)
+      if (!is.null(H)) return(0.5 * (H + H$t()))
+    }
+    p <- lapply(par, \(t) t$detach()$clone()$requires_grad_(TRUE))
+    y <- with_enable_grad(eval_t(p))
+    of_p <- unname(p[of])
+    g <- torch_cat(lapply(um_grad(y, of_p, graph = TRUE), \(t) t$reshape(-1L)))
+    np <- g$numel()
+    H <- torch_zeros(c(np, np), dtype = dt64())
+    for (i in seq_len(np)) {
+      gi <- um_grad(g[i], of_p)
+      H[i, ] <- torch_cat(lapply(gi, \(t) t$reshape(-1L)))
+    }
+    0.5 * (H + H$t())
+  }
+
+  # 延遲錄製 (th, psi) -> scalar 的 lumos_tape：供高維 d = 0 + psi 的二階與三階導數在 C++ 一次完成
+  tape_cache <- new.env(parent = emptyenv())
+  get_tape <- function(par, th_nm, psi_nm) {
+    if (!requireNamespace("lumos", quietly = TRUE) || !isTRUE(lumos_ad_available())) return(NULL)
+    key <- paste(c(th_nm, "|", psi_nm), collapse = ",")
+    if (exists(key, envir = tape_cache, inherits = FALSE)) return(get(key, envir = tape_cache, inherits = FALSE))
+    th0 <- if (length(th_nm)) torch_cat(lapply(unname(par[th_nm]), \(t) t$detach()$reshape(-1L))) else torch_zeros(0L, dtype = dt64())
+    ps0 <- if (length(psi_nm)) torch_cat(lapply(unname(par[psi_nm]), \(t) t$detach()$reshape(-1L))) else torch_zeros(0L, dtype = dt64())
+    like_par <- lapply(par, \(t) t$detach())
+    f_tp <- function(th_v, ps_v) {
+      cur <- like_par
+      at <- 0L
+      for (nm in th_nm) {
+        k <- cur[[nm]]$numel()
+        cur[[nm]] <- th_v$narrow(1L, at + 1L, k)$reshape(cur[[nm]]$shape)
+        at <- at + k
+      }
+      at <- 0L
+      for (nm in psi_nm) {
+        k <- cur[[nm]]$numel()
+        cur[[nm]] <- ps_v$narrow(1L, at + 1L, k)$reshape(cur[[nm]]$shape)
+        at <- at + k
+      }
+      eval_t(cur)
+    }
+    tp <- tryCatch(
+      lumos_tape(f_tp, list(th0$clone()$requires_grad_(TRUE), ps0$clone()$requires_grad_(TRUE)), check = TRUE),
+      error = \(e) NULL
+    )
+    assign(key, tp, envir = tape_cache)
+    tp
+  }
+
+  fgh_psi <- function(par, psi_nm) {
+    th_nm <- setdiff(names(par), psi_nm)
+    tp <- get_tape(par, th_nm, psi_nm)
+    if (!is.null(tp)) {
+      th_v <- if (length(th_nm)) torch_cat(lapply(unname(par[th_nm]), \(t) t$detach()$reshape(-1L))) else torch_zeros(0L, dtype = dt64())
+      ps_v <- torch_cat(lapply(unname(par[psi_nm]), \(t) t$detach()$reshape(-1L)))
+      ps_r <- ps_v$clone()$requires_grad_(TRUE)
+      y <- with_enable_grad(tp(th_v, ps_r))
+      g <- um_grad(y, list(ps_r))[[1L]]
+      H <- lumos_hessian(\(z) tp(th_v, z))(ps_v)
+      return(list(f = y$detach(), g = g$detach(), H = (0.5 * (H + H$t()))$detach()))
+    }
+    p <- lapply(par, \(t) t$detach()$clone()$requires_grad_(TRUE))
+    y <- with_enable_grad(eval_t(p))
+    g <- torch_cat(lapply(um_grad(y, unname(p[psi_nm])), \(t) t$reshape(-1L)))
+    H <- hess(par, of = psi_nm)
+    list(f = y$detach(), g = g$detach(), H = H$detach())
+  }
+
+  laplace_grad <- function(par, psi_nm, W) {
+    th_nm <- setdiff(names(par), psi_nm)
+    if (length(th_nm) == 0L) return(numeric(0))
+    tp <- get_tape(par, th_nm, psi_nm)
+    if (is.null(tp)) return(NULL)
+    th_v <- torch_cat(lapply(unname(par[th_nm]), \(t) t$detach()$reshape(-1L)))
+    ps_v <- torch_cat(lapply(unname(par[psi_nm]), \(t) t$detach()$reshape(-1L)))
+    Wd <- W$detach()
+    th_r <- th_v$clone()$requires_grad_(TRUE)
+    ps_r <- ps_v$clone()$requires_grad_(TRUE)
+    H_g <- with_enable_grad(lumos_hessian(\(z) tp(th_r, z))(ps_r))
+    if (!isTRUE(H_g$requires_grad)) return(NULL)
+    y_g <- with_enable_grad(tp(th_r, ps_r))
+    half_tr <- 0.5 * (Wd * H_g)$sum()
+    a_th <- um_grad(y_g + half_tr, list(th_r))[[1L]]
+    a_ps <- um_grad(half_tr, list(ps_r))[[1L]]
+    v <- torch_matmul(Wd, a_ps$detach())
+    th_r2 <- th_v$clone()$requires_grad_(TRUE)
+    ps_r2 <- ps_v$clone()$requires_grad_(TRUE)
+    gp <- with_enable_grad(um_grad(tp(th_r2, ps_r2), list(ps_r2), graph = TRUE)[[1L]])
+    b_th <- um_grad((gp * v)$sum(), list(th_r2))[[1L]]
+    as.numeric((a_th - b_th)$cpu())
+  }
+
+  list(eval = eval, eval_t = eval_t, pass = pass, hess = hess, fgh_psi = fgh_psi, laplace_grad = laplace_grad,
+       d = 0L, n_unit = as.integer(n_unit), embed = "solved", objective = "mml",
+       nodes = list(M = 1L, K = 1L, d = 0L), backend = "r")
+}
+
+# exp-advb：整個迴圈在 lumos 的 C++ 裡跑（2026-12-18）。一份重播步驟、資料當輸入、多執行緒、ψ 層逐列
+# 需要 lumos 的副本（lumos_unit_marginal_data()，還沒進 repo）。只支援解的 embedding。多組節點時不用逐列算法
+# 回傳的物件和 R 版的用法相同：eval(par)、se(par)，有 ψ 時是 Laplace 過的目標
+# embed = "learned"：每個單位的中心與尺度是參數，回傳的 eval(par, emb, grad) 和 R 引擎學的版本相同，可以交給 um_optim()
+lumos_um_engine <- function(lj, data, d, nodes, par, psi = character(), chunk = 2000L, prior = NULL, threads = 1L, rows = TRUE,
+                            embed = c("solved", "learned"), allow_unbounded = FALSE) {
+  embed <- match.arg(embed)
+  if (embed == "learned") {
+    if (length(psi)) stop("lumos: the psi layer needs solved embeddings", call. = FALSE)
+    um_guard_learned(nodes, allow_unbounded)
+  }
+  chunk <- um_chunk_size(chunk)
+  um_check_data(data)
+  um <- lumos_unit_marginal_data
+  # 多組節點（ELBO、IWAE）：節點排成一組接一組，C++ 端先在組內 logsumexp，再用 wm 加權。需要有 wm 引數的 lumos 副本
+  several <- nodes$M > 1L
+  if (several && !("wm" %in% names(formals(um)))) stop("lumos: this lumos takes one node set (M = 1) only", call. = FALSE)
+  th <- setdiff(names(par), psi)
+  like_p <- par[th]
+  like_s <- par[psi]
+  vec <- function(lst) if (length(lst)) torch_cat(lapply(unname(lst), \(t) t$reshape(-1L))) else torch_zeros(0L, dtype = dt64())
+  # 在重播步驟裡把向量拆回具名的張量。大小是參數的大小，和人數無關
+  unvec <- function(v, like) {
+    out <- list()
+    at <- 0L
+    for (nm in names(like)) {
+      k <- like[[nm]]$numel()
+      out[[nm]] <- v$narrow(1L, at + 1L, k)$reshape(like[[nm]]$shape)
+      at <- at + k
+    }
+    out
+  }
+  nd <- names(data)
+  # lj 是 list 時一個潛在類別一個函數：每個類別各自解眾數、各自放節點（需要接受 list 的 lumos 副本）
+  ljs <- if (is.function(lj)) list(lj) else lj
+  if (length(ljs) > 1L && embed == "learned") stop("lumos: latent classes need solved embeddings", call. = FALSE)
+  flats <- lapply(ljs, \(l) function(p, s, u, ...) l(c(unvec(p, like_p), unvec(s, like_s)), u$permute(c(2L, 1L, 3L)), stats::setNames(list(...), nd)))
+  flat <- if (length(flats) == 1L) flats[[1L]] else flats
+  extra <- if (!is.null(prior)) function(p, s) prior(c(unvec(p, like_p), unvec(s, like_s)))
+  # 共用節點：[d, Q] 與 [Q]。每個單位各自的節點：[N, d, Q] 與 [N, Q]（需要收這種形狀的 lumos 副本）
+  shift <- NULL
+  if (isTRUE(nodes$per_unit) && um_nodes_n(nodes) != data[[1L]]$shape[1L]) {
+    stop("lumos: per-unit nodes were made for ", um_nodes_n(nodes), " units, the data have ", data[[1L]]$shape[1L], call. = FALSE)
+  }
+  # 平移的節點表：有 shift 引數的 lumos 副本每塊自己算節點。沒有的話在這裡整份算出來
+  if (isTRUE(nodes$lazy) && !("shift" %in% names(formals(um)))) nodes <- um_nodes_at(nodes)
+  if (isTRUE(nodes$lazy)) {
+    zq <- nodes$base$t()$contiguous()
+    lw <- torch_full(nodes$M * nodes$K, -log(nodes$K), dtype = dt64())
+    shift <- nodes$shift$contiguous()
+  } else if (isTRUE(nodes$per_unit)) {
+    nu <- data[[1L]]$shape[1L]
+    zq <- nodes$z$reshape(c(nu, nodes$M * nodes$K, nodes$d))$transpose(2L, 3L)$contiguous()
+    lw <- nodes$logw$reshape(c(nu, nodes$M * nodes$K))$contiguous()
+  } else {
+    zq <- nodes$z$reshape(c(nodes$M * nodes$K, nodes$d))$t()$contiguous()
+    lw <- nodes$logw$reshape(-1L)
+  }
+  args <- list(flat, data, zq, lw, vec(like_p), if (length(psi)) vec(like_s), chunk = chunk, extra = extra, threads = threads, rows = rows)
+  if (several) args$wm <- nodes$wm
+  if (!is.null(shift)) {
+    args$shift <- shift
+    if ("shift_scale" %in% names(formals(um))) args$shift_scale <- nodes$scale %||% 1
+  }
+  num <- function(t) as.numeric(t$detach())
+  q <- length(lumos_pack(like_s))
+  # 包裝一個 C++ 把手 f。clone(threads)：共用同一份錄好的步驟與資料、自己一份眾數快取的副本
+  # （lumos_unit_marginal_clone()；多條鏈只錄一次帶）
+  wrap <- function(f) {
+    out <- list(psi = psi, th = th, backend = "lumos_cpp", objective = nodes$objective)
+    if (embed == "learned") {
+      out$embed <- "learned"
+      out$eval <- function(par, emb = NULL, grad = TRUE) {
+        r <- f(if (grad) "learned" else "learned_f", vec(par[th]), M = list(emb$m, emb$s))
+        list(f = num(r[[1L]]), g_par = if (grad) lumos_unpack(num(r[[2L]]), like_p), g_emb = if (grad) list(m = r[[3L]], s = r[[4L]]))
+      }
+      out$clone <- function(threads = NULL) wrap(lumos_unit_marginal_clone(f, threads = threads))
+      return(out)
+    }
+    if (!q) {
+      out$eval <- function(par, grad = TRUE) {
+        p <- vec(par[th])
+        if (grad) {
+          r <- f("fgp", p)
+          list(f = num(r[[1L]]), g = num(r[[2L]]))
+        } else {
+          list(f = num(f("f", p)[[1L]]), g = NULL)
+        }
+      }
+      # fixed = TRUE：節點固定、逐列的 Hessian（需要有 "hess_fixed" 模式的 lumos 副本。做不到的塊自動退回一般算法）
+      # 較新的副本另外回傳「用了節點固定算法的塊數、總塊數」，由 hess_used() 取得（上一次 fixed = TRUE 的呼叫）
+      used <- NULL
+      out$hess <- function(par, fixed = FALSE) {
+        r <- f(if (fixed) "hess_fixed" else "hess", vec(par[th]))
+        used <<- if (fixed && length(r) > 1L) as.numeric(r[[2L]])
+        r[[1L]]
+      }
+      out$hess_used <- function() used
+      out$um_fn <- f
+      out$vec <- vec
+      out$like_p <- like_p
+      out$like_s <- like_s
+      out$clone <- function(threads = NULL) wrap(lumos_unit_marginal_clone(f, threads = threads))
+      return(out)
+    }
+    # ψ 層：直接呼叫 C++ 端的阻尼 Newton Laplace（"laplace_psi" / "laplace_psi_f"），零 R/C++ 來回
+    out$eval <- function(par, grad = TRUE) {
+      p <- vec(par[th])
+      s <- vec(par[psi])
+      rk <- f(if (grad) "laplace_psi" else "laplace_psi_f", p, s)
+      if (grad) {
+        par[psi] <- lumos_unpack(num(rk[[3L]]), like_s)
+        list(f = num(rk[[1L]]), g = num(rk[[2L]]), par = par, H = rk[[4L]])
+      } else {
+        par[psi] <- lumos_unpack(num(rk[[2L]]), like_s)
+        list(f = num(rk[[1L]]), par = par, H = rk[[3L]])
+      }
+    }
+    out$um_fn <- f
+    out$vec <- vec
+    out$like_p <- like_p
+    out$like_s <- like_s
+    out$clone <- function(threads = NULL) wrap(lumos_unit_marginal_clone(f, threads = threads))
+    out
+  }
+  f0 <- do.call(um, args)
+  # 閉包只需要 f 與參數的形狀；資料已在 C++ 把手裡，不留 R 端的 args（存檔時少一份資料）
+  rm(args, zq, lw, shift)
+  wrap(f0)
+}
+
+# optim 走非 ψ 的參數，給 C++ 引擎用（有沒有 ψ 都可以）；支援下界 lower、上界 upper 與 free 遮罩（FALSE 固定在 par 的值）
+um_optim_cpp <- function(eng, par, maxit = 500L, on_eval = NULL, lower = -Inf, upper = Inf, free = NULL) {
+  x0 <- lumos_pack(par[eng$th])
+  P <- length(x0)
+  if (is.null(free)) free <- rep(TRUE, P)
+  if (length(free) != P) stop("lumos: `free` must match the number of outer parameters", call. = FALSE)
+  lo <- if (is.null(lower) || length(lower) == 0L) rep(-Inf, P) else rep_len(as.numeric(lower), P)
+  hi <- if (is.null(upper) || length(upper) == 0L) rep(Inf, P) else rep_len(as.numeric(upper), P)
+  if (any(!free) && (any(x0[!free] < lo[!free]) || any(x0[!free] > hi[!free]))) {
+    stop("lumos: fixed parameter value lies outside the parameter bounds [lower, upper]", call. = FALSE)
+  }
+  idx_f <- which(free)
+  full <- function(z) replace(x0, idx_f, z)
+  st <- new.env()
+  st$par <- par
+  both <- function(x) {
+    if (!identical(x, st$x)) {
+      cur <- st$par
+      cur[eng$th] <- lumos_unpack(x, par[eng$th])
+      # 試探步讓內層 Newton 出錯或目標不是有限值時，回大懲罰值與零梯度，L-BFGS-B 自己縮步長，不中斷整場擬合
+      r <- tryCatch(eng$eval(cur), error = \(e) NULL)
+      if (is.null(r) || !is.finite(r$f) || any(!is.finite(r$g))) {
+        st$n_bad <- (st$n_bad %||% 0L) + 1L
+        st$x <- x
+        st$r <- list(f = um_penalty, g = numeric(P), par = NULL, H = st$r$H)
+        return(st$r)
+      }
+      st$x <- x
+      st$r <- r
+      if (!is.null(r$par)) st$par <- r$par else st$par <- cur
+      st$n <- (if (is.null(st$n)) 0L else st$n) + 1L
+      if (!is.null(on_eval)) on_eval(r$f, st$n)
+    }
+    st$r
+  }
+  # 確保自由參數起點落在 [lo, hi] 內
+  x0_f <- pmin(pmax(x0[idx_f], lo[idx_f]), hi[idx_f])
+  o <- optim(x0_f, \(z) both(full(z))$f, \(z) both(full(z))$g[idx_f], method = "L-BFGS-B",
+    lower = lo[idx_f], upper = hi[idx_f], control = list(maxit = maxit, factr = 1e5))
+  r_end <- both(full(o$par))
+  if (identical(r_end$f, um_penalty)) stop("lumos: the outer optimizer ended at a point where the objective cannot be evaluated", call. = FALSE)
+  list(par = st$par, value = o$value, convergence = o$convergence, counts = o$counts, H = st$r$H, emb = NULL)
+}
+
+# 試探步失敗時給 optim 的目標值（有限的大數：L-BFGS-B 不接受 Inf）
+um_penalty <- 1e100
+
+# 外層最佳化：C++ 引擎（lumos_um_engine()）用 um_optim_cpp()，其餘用 um_optim()
+lumos_optimize <- function(eng, par, ...) {
+  if (identical(eng$backend, "lumos_cpp")) um_optim_cpp(eng, par, ...) else um_optim(eng, par, ...)
+}
