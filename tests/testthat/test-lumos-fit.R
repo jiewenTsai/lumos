@@ -78,3 +78,32 @@ test_that("the C++ engine agrees with the R engine, and draws, profile and weak 
   expect_identical(dr$natural$summary$par, c("mu", "s"))
   expect_lt(abs(dr$summary$mean[1] - lumos_pack(fc$par)[1]), 4 * fc$se[1])
 })
+
+test_that("C++ unit_post and unit_sir give the R path's unit posteriors and draws", {
+  skip_if_no_torch()
+  skip_if_not(lumos_ad_available(), "lumos built without the function transforms or against another torch")
+  torch::torch_set_num_threads(1L)
+  old <- options(lumos.unit_cpp = TRUE)
+  on.exit(options(old), add = TRUE)
+  m <- ri_model(n = 90L)
+  run <- function(cpp) {
+    options(lumos.unit_cpp = cpp)
+    f <- lumos_fit(lumos_setup(m$mod, backend = "cpp"), se = TRUE, units = TRUE, threads = 2L)
+    d <- suppressWarnings(lumos_draws(f, sampler = "mala", n_chains = 4L, n_warmup = 10L, n_samples = 12L, seed = 2L,
+      threads = 2L, units = TRUE, unit_draws = 20L))
+    list(f = f, d = d)
+  }
+  r <- run(FALSE)
+  c <- run(TRUE)
+  expect_equal(as.matrix(c$f$units$mean), as.matrix(r$f$units$mean), tolerance = 1e-10)
+  expect_equal(as.matrix(c$f$units$sd), as.matrix(r$f$units$sd), tolerance = 1e-10)
+  expect_equal(as.matrix(c$f$units$sd_plugin), as.matrix(r$f$units$sd_plugin), tolerance = 1e-10)
+  expect_identical(c$d$draws, r$d$draws)
+  expect_equal(c$d$units$draws, r$d$units$draws, tolerance = 1e-10)
+  # 隨機截距常態模式的單位後驗有封閉解：u_i | y ~ N(s Σ_j (y_ij - mu) / (1 + J s^2), 1 / (1 + J s^2))
+  x <- lumos_pack(c$f$par)
+  s <- exp(x[2])
+  j <- ncol(m$y)
+  expect_equal(as.numeric(c$f$units$mean), s * rowSums(m$y - x[1]) / (1 + j * s^2), tolerance = 1e-6)
+  expect_equal(as.numeric(c$f$units$sd_plugin), rep(1 / sqrt(1 + j * s^2), nrow(m$y)), tolerance = 1e-6)
+})

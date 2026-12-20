@@ -238,7 +238,7 @@ lumos_fit <- function(spec, data, chunk = 1000L, maxit = 500L, callbacks = list(
     stop("lumos: learned embeddings cannot use objective = \"mml\" (no upper bound with fixed nodes); use embedding = \"solved\" for MML, or objective = \"elbo\" / \"iwae\"", call. = FALSE)
   }
   if (spec$d == 0L && spec$embedding == "learned") {
-    stop("lumos: embedding = \"learned\" requires integrate() variables (d >= 1)", call. = FALSE)
+    stop("lumos: embedding = \"learned\" requires unit-level latent variables (d >= 1)", call. = FALSE)
   }
   node_kind <- if (spec$d == 0L) "none" else if (spec$nodes != "auto") spec$nodes else if (spec$d >= 4L && !isTRUE(spec$points_given)) "halton" else "grid"
   K_now <- as.integer(spec$K %||% (if (node_kind == "halton" && spec$objective == "mml") 256L else 1L))
@@ -261,7 +261,7 @@ lumos_fit <- function(spec, data, chunk = 1000L, maxit = 500L, callbacks = list(
   can_cpp <- spec$d > 0L && has_um && (has_family || (spec$embedding == "solved" && nodes(spec$objective)$M == 1L))
   if (spec$d > 0L && spec$backend == "cpp" && !can_cpp) stop("lumos: the C++ backend needs a lumos with lumos_unit_marginal_data() (and its wm argument for several node sets or learned embeddings)", call. = FALSE)
   backend <- if (spec$d == 0L) "r" else if (spec$backend == "auto") (if (can_cpp) "cpp" else "r") else spec$backend
-  why <- if (spec$d == 0L) "no unit-level integrate() variable (d = 0)"
+  why <- if (spec$d == 0L) "no unit-level latent variable (d = 0)"
   # 統一的介面：eval(par, grad) 回傳 f、g（外層參數，向量）、par（ψ 已更新）、H（ψ 的 Hessian）。hess(par) 只在沒有 ψ 時有
   make <- function(points = NULL, obj = spec$objective, be = backend, nd = NULL) {
     if (spec$d == 0L) {
@@ -340,7 +340,7 @@ lumos_fit <- function(spec, data, chunk = 1000L, maxit = 500L, callbacks = list(
   call_cb("on_fit_begin")
   unit_out <- NULL
   n_class <- if (is.null(lj)) 1L else if (is.function(lj)) 1L else length(lj)
-  if (spec$d == 0L && units) stop("lumos: units = TRUE requires unit-level integrate() variables (d >= 1)", call. = FALSE)
+  if (spec$d == 0L && units) stop("lumos: units = TRUE requires unit-level latent variables (d >= 1)", call. = FALSE)
   if (n_class > 1L && units) stop("lumos: units = TRUE is not available with latent classes yet", call. = FALSE)
   # 學的 embedding 配潛在類別只有 R 引擎
   if (n_class > 1L && spec$embedding == "learned") {
@@ -431,9 +431,12 @@ lumos_fit <- function(spec, data, chunk = 1000L, maxit = 500L, callbacks = list(
       warning("lumos: no unit posteriors without a positive definite information matrix", call. = FALSE)
     } else if (units) {
       if (nodes(spec$objective)$M != 1L) stop("lumos: units = TRUE needs one node set", call. = FALSE)
-      # halton：每個單位自己的後驗用 k_units 個節點（只多一趟），參數不確定性那一項沿用擬合的 K
-      unit_out <- um_units_total(lj, fit$par, data, spec$d, if (halton_mml) nodes(spec$objective, max(K_now, spec$k_units)) else nodes(spec$objective), ctx$vcov, c(th, psi),
-        chunk = chunk, nodes_jac = nodes(spec$objective), lower = lo_th, upper = hi_th)
+      # halton：每個單位自己的後驗用 k_units 個節點（只多一趟），參數不確定性那一項沿用擬合的 K。
+      # 擬合的節點就是引擎的節點：用到它們的那幾趟（差分的 2P 趟；格點時連同基準那一趟）走 C++ 的 "unit_post"
+      nd_fit <- nodes(spec$objective)
+      nd_base <- if (halton_mml && spec$k_units > K_now) nodes(spec$objective, spec$k_units) else nd_fit
+      unit_out <- um_units_total(lj, fit$par, data, spec$d, nd_base, ctx$vcov, c(th, psi),
+        chunk = chunk, nodes_jac = nd_fit, lower = lo_th, upper = hi_th, eng = eng, eng_nodes = nd_fit)
     }
   } else {
     if (length(psi)) stop("lumos: the psi layer needs solved embeddings", call. = FALSE)

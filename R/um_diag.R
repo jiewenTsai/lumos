@@ -267,9 +267,21 @@ lumos_units <- function(lj, par, data, d, nodes, chunk = 2000L) {
 # names：vcov 的參數順序（par 裡的名稱）。2 × (參數個數) 次走訪
 # nodes_jac：算 J_i 用的節點，預設和 nodes 相同。抽樣的節點下每個單位自己的後驗要比參數估計多很多節點才穩（實驗記錄 TE289），
 #   但 J_i 是同一批節點上的差分，節點少也平滑，所以可以只有 base 用多的節點
+# eng、eng_nodes：C++ 引擎（lumos_um_engine()）與它的節點。這次要用的節點就是 eng_nodes 時，那一趟改用 C++ 的
+#   "unit_post" 模式（同一個演算法：眾數、L^-T 放節點、權重平均；塊之間多執行緒、沿用擬合時的眾數當起點）。
+#   出錯時退回 lumos_units()
 um_units_total <- function(lj, par, data, d, nodes, vcov, names, chunk = 2000L, h = 1e-4, nodes_jac = nodes,
-                             lower = NULL, upper = NULL) {
-  base <- lumos_units(lj, par, data, d, nodes, chunk)
+                             lower = NULL, upper = NULL, eng = NULL, eng_nodes = NULL) {
+  cpp <- um_units_cpp(eng, eng_nodes)
+  post <- function(cur, nd) {
+    if (!is.null(cpp) && identical(nd, eng_nodes)) {
+      r <- tryCatch(cpp(cur), error = \(e) NULL)
+      if (!is.null(r)) return(r)
+      cpp <<- NULL
+    }
+    lumos_units(lj, cur, data, d, nd, chunk)
+  }
+  base <- post(par, nodes)
   x <- lumos_pack(par[names])
   P <- length(x)
   lo <- rep(-Inf, P)
@@ -279,7 +291,7 @@ um_units_total <- function(lj, par, data, d, nodes, vcov, names, chunk = 2000L, 
   one <- function(xx) {
     cur <- par
     cur[names] <- lumos_unpack(xx, par[names])
-    lumos_units(lj, cur, data, d, nodes_jac, chunk)$mean
+    post(cur, nodes_jac)$mean
   }
   # 固定的參數（vcov 那一列全 0）不必微分；靠近界限時改用單邊差分，不踏出 [lower, upper]（2026-12-20 審查 P0-3）
   vd <- diag(as.matrix(vcov))
@@ -298,4 +310,19 @@ um_units_total <- function(lj, par, data, d, nodes, vcov, names, chunk = 2000L, 
   }), dim = 3L)
   extra <- torch_einsum("ndp,pq,ndq->nd", list(Jm, um_t(vcov), Jm))
   list(mean = base$mean, sd_plugin = base$sd, sd = (base$sd$pow(2) + extra$clamp(min = 0))$sqrt(), J = Jm)
+}
+
+# 一趟單位後驗的 C++ 版：function(par) -> list(mean, sd)，引擎不是 C++ 或沒有 "unit_post" 時是 NULL
+um_units_cpp <- function(eng, nodes) {
+  if (is.null(eng) || is.null(nodes) || !identical(eng$backend, "lumos_cpp") || !is.function(eng$um_fn) || !is.function(eng$vec)) return(NULL)
+  # options(lumos.unit_cpp = FALSE)：一律走 R（測試兩條路徑相同用）
+  if (!isTRUE(getOption("lumos.unit_cpp", TRUE)) || !("unit_post" %in% names(um_modes))) return(NULL)
+  plug <- identical(nodes$objective, "laplace") || (identical(as.integer(nodes$K), 1L) && identical(as.integer(nodes$M), 1L))
+  M <- if (plug) torch_tensor(1, dtype = dt64())
+  th <- eng$th
+  psi <- eng$psi
+  function(par) {
+    r <- eng$um_fn("unit_post", eng$vec(par[th]), if (length(psi)) eng$vec(par[psi]), M)
+    list(mean = r[[1L]], sd = r[[2L]])
+  }
 }

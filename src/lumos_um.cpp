@@ -18,6 +18,7 @@
 #include <ATen/Parallel.h>
 #include <torch/torch.h>
 
+#include <algorithm>
 #include <atomic>
 #include <cmath>
 #include <cstdio>
@@ -996,6 +997,98 @@ static Vec um_solve_psi_laplace(Marginal* m, bool rows, const Tensor& p, const T
   return {f_lap.detach(), (a[0] - cr[0]).detach(), s.detach(), H.detach()};
 }
 
+// Posterior mean and SD of every unit's latent values at (p, psi) (mode 11, "unit_post"). The nodes of the integral are
+// placed at each unit's mode, x = u + L^-T z (L L^T = minus the Hessian there, as in log_integral), and weighted by
+// softmax(log joint + log w). plugin (or a chunk without nodes): the mode and the SDs of (-H)^-1 (Laplace). Chunks run on
+// several threads; the result is in unit order. One component and one node set only.
+// Returns {mean [N, d], sd [N, d]}.
+// U defined (mode 12, "unit_sir"): U [N] holds one uniform number per unit, and each unit draws one node with
+// probability equal to its weight (sampling importance resampling: the first node whose cumulative weight reaches U).
+// Returns {draw [N, d]}.
+static Vec um_unit_post(Marginal* m, const Tensor& p, const Tensor& psi, bool plugin, const Tensor& U, int threads) {
+  bool sir = U.defined();
+  int n = (int)m->chunks.size();
+  std::vector<Vec> res(n);
+  std::atomic<int> next{0};
+  std::string err;
+  std::mutex mu;
+  auto work = [&]() {
+    for (int i; (i = next++) < n;) {
+      try {
+        Chunk& c = m->chunks[i];
+        if (c.comps.size() != 1 || c.wm.defined())
+          throw std::runtime_error("unit marginal: unit_post needs one component and one node set");
+        ChunkNodes nodes_now(c);
+        Comp& q = c.comps[0];
+        Tensor H, ud;
+        {
+          at::AutoGradMode on(true);
+          solve_mode(q, p, psi, 1e-6);
+          Tensor u = q.u.detach().clone().requires_grad_(true);
+          H = grad_hess(q, p, psi, u, false).H.detach();
+          ud = u.detach();
+        }
+        at::NoGradGuard ng;
+        auto ch = at::linalg_cholesky_ex(-0.5 * (H + H.mT()));
+        int64_t n_bad = std::get<1>(ch).ne(0).sum().item<int64_t>();
+        if (n_bad > 0)
+          throw std::runtime_error("unit marginal: for " + std::to_string(n_bad) + " of " + std::to_string(ud.size(0)) +
+                                   " units the point found is not a maximum of the log joint density");
+        Tensor L = std::get<0>(ch);
+        if (sir && c.z.size(2) == 0) throw std::runtime_error("unit marginal: unit_sir needs nodes");
+        if (!sir && (plugin || c.z.size(2) == 0)) {
+          Tensor eye = at::eye(ud.size(1), ud.options()).expand_as(L);
+          Tensor A = at::linalg_solve_triangular(L, eye, false).mT();  // L^-T
+          res[i] = {ud, A.pow(2).sum(2).clamp_min(0).sqrt()};
+        } else {
+          Tensor x = ud.unsqueeze(0) + at::linalg_solve_triangular(L.mT(), c.z, true).permute({2, 0, 1});  // [Q, n, d]
+          Tensor lj;
+          if (q.all) {
+            lj = tape_replay(q.all, in3(q, p, psi, x))[0];
+          } else {
+            Vec cols;
+            for (int64_t k = 0; k < x.size(0); ++k) cols.push_back(tape_replay(q.one, in3(q, p, psi, x.narrow(0, k, 1)))[0]);
+            lj = at::cat(cols, 1);
+          }
+          Tensor w = at::softmax(lj + c.logw, 1);  // [n, Q]
+          if (sir) {
+            Tensor u_c = U.narrow(0, c.start, c.n).unsqueeze(1);
+            Tensor k = (w.cumsum(1) < u_c).to(at::kLong).sum(1).clamp_max(x.size(0) - 1);  // [n]
+            Tensor idx = k.view({k.size(0), 1, 1}).expand({k.size(0), 1, x.size(2)});
+            res[i] = {x.permute({1, 0, 2}).gather(1, idx).squeeze(1)};
+          } else {
+            Tensor wt = w.t().unsqueeze(2);  // [Q, n, 1]
+            Tensor mean = (wt * x).sum(0);
+            res[i] = {mean, ((wt * x.pow(2)).sum(0) - mean.pow(2)).clamp_min(0).sqrt()};
+          }
+        }
+        for (Tensor& t : res[i]) t = t.detach();
+      } catch (const std::exception& e) {
+        std::lock_guard<std::mutex> lk(mu);
+        if (err.empty()) err = e.what();
+        next = n;
+      } catch (...) {
+        std::lock_guard<std::mutex> lk(mu);
+        if (err.empty()) err = "unit marginal: unknown C++ exception";
+        next = n;
+      }
+    }
+  };
+  run_threads(std::min(std::max(threads, 1), std::max(n, 1)), work);
+  if (!err.empty()) throw std::runtime_error(err);
+  // unit order: by the first unit of each chunk
+  std::vector<int> ord(n);
+  for (int i = 0; i < n; ++i) ord[i] = i;
+  std::sort(ord.begin(), ord.end(), [&](int a, int b) { return m->chunks[a].start < m->chunks[b].start; });
+  Vec out;
+  for (size_t j = 0; j < res[ord[0]].size(); ++j) {
+    Vec parts;
+    for (int i : ord) parts.push_back(res[i][j]);
+    out.push_back(at::cat(parts, 0));
+  }
+  return out;
+}
+
 std::vector<void*> core_um_eval(void* h, int mode, void* p_, void* psi_, void* m_, int threads) {
   if (std::getenv("LUMOS_UM_CUTINFO")) {  // measurement only
     static std::atomic<int> once{0};
@@ -1013,7 +1106,9 @@ std::vector<void*> core_um_eval(void* h, int mode, void* p_, void* psi_, void* m
   Tensor p = from_raw::Tensor(p_).detach(), psi = from_raw::Tensor(psi_).detach(), M;
   if (m_) M = from_raw::Tensor(m_).detach();
   int base_mode = mode & 15;
-  Vec tot = (base_mode == 9 || base_mode == 10)
+  Vec tot = base_mode == 11 ? um_unit_post(m, p, psi, M.defined() && M.numel() > 0 && M.item<double>() > 0, Tensor(), threads)
+    : base_mode == 12 ? um_unit_post(m, p, psi, false, M, threads)
+    : (base_mode == 9 || base_mode == 10)
     ? um_solve_psi_laplace(m, mode >= 16, p, psi, threads, base_mode == 9)
     : um_eval_vec(m, mode, p, psi, M, threads);
   std::vector<void*> out;

@@ -92,7 +92,7 @@ lumos_unit_marginal <- function(chunks, p, psi = NULL, extra = NULL, threads = 1
     if (!is.null(extra)) pointer(extra, list(start(p), start(psi)), check = TRUE),
     lapply(idx, record, "one"), lapply(idx, record, "all"),
     lapply(chunks, `[[`, "nodes"), lapply(chunks, `[[`, "logw")))
-  modes <- c(f = 0L, fg = 1L, fgh = 2L, outer = 3L, cross = 4L, gp = 5L, hess = 6L, hess_fixed = 7L, fgp = 8L, laplace_psi = 9L, laplace_psi_f = 10L)
+  modes <- c(f = 0L, fg = 1L, fgh = 2L, outer = 3L, cross = 4L, gp = 5L, hess = 6L, hess_fixed = 7L, fgp = 8L, laplace_psi = 9L, laplace_psi_f = 10L, unit_post = 11L, unit_sir = 12L)
   function(mode, p, psi = NULL, M = NULL) {
     stopifnot(mode %in% names(modes))
     if (mode %in% c("outer", "cross") && is.null(M)) stop("lumos_unit_marginal: mode \"", mode, "\" needs `M`", call. = FALSE)
@@ -170,7 +170,7 @@ lumos_unit_marginal_data <- function(lj, data, nodes, logw, p, psi = NULL, chunk
 }
 
 um_modes <- c(f = 0L, fg = 1L, fgh = 2L, outer = 3L, cross = 4L, gp = 5L, hess = 6L, hess_fixed = 7L, fgp = 8L,
-  laplace_psi = 9L, laplace_psi_f = 10L)
+  laplace_psi = 9L, laplace_psi_f = 10L, unit_post = 11L, unit_sir = 12L)
 
 # The function of (mode, p, psi, M) around a unit-marginal handle (lumos_unit_marginal_data(), lumos_unit_marginal_clone()).
 um_out_fn <- function(h, threads, rows, none) {

@@ -573,7 +573,7 @@ um_sandwich <- function(eng, par, H, h = 1e-4) {
 }
 
 
-# d = 0 引擎（無 integrate() 層）：涵蓋純外層 MLE/MAP、純 laplace()（透過 pass() 接 um_psi），
+# d = 0 引擎（無單位層潛在變項）：涵蓋純外層 MLE/MAP、純 laplace()（透過 pass() 接 um_psi），
 # 以及純離散潛在類別 enumerate()（lj 為類別函數 list，各回傳 [n_unit, 1]）。
 um_engine_d0 <- function(lj = NULL, data = list(), prior = NULL, n_unit = 0L) {
   ljs <- if (is.null(lj)) NULL else if (is.function(lj)) list(lj) else lj

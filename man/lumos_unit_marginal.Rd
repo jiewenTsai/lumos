@@ -104,7 +104,13 @@ A function of `(mode, p, psi = NULL, M = NULL)` returning a list of tensors. `mo
     \item{`"cross"`}{the gradient with respect to `p` of `sum(M * g)`, where `g` is the gradient with respect to `psi`
       and `M` a fixed vector;}
     \item{`"laplace_psi"`}{runs the damped Newton Laplace solve over `psi` inside C++ and returns \code{list(f_lap, g_p, s_hat, H)};}
-    \item{`"laplace_psi_f"`}{same as `"laplace_psi"`, without the outer gradient \code{list(f_lap, s_hat, H)}.}
+    \item{`"laplace_psi_f"`}{same as `"laplace_psi"`, without the outer gradient \code{list(f_lap, s_hat, H)};}
+    \item{`"unit_post"`}{each unit's posterior mean and SD of the latent values, \code{list(mean [N, d], sd [N, d])}: the
+      nodes placed at the unit's mode and weighted by the joint density (with \code{M} a positive number, the mode and
+      the SDs of minus the inverse Hessian instead). One component and one node set only;}
+    \item{`"unit_sir"`}{one draw of each unit's latent values, \code{list(draw [N, d])}: with \code{M} a vector of
+      \code{N} uniform numbers, each unit takes the first of its nodes whose cumulative weight reaches its number
+      (sampling importance resampling).}
   }
   It stops with an error when a unit has no mode or the Hessian at the mode is not negative definite. The recording
   itself fails when the function reads the value of a tensor in R; see [lumos_tape()].

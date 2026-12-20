@@ -280,7 +280,7 @@ lumos_draws <- function(fit, sampler = c("chees_hmc", "mala"), n_chains = 16L, n
   # 單位層後驗抽樣（SIR：在抽出的外層參數上依節點權重做一次重抽樣；有 ψ 層時先解條件眾數 ψ̂(φ)）
   unit_out <- NULL
   if (isTRUE(units)) {
-    if (spec$d == 0L) stop("lumos_draws: units = TRUE requires unit-level integrate() variables (d >= 1)", call. = FALSE)
+    if (spec$d == 0L) stop("lumos_draws: units = TRUE requires unit-level latent variables (d >= 1)", call. = FALSE)
     if (!is.function(lj)) stop("lumos_draws: units = TRUE is not available with latent classes yet", call. = FALSE)
     if (nd$M != 1L) stop("lumos_draws: units = TRUE needs one node set (M = 1)", call. = FALSE)
     S <- dim(res$draws)[1L]
@@ -294,6 +294,11 @@ lumos_draws <- function(fit, sampler = c("chees_hmc", "mala"), n_chains = 16L, n
     q_psi_u <- if (has_psi) length(lumos_pack(fit$par[psi])) else 0L
     psi_draws <- if (has_psi) matrix(NA_real_, nrow = M_u, ncol = q_psi_u) else NULL
     pu <- isTRUE(nd$per_unit)
+    e1 <- chain_eng[[1L]]
+    sir_cpp <- if (identical(e1$backend, "lumos_cpp") && is.function(e1$um_fn) && is.function(e1$vec) && "unit_sir" %in% names(um_modes) &&
+      isTRUE(getOption("lumos.unit_cpp", TRUE))) {
+      function(cur, U) e1$um_fn("unit_sir", e1$vec(cur[e1$th]), if (length(e1$psi)) e1$vec(cur[e1$psi]), U)[[1L]]
+    }
     z_g <- if (!pu) nd$z$reshape(c(nd$K, spec$d))
     lw_g <- if (!pu) nd$logw$reshape(-1L)
     um_with_seed(as.integer(seed) + 777L, {
@@ -330,6 +335,19 @@ lumos_draws <- function(fit, sampler = c("chees_hmc", "mala"), n_chains = 16L, n
           cur[psi] <- lumos_unpack(psi_vec, fit$par[psi])
           psi_draws[idx_m, ] <- psi_vec
         }
+        # C++ 引擎（節點就是 nd）："unit_sir" 在 C++ 多執行緒裡解每個單位的眾數、放節點、依權重抽一個。
+        # 均勻亂數照 R 路徑的順序（每塊一次 torch_rand(c(len, 1))）先抽好，抽到的節點和 R 路徑相同；出錯時退回 R
+        U <- NULL
+        if (!is.null(sir_cpp)) {
+          U <- torch_cat(lapply(seq(1L, n, by = chunk), \(a) torch_rand(c(min(chunk, n - a + 1L), 1L), dtype = dt64())), dim = 1L)$reshape(-1L)
+          r_sir <- tryCatch(sir_cpp(cur, U), error = \(e) NULL)
+          if (!is.null(r_sir)) {
+            u_draws[idx_m, , ] <- as.matrix(r_sir$cpu())
+            next
+          }
+          sir_cpp <- NULL
+          warning("lumos_draws: the C++ unit draws failed; using the R path", call. = FALSE)
+        }
         for (a in seq(1L, n, by = chunk)) {
           len <- min(chunk, n - a + 1L)
           dat_c <- lapply(data, \(t) t$narrow(1L, a, len))
@@ -346,7 +364,7 @@ lumos_draws <- function(fit, sampler = c("chees_hmc", "mala"), n_chains = 16L, n
             w <- nnf_softmax(lj(cur, x, dat_c) + lw, dim = 2L)
             # 逐單位依權重抽 1 個節點（SIR）
             cdf <- w$cumsum(dim = 2L)
-            u_r <- torch_rand(c(len, 1L), dtype = dt64())
+            u_r <- if (is.null(U)) torch_rand(c(len, 1L), dtype = dt64()) else U$narrow(1L, a, len)$unsqueeze(2L)
             chosen <- (cdf < u_r)$to(dtype = torch_long())$sum(dim = 2L)$clamp(max = nd$K - 1L) + 1L
             idx_g <- chosen$unsqueeze(2L)$unsqueeze(3L)$expand(c(len, 1L, spec$d))
             u_draws[idx_m, a:(a + len - 1L), ] <- as.matrix(x$gather(2L, idx_g)$squeeze(2L)$cpu())
