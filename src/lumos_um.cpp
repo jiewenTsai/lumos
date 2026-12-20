@@ -24,6 +24,25 @@
 #include <cstdlib>
 #include <memory>
 #include <mutex>
+#include <string>
+#include <vector>
+
+namespace {
+std::mutex g_um_log_mu;
+std::vector<std::string> g_um_log_buf;
+void um_log(const std::string& s) {
+  std::lock_guard<std::mutex> lk(g_um_log_mu);
+  g_um_log_buf.push_back(s);
+}
+}  // namespace
+
+std::vector<std::string> core_um_take_msgs() {
+  std::lock_guard<std::mutex> lk(g_um_log_mu);
+  std::vector<std::string> out;
+  out.swap(g_um_log_buf);
+  return out;
+}
+#include <mutex>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -520,7 +539,7 @@ Vec derive_rows(Chunk& ch, int mode, const Tensor& p0, const Tensor& psi0, const
     }
     c.rows_state = ok ? 1 : -1;
     if (std::getenv("LUMOS_UM_ROWS_INFO"))
-      std::fprintf(stderr, "unit marginal rows: %s\n", ok ? "in use" : c.rows_why.c_str());
+      um_log(std::string("unit marginal rows: ") + (ok ? "in use" : c.rows_why) + "\n");
     if (!ok) return {};
   }
   bool third = mode == 3;
@@ -543,7 +562,7 @@ Tensor hess_p_rows(Chunk& ch, const Tensor& p0, const Tensor& psi0) {
   Tensor x = fixed_nodes(c0, ch.z, p0.detach(), psi0.detach(), false);
   Comp c = c0;  // the index is made for this call only: it holds at p0
   if (!rows_setup(c, x, ch.logw, p0, psi0, 0)) {
-    if (std::getenv("LUMOS_UM_ROWS_INFO")) std::fprintf(stderr, "unit marginal rows in p: %s\n", c.rows_why.c_str());
+    if (std::getenv("LUMOS_UM_ROWS_INFO")) um_log("unit marginal rows in p: " + c.rows_why + "\n");
     return {};
   }
   if (c0.pool->outer.load() == 0) {
@@ -557,7 +576,7 @@ Tensor hess_p_rows(Chunk& ch, const Tensor& p0, const Tensor& psi0) {
       if (!rows_setup(s, xs, lw, p0, psi0, 0)) {
         // Sub-chunk setup failed (e.g. first 4 units all in flat tail): fall back for this chunk only without poisoning pool->outer
         if (std::getenv("LUMOS_UM_ROWS_INFO"))
-          std::fprintf(stderr, "unit marginal rows in p: 4-unit check skipped (%s)\n", s.rows_why.c_str());
+          um_log("unit marginal rows in p: 4-unit check skipped (" + s.rows_why + ")\n");
         return {};
       }
       Tensor Hs = rows_hess(s, xs, lw, p0.detach().clone().requires_grad_(true), psi0.detach(), false, 0).detach();
@@ -565,8 +584,12 @@ Tensor hess_p_rows(Chunk& ch, const Tensor& p0, const Tensor& psi0) {
       double d = (Hs - Hr).abs().max().item<double>();
       double sc = 1 + Hr.abs().max().item<double>();
       bool ok = d <= 1e-8 * sc;
-      if (std::getenv("LUMOS_UM_ROWS_INFO"))
-        std::fprintf(stderr, "unit marginal rows in p: %s (%.3g)\n", ok ? "in use" : "differs from the Hessian taken element by element", d / sc);
+      if (std::getenv("LUMOS_UM_ROWS_INFO")) {
+        char buf[256];
+        std::snprintf(buf, sizeof(buf), "unit marginal rows in p: %s (%.3g)\n",
+                      ok ? "in use" : "differs from the Hessian taken element by element", d / sc);
+        um_log(buf);
+      }
       if (!ok) {
         c0.pool->outer = -1;
         return {};
@@ -800,8 +823,12 @@ static Vec um_eval_vec(Marginal* m, int mode_raw, const Tensor& p, const Tensor&
                 double d = (a[2] - Hg).abs().max().item<double>(), sc = 1 + Hg.abs().max().item<double>();
                 q0.rows_state = d <= 1e-3 * sc ? 2 : -1;
                 if (q0.rows_state < 0) q0.rows_why = "with the nodes held fixed the Hessian is off by " + std::to_string(d / sc);
-                if (std::getenv("LUMOS_UM_ROWS_INFO"))
-                  std::fprintf(stderr, "unit marginal rows: %s (%.3g)\n", q0.rows_state > 0 ? "accurate" : q0.rows_why.c_str(), d / sc);
+                if (std::getenv("LUMOS_UM_ROWS_INFO")) {
+                  char buf[256];
+                  std::snprintf(buf, sizeof(buf), "unit marginal rows: %s (%.3g)\n",
+                                q0.rows_state > 0 ? "accurate" : q0.rows_why.c_str(), d / sc);
+                  um_log(buf);
+                }
               }
             }
             res[i] = derive_rows(c, mode, p, psi, M);
@@ -945,9 +972,10 @@ std::vector<void*> core_um_eval(void* h, int mode, void* p_, void* psi_, void* m
       auto* mm = static_cast<Marginal*>(h);
       const Comp& c0 = mm->chunks[0].comps[0];
       void* tp = c0.all ? c0.all : c0.one;
-      if (std::getenv("LUMOS_UM_CUTOPS")) for (auto& l : core_tape_ops(tp)) std::fprintf(stderr, "op: %s\n", l.c_str());
+      if (std::getenv("LUMOS_UM_CUTOPS")) for (auto& l : core_tape_ops(tp)) um_log("op: " + l + "\n");
       for (int ip = 0; ip < 2; ++ip)
-        for (auto& l : core_tape_frontier(tp, ip, 2)) std::fprintf(stderr, "frontier input %d: %s\n", ip, l.c_str());
+        for (auto& l : core_tape_frontier(tp, ip, 2))
+          um_log("frontier input " + std::to_string(ip) + ": " + l + "\n");
     }
   }
   auto* m = static_cast<Marginal*>(h);

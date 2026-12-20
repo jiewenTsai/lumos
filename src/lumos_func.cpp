@@ -41,6 +41,7 @@ std::vector<void*> core_um_eval(void* h, int mode, void* p, void* psi, void* m, 
 std::vector<std::vector<void*>> core_um_eval_batch(const std::vector<void*>& hs, int mode,
                                                    const std::vector<void*>& ps, const std::vector<void*>& psis,
                                                    const std::vector<void*>& ms, int threads);
+std::vector<std::string> core_um_take_msgs();
 
 // C++ exceptions become R errors after the C++ frames have unwound.
 #define LUMOS_BEGIN \
@@ -329,6 +330,7 @@ SEXP lumos_um_eval(SEXP h, SEXP mode, SEXP p, SEXP psi, SEXP m, SEXP threads) {
   void *pr = raw(p, k), *ur = raw(psi, k), *mr = Rf_isNull(m) ? nullptr : raw(m, k);
   res = core_um_eval(R_ExternalPtrAddr(h), Rf_asInteger(mode), pr, ur, mr, Rf_asInteger(threads));
   LUMOS_END
+  for (const auto& msg : core_um_take_msgs()) REprintf("%s", msg.c_str());
   SEXP out = PROTECT(Rf_allocVector(VECSXP, res.size()));
   for (size_t j = 0; j < res.size(); ++j) SET_VECTOR_ELT(out, j, XPtrTorchTensor(res[j]));
   UNPROTECT(1);
@@ -365,6 +367,7 @@ SEXP lumos_um_eval_batch(SEXP handles, SEXP mode, SEXP p_list, SEXP psi_list, SE
   }
   res = core_um_eval_batch(hs, Rf_asInteger(mode), ps, psis, ms, Rf_asInteger(threads));
   LUMOS_END
+  for (const auto& msg : core_um_take_msgs()) REprintf("%s", msg.c_str());
   SEXP out = PROTECT(Rf_allocVector(VECSXP, C));
   for (R_xlen_t c = 0; c < C; ++c) {
     if (res[c].empty()) {
