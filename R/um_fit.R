@@ -450,14 +450,16 @@ lumos_fit <- function(spec, data, chunk = 1000L, maxit = 500L, callbacks = list(
       eng <- NULL
       ctx$records$iwvi <- list(K = K_now, batch = tr$batch, steps = tr$steps, refine = spec$refine)
       if (spec$refine == "one_step") {
-        mk <- function(k) {
+        mk_nd <- function(k) {
           nd <- lumos_nodes(spec$d, "iwae", K = as.integer(k), M = 1L, seed = spec$seed, per_unit = n, kind = "halton",
             scale = spec$node_scale %||% 1.3)
           nd$objective <- "mml"
-          make(nd = nd)
+          nd
         }
-        # 3 維以下（或使用者給了 points）：MML 引擎用格點，和解的路徑同一條規則。4 維以上用各自的 Halton
-        eng <- if (node_kind == "grid") make(obj = "mml") else mk(hp$k_mle)
+        # 3 維以下（或使用者給了 points）：MML 引擎用格點，和解的路徑同一條規則。4 維以上用各自的 Halton。
+        # 節點物件留著：units 用同一個物件，才能交給 C++ 的 "unit_post"
+        nd_eng <- if (node_kind == "grid") nodes("mml") else mk_nd(hp$k_mle)
+        eng <- make(obj = "mml", nd = nd_eng)
         k_ref <- if (node_kind == "grid") spec$points else as.integer(hp$k_mle)
         os <- tryCatch(um_one_step(eng, list(hess = function(par) hess_mml(eng, par, k_eff = k_ref)), tr$par), error = \(e) {
           if (!grepl("not positive definite", conditionMessage(e), fixed = TRUE)) stop(e)
@@ -492,20 +494,13 @@ lumos_fit <- function(spec, data, chunk = 1000L, maxit = 500L, callbacks = list(
           if (is.null(ctx$vcov)) {
             warning("lumos: no unit posteriors without a positive definite information matrix", call. = FALSE)
           } else {
-            nd_u <- if (node_kind == "grid") lumos_nodes(spec$d, "mml", points = spec$points) else {
-              tmp <- lumos_nodes(spec$d, "iwae", K = max(as.integer(hp$k_mle), spec$k_units), M = 1L, seed = spec$seed, per_unit = n, kind = "halton",
-                scale = spec$node_scale %||% 1.3)
-              tmp$objective <- "mml"
-              tmp
-            }
-            nd_j <- if (node_kind == "grid") nd_u else {
-              tmp <- lumos_nodes(spec$d, "iwae", K = as.integer(hp$k_mle), M = 1L, seed = spec$seed, per_unit = n, kind = "halton",
-                scale = spec$node_scale %||% 1.3)
-              tmp$objective <- "mml"
-              tmp
-            }
+            # 格點的值與 K、M、seed 無關，所以和原本另建的格點相同；Halton 的 Jacobian 節點本來就是 K = k_mle 的這一組。
+            # 平均與 SD 用 max(k_mle, k_units) 個節點：多於 k_mle 時那一趟另建節點、走 R，其餘（2P 趟差分）走 C++
+            nd_j <- nd_eng
+            k_u <- max(as.integer(hp$k_mle), spec$k_units)
+            nd_u <- if (node_kind == "grid" || k_u == as.integer(hp$k_mle)) nd_eng else mk_nd(k_u)
             unit_out <- um_units_total(lj, fit$par, data, spec$d, nd_u, ctx$vcov, th, chunk = chunk, nodes_jac = nd_j,
-              lower = lo_th, upper = hi_th)
+              lower = lo_th, upper = hi_th, eng = eng, eng_nodes = nd_eng)
           }
         }
       } else {

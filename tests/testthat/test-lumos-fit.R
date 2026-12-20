@@ -107,3 +107,23 @@ test_that("C++ unit_post and unit_sir give the R path's unit posteriors and draw
   expect_equal(as.numeric(c$f$units$mean), s * rowSums(m$y - x[1]) / (1 + j * s^2), tolerance = 1e-6)
   expect_equal(as.numeric(c$f$units$sd_plugin), rep(1 / sqrt(1 + j * s^2), nrow(m$y)), tolerance = 1e-6)
 })
+
+test_that("IWVI with refine = \"one_step\" gives the same units = TRUE in C++ and in R", {
+  skip_if_no_torch()
+  skip_if_not(lumos_ad_available(), "lumos built without the function transforms or against another torch")
+  torch::torch_set_num_threads(1L)
+  old <- options(lumos.unit_cpp = TRUE)
+  on.exit(options(old), add = TRUE)
+  m <- ri_model(n = 90L)
+  run <- function(cpp) {
+    options(lumos.unit_cpp = cpp)
+    suppressWarnings(lumos_fit(lumos_setup(m$mod, embedding = "learned", objective = "iwae", K = 8L, iwvi = list(steps = 150L, batch = 90L),
+      backend = "cpp"), se = TRUE, units = TRUE, threads = 2L))
+  }
+  r <- run(FALSE)
+  c <- run(TRUE)
+  expect_identical(lumos_pack(c$par), lumos_pack(r$par))
+  expect_false(is.null(c$units$sd))
+  expect_equal(as.matrix(c$units$mean), as.matrix(r$units$mean), tolerance = 1e-10)
+  expect_equal(as.matrix(c$units$sd), as.matrix(r$units$sd), tolerance = 1e-10)
+})

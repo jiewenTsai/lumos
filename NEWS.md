@@ -10,6 +10,8 @@
   back to the R path if a model cannot use them. They give the R path's numbers (relative difference about 1e-13)
   much faster: on a 2PL with N = 2000, `units = TRUE` adds 0.09 s instead of 10.3 s; on a three-layer model
   (N = 300, a `laplace()` layer) 0.01 s instead of 24.4 s. `options(lumos.unit_cpp = FALSE)` keeps the R path.
+  The IWVI path (`embedding = "learned"`, `refine = "one_step"`) uses them too: the finite-difference passes run
+  on the MML engine's own nodes (4D, N = 300: 10.7 s -> 4.2 s, same numbers to 5e-13).
 * No dependency on jaba.ir.
 
 # lumos 0.6.5
