@@ -1,4 +1,9 @@
 # lumos_unit_marginal(): the caller gives the log joint density of each unit; the rest runs in C++
+# the unit marginal records with lumos_tape(): skipped in the stub build (LUMOS_NO_AD=1)
+skip_if_no_um <- function() {
+  skip_if_no_torch()
+  testthat::skip_if_not(lumos_ad_available(), "lumos built without the function transforms or against another torch")
+}
 
 f64 <- function(x, ...) torch::torch_tensor(x, dtype = torch::torch_float64(), ...)$clone()
 num <- function(x) as.numeric(x$cpu())
@@ -29,7 +34,7 @@ normal_problem <- function(G = 6L, n = 4L, size = 2L) {
 fd <- function(f, x, h = 1e-4) (f(x - 2 * h) - 8 * f(x - h) + 8 * f(x + h) - f(x + 2 * h)) / (12 * h)
 
 test_that("the Laplace approximation of a normal model is exact: value and every derivative", {
-  skip_if_no_torch()
+  skip_if_no_um()
   pr <- normal_problem()
   f <- lumos_unit_marginal(pr$chunks, f64(0), f64(0))
   p <- f64(0.3)
@@ -51,7 +56,7 @@ test_that("the Laplace approximation of a normal model is exact: value and every
 })
 
 test_that("chunks, threads and the batched form do not change the result", {
-  skip_if_no_torch()
+  skip_if_no_um()
   a <- lumos_unit_marginal(normal_problem(size = 6L)$chunks, f64(0), f64(0))
   ch <- normal_problem(size = 1L)$chunks
   b <- lumos_unit_marginal(ch, f64(0), f64(0))
@@ -67,7 +72,7 @@ test_that("chunks, threads and the batched form do not change the result", {
 })
 
 test_that("adaptive quadrature without psi matches stats::integrate() for a logistic model, with a prior in extra", {
-  skip_if_no_torch()
+  skip_if_no_um()
   y <- c(0, 2, 3, 5)
   gh <- elgm_gh(61)
   x <- sqrt(2) * gh$x
@@ -94,7 +99,7 @@ test_that("adaptive quadrature without psi matches stats::integrate() for a logi
 })
 
 test_that("failures are errors, not wrong numbers", {
-  skip_if_no_torch()
+  skip_if_no_um()
   z <- torch::torch_zeros(2, 1, 1, dtype = torch::torch_float64())
   mk <- function(one) list(list(one = one, nodes = z, logw = z$squeeze(3)))
   reads <- function(p, psi, u) if (p$sum()$item() > 0) -(u$squeeze(3)$t() - p)^2 else -(u$squeeze(3)$t())^2
@@ -106,7 +111,7 @@ test_that("failures are errors, not wrong numbers", {
 })
 
 test_that("latent classes: each class has its own mode and nodes, and the classes are summed", {
-  skip_if_no_torch()
+  skip_if_no_um()
   # y ~ sum_c w_c N(m_c, 1 + s_c^2) written with a latent u per unit; normal, so one node per class is exact
   y <- c(-3, -0.5, 1, 4)
   yt <- f64(y)$unsqueeze(2)
@@ -127,7 +132,7 @@ test_that("latent classes: each class has its own mode and nodes, and the classe
 })
 
 test_that("rows = TRUE: the Hessian in psi row by row is used only where it is accurate, and its gradients are consistent", {
-  skip_if_no_torch()
+  skip_if_no_um()
   # one node (Laplace): holding the node fixed would drop the effect of the mode; the chunk keeps the general way
   ch <- lapply(normal_problem(size = 2L)$chunks, \(x) c(x, list(all = x$one)))
   a <- lumos_unit_marginal(ch, f64(0), f64(0), rows = TRUE)
@@ -162,7 +167,7 @@ test_that("rows = TRUE: the Hessian in psi row by row is used only where it is a
 })
 
 test_that("mode fgp and lumos_unit_marginal_batch match sequential evaluations", {
-  skip_if_no_torch()
+  skip_if_no_um()
   set.seed(11)
   n <- 40L
   J <- 4L
@@ -193,7 +198,7 @@ test_that("mode fgp and lumos_unit_marginal_batch match sequential evaluations",
 })
 
 test_that("modes laplace_psi and laplace_psi_f match manual R Newton single and batched", {
-  skip_if_no_torch()
+  skip_if_no_um()
   set.seed(17)
   n <- 50L
   J <- 4L
@@ -251,3 +256,47 @@ test_that("modes laplace_psi and laplace_psi_f match manual R Newton single and 
     expect_equal(num(rb_f[[c]][[3L]]), ref$H, tolerance = 1e-12)
   }
 })
+
+test_that("lumos_unit_marginal_clone shares the recording and keeps its own mode cache", {
+  skip_if_no_um()
+  set.seed(12)
+  n <- 30L
+  J <- 4L
+  y <- f64(matrix(rbinom(n * J, 1L, 0.5), n, J))
+  gh <- elgm_gh(7)
+  z <- f64(sqrt(2) * gh$x)$unsqueeze(1L)
+  lw <- f64(log(gh$w) + gh$x^2 + 0.5 * log(2))
+  lj <- function(p, psi, u, y_dat) {
+    v <- u$squeeze(3L)$t()
+    eta <- p[1L]$exp() * v$unsqueeze(3L) + p[2L]
+    (y_dat$unsqueeze(2L) * eta - torch::nnf_softplus(eta))$sum(dim = 3L) - 0.5 * v * v - 0.5 * log(2 * pi)
+  }
+  f1 <- lumos_unit_marginal_data(lj, list(y), z, lw, f64(c(0, 0)), chunk = 10L, threads = 2L)
+  f2 <- lumos_unit_marginal_clone(f1)
+  f3 <- lumos_unit_marginal_clone(f2, threads = 1L)
+  expect_false(identical(attr(f1, "um_handle"), attr(f2, "um_handle")))
+  expect_identical(attr(f2, "um_threads"), 2L)
+  expect_identical(attr(f3, "um_threads"), 1L)
+  pa <- f64(c(0.2, -0.1))
+  pb <- f64(c(-0.4, 0.3))
+  ref_a <- f1("fgp", pa)
+  # moving the clone's modes elsewhere does not touch the original's (and the other way round)
+  invisible(f2("fgp", pb))
+  r1 <- f1("fgp", pa)
+  expect_equal(num(r1[[1L]]), num(ref_a[[1L]]), tolerance = 0)
+  expect_equal(num(r1[[2L]]), num(ref_a[[2L]]), tolerance = 0)
+  for (fc in list(f2, f3)) {
+    rc <- fc("fgp", pa)
+    expect_equal(num(rc[[1L]]), num(ref_a[[1L]]), tolerance = 1e-12)
+    expect_equal(num(rc[[2L]]), num(ref_a[[2L]]), tolerance = 1e-10)
+    expect_equal(num(fc("hess", pa)[[1L]]), num(f1("hess", pa)[[1L]]), tolerance = 1e-9)
+  }
+  # the clones work in the batched evaluation, and outlive the original handle's R object
+  rb <- lumos_unit_marginal_batch(list(f1, f2, f3), "fgp", list(pa, pb, pa), threads = 3L)
+  expect_equal(num(rb[[2L]][[1L]]), num(f1("fgp", pb)[[1L]]), tolerance = 1e-12)
+  rm(f1)
+  invisible(gc())
+  expect_equal(num(f3("fgp", pa)[[1L]]), num(ref_a[[1L]]), tolerance = 1e-12)
+  expect_error(lumos_unit_marginal_clone(function() 1), "must come from")
+})
+

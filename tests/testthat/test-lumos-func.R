@@ -332,7 +332,7 @@ test_that("vmap randomness, nested 2D vmap, chunk_size edge cases, d=1 unit_hess
 })
 
 test_that("lumos_batched_grad matches a loop of autograd_grad (Hessian rows, with and without create_graph)", {
-  skip_if_not_installed("torch")
+  skip_if_no_ad()
   x <- torch::torch_tensor(c(0.3, -0.2, 0.5, 1.1), dtype = torch::torch_float64(), requires_grad = TRUE)
   f <- torch::torch_sum(torch::torch_exp(x) * torch::torch_sin(x$flip(1L))) + torch::torch_sum(x^3)
   g <- torch::autograd_grad(f, x, create_graph = TRUE)[[1]]

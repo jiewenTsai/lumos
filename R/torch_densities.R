@@ -70,8 +70,8 @@ td_log1mexp <- function(a) {
   a_lo <- torch::torch_where(mask, cut, av)
   torch::torch_where(
     mask,
-    torch::torch_log(-torch::torch_expm1(a_hi)),
-    torch::torch_log1p(-torch::torch_exp(a_lo))
+    torch::torch_log(torch::torch_expm1(a_hi)$neg()),
+    torch::torch_log1p(torch::torch_exp(a_lo)$neg())
   )
 }
 
@@ -81,22 +81,18 @@ td_norm_core <- function(xv, meanv, sdv) {
   half <- td_scalar(0.5, device = dev)
   half_log2pi <- td_scalar(0.5 * log(2 * pi), device = dev)
   z <- (xv - meanv) / sdv
-  -(z * z) * half - torch::torch_log(sdv) - half_log2pi
+  (z * z)$neg() * half - torch::torch_log(sdv) - half_log2pi
 }
 
 # 穩定計算 log(Phi((hi - mean) / sd) - Phi((lo - mean) / sd))，支援 ±Inf 邊界與一／二階 autograd
 td_log_ndtr_diff_safe <- function(lo, hi, mean, sd) {
   dev <- td_device_of(lo, hi, mean, sd)
-  b <- torch::torch_broadcast_tensors(list(
-    td_as_f64(lo, device = dev),
-    td_as_f64(hi, device = dev),
-    td_as_f64(mean, device = dev),
-    td_as_f64(sd, device = dev)
-  ))
-  lov <- b[[1L]]
-  hiv <- b[[2L]]
-  meanv <- b[[3L]]
-  sdv <- b[[4L]]
+  # 不先 torch_broadcast_tensors()：展開後的形狀會被 lumos_tape 當常數錄下，換 batch 形狀就不能重播。
+  # 下面每一步的 torch_where／四則運算都會自己廣播，結果形狀相同
+  lov <- td_as_f64(lo, device = dev)
+  hiv <- td_as_f64(hi, device = dev)
+  meanv <- td_as_f64(mean, device = dev)
+  sdv <- td_as_f64(sd, device = dev)
 
   zero <- td_scalar(0, device = dev)
   one <- td_scalar(1, device = dev)
@@ -124,19 +120,19 @@ td_log_ndtr_diff_safe <- function(lo, hi, mean, sd) {
 
   # 利用對稱性 Phi(b) - Phi(a) = Phi(-a) - Phi(-b)，當 a + b > 0 時翻轉到左半以避免 log_ndtr 下溢為 0
   flip <- (a_fin + b_fin) > zero
-  hi_arg <- torch::torch_where(flip, -a_fin, b_fin)
-  lo_arg <- torch::torch_where(flip, -b_fin, a_fin)
+  hi_arg <- torch::torch_where(flip, a_fin$neg(), b_fin)
+  lo_arg <- torch::torch_where(flip, b_fin$neg(), a_fin)
 
   log_hi <- t_log_ndtr(hi_arg)
   log_lo <- t_log_ndtr(lo_arg)
   ll_fin <- log_hi + td_log1mexp(log_lo - log_hi)
 
   ll_only_hi <- t_log_ndtr(z_hi_only)
-  ll_only_lo <- t_log_ndtr(-z_lo_only)
+  ll_only_lo <- t_log_ndtr(z_lo_only$neg())
 
   torch::torch_where(
     both_inf,
-    torch::torch_zeros_like(z_lo),
+    zero,
     torch::torch_where(
       only_hi,
       ll_only_hi,
@@ -152,7 +148,7 @@ td_bern_probit <- function(x, eta) {
   xv <- td_as_f64(x, device = dev)
   ev <- td_as_f64(eta, device = dev)
   one <- td_scalar(1, device = dev)
-  xv * t_log_ndtr(ev) + (one - xv) * t_log_ndtr(-ev)
+  xv * t_log_ndtr(ev) + (one - xv) * t_log_ndtr(ev$neg())
 }
 
 # ---- 2. 二元 cloglog：p = 1 - exp(-exp(eta)) ----
@@ -180,11 +176,11 @@ td_bern_cloglog <- function(x, eta) {
 
   # 中段 -9 <= eta <= log(log(2))：log(-expm1(-exp(eta)))
   e_mid <- torch::torch_clamp(ev, min = cut_left, max = cut_mid)
-  lp_mid <- torch::torch_log(-torch::torch_expm1(-torch::torch_exp(e_mid)))
+  lp_mid <- torch::torch_log(torch::torch_expm1(torch::torch_exp(e_mid)$neg())$neg())
 
   # 右尾 log(log(2)) < eta <= 3.65：log1p(-exp(-exp(eta)))；eta > 3.65 已飽和為常數 0
   e_right <- torch::torch_clamp(ev, min = cut_mid, max = cut_sat)
-  lp_right <- torch::torch_log1p(-torch::torch_exp(-torch::torch_exp(e_right)))
+  lp_right <- torch::torch_log1p(torch::torch_exp(torch::torch_exp(e_right)$neg())$neg())
 
   log_p <- torch::torch_where(
     is_left,
@@ -218,8 +214,8 @@ td_nbinom_log <- function(x, log_mu, log_size) {
   zero <- td_scalar(0, device = dev)
   size <- torch::torch_exp(ls)
   # 以 logaddexp(0, diff) 直接算 -log(1 + exp(diff))，避開 softplus(threshold=20) 截斷與相減消去
-  log_p_size <- -torch::torch_logaddexp(zero, lm - ls)
-  log_p_mu <- -torch::torch_logaddexp(zero, ls - lm)
+  log_p_size <- torch::torch_logaddexp(zero, lm - ls)$neg()
+  log_p_mu <- torch::torch_logaddexp(zero, ls - lm)$neg()
   torch::torch_lgamma(xv + size) -
     torch::torch_lgamma(size) -
     torch::torch_lgamma(xv + one) +
@@ -237,12 +233,7 @@ td_norm_trunc <- function(x, mean, sd, lo = -Inf, hi = Inf) {
   lov <- td_as_f64(lo, device = dev)
   hiv <- td_as_f64(hi, device = dev)
 
-  b <- torch::torch_broadcast_tensors(list(xv, meanv, sdv, lov, hiv))
-  xv <- b[[1L]]
-  meanv <- b[[2L]]
-  sdv <- b[[3L]]
-  lov <- b[[4L]]
-  hiv <- b[[5L]]
+  # 隱式廣播（見 td_log_ndtr_diff_safe()）：不展開成固定形狀，lumos_tape 錄一次可換 batch 形狀重播
 
   ll_base <- td_norm_core(xv, meanv, sdv)
   log_mass <- td_log_ndtr_diff_safe(lov, hiv, meanv, sdv)
@@ -283,7 +274,7 @@ td_norm_trunc <- function(x, mean, sd, lo = -Inf, hi = Inf) {
     gl_log_w - mid$unsqueeze(-1L) * d_k - (d_k * d_k) * half,
     dim = -1L
   )
-  ll_narrow <- -half * ((z_n - mid) * (z_n + mid)) - torch::torch_log(sdv) - torch::torch_log(half_w) - log_sum_w
+  ll_narrow <- half$neg() * ((z_n - mid) * (z_n + mid)) - torch::torch_log(sdv) - torch::torch_log(half_w) - log_sum_w
 
   ll <- torch::torch_where(is_narrow, ll_narrow, ll_std)
   out_of_bounds <- (xv < lov) | (xv > hiv)
@@ -308,13 +299,7 @@ td_norm_cens <- function(x, mean, sd, lo = -Inf, hi = Inf, status) {
     }
   }
 
-  b <- torch::torch_broadcast_tensors(list(xv, meanv, sdv, lov, hiv, stv))
-  xv <- b[[1L]]
-  meanv <- b[[2L]]
-  sdv <- b[[3L]]
-  lov <- b[[4L]]
-  hiv <- b[[5L]]
-  stv <- b[[6L]]
+  # 隱式廣播（見 td_log_ndtr_diff_safe()）
 
   zero <- td_scalar(0, device = dev)
   one <- td_scalar(1, device = dev)

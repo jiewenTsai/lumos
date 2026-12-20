@@ -36,6 +36,7 @@ void* core_um_new(void* extra, const std::vector<std::vector<void*>>& one, const
 void* core_um_new_data(void* extra, const std::vector<void*>& tapes, const std::vector<void*>& data, int64_t n_unit,
                        int64_t chunk, void* z, void* logw, void* wm, void* shift, double shift_scale);
 void core_um_free(void* h);
+void* core_um_clone(void* h);
 std::vector<void*> core_um_learned(void* h, void* p, void* m, void* s, int with_grad, int threads);
 std::vector<void*> core_um_eval(void* h, int mode, void* p, void* psi, void* m, int threads);
 std::vector<std::vector<void*>> core_um_eval_batch(const std::vector<void*>& hs, int mode,
@@ -252,8 +253,6 @@ SEXP lumos_torch_build() {
 #endif
 }
 
-SEXP lumos_linpred_fgh(SEXP, SEXP, SEXP, SEXP);  // lumos_linpred.cpp (plain C++, both builds)
-SEXP lumos_linpred_theta(SEXP, SEXP, SEXP);
 SEXP lumos_sobol_(SEXP, SEXP, SEXP, SEXP);       // lumos_sobol.cpp (plain C++, both builds)
 
 static void um_fin(SEXP x) {
@@ -309,6 +308,20 @@ SEXP lumos_um_new_data(SEXP extra, SEXP tape, SEXP data, SEXP n_unit, SEXP chunk
   SEXP out = PROTECT(R_MakeExternalPtr(h, R_NilValue, prot));
   R_RegisterCFinalizerEx(out, um_fin, TRUE);
   UNPROTECT(2);
+  return out;
+}
+// a marginal sharing the tapes and data of h, with its own mode cache (core_um_clone). The result protects h, which
+// protects the tapes; the data are held by the chunks.
+SEXP lumos_um_clone(SEXP h) {
+  void* c = nullptr;
+  LUMOS_BEGIN
+  void* src = R_ExternalPtrAddr(h);
+  if (!src) throw std::runtime_error("unit marginal: the handle to clone was freed");
+  c = core_um_clone(src);
+  LUMOS_END
+  SEXP out = PROTECT(R_MakeExternalPtr(c, R_NilValue, h));
+  R_RegisterCFinalizerEx(out, um_fin, TRUE);
+  UNPROTECT(1);
   return out;
 }
 SEXP lumos_um_learned(SEXP h, SEXP p, SEXP m, SEXP s, SEXP with_grad, SEXP threads) {
@@ -388,6 +401,7 @@ static const R_CallMethodDef call_methods[] = {
     {"lumos_um_eval", (DL_FUNC)&lumos_um_eval, 6},
     {"lumos_um_eval_batch", (DL_FUNC)&lumos_um_eval_batch, 6},
     {"lumos_um_new_data", (DL_FUNC)&lumos_um_new_data, 10},
+    {"lumos_um_clone", (DL_FUNC)&lumos_um_clone, 1},
     {"lumos_um_learned", (DL_FUNC)&lumos_um_learned, 6},
     {"lumos_fwad_enter", (DL_FUNC)&lumos_fwad_enter, 0},
     {"lumos_fwad_exit", (DL_FUNC)&lumos_fwad_exit, 1},
@@ -409,8 +423,6 @@ static const R_CallMethodDef call_methods[] = {
     {"lumos_tape_run", (DL_FUNC)&lumos_tape_run, 2},
     {"lumos_tape_info", (DL_FUNC)&lumos_tape_info, 1},
     {"lumos_tape_is_dyn", (DL_FUNC)&lumos_tape_is_dyn, 1},
-    {"lumos_linpred_fgh", (DL_FUNC)&lumos_linpred_fgh, 4},
-    {"lumos_linpred_theta", (DL_FUNC)&lumos_linpred_theta, 3},
     {"lumos_sobol_", (DL_FUNC)&lumos_sobol_, 4},
     {NULL, NULL, 0}};
 

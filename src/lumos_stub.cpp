@@ -33,8 +33,6 @@ SEXP lumos_tape_run(SEXP, SEXP) { return lumos_unavailable(); }
 SEXP lumos_tape_info(SEXP) { return lumos_unavailable(); }
 SEXP lumos_tape_is_dyn(SEXP) { return lumos_unavailable(); }
 
-SEXP lumos_linpred_fgh(SEXP, SEXP, SEXP, SEXP);  // lumos_linpred.cpp (plain C++, both builds)
-SEXP lumos_linpred_theta(SEXP, SEXP, SEXP);
 SEXP lumos_sobol_(SEXP, SEXP, SEXP, SEXP);       // lumos_sobol.cpp (plain C++, both builds)
 
 SEXP lumos_um_new(SEXP, SEXP, SEXP, SEXP, SEXP) { return lumos_unavailable(); }
@@ -42,12 +40,14 @@ SEXP lumos_um_eval(SEXP, SEXP, SEXP, SEXP, SEXP, SEXP) { return lumos_unavailabl
 SEXP lumos_um_eval_batch(SEXP, SEXP, SEXP, SEXP, SEXP, SEXP) { return lumos_unavailable(); }
 SEXP lumos_um_new_data(SEXP, SEXP, SEXP, SEXP, SEXP, SEXP, SEXP, SEXP, SEXP, SEXP) { return lumos_unavailable(); }
 SEXP lumos_um_learned(SEXP, SEXP, SEXP, SEXP, SEXP, SEXP) { return lumos_unavailable(); }
+SEXP lumos_um_clone(SEXP) { return lumos_unavailable(); }
 
 static const R_CallMethodDef call_methods[] = {
     {"lumos_um_new", (DL_FUNC)&lumos_um_new, 5},
     {"lumos_um_eval", (DL_FUNC)&lumos_um_eval, 6},
     {"lumos_um_eval_batch", (DL_FUNC)&lumos_um_eval_batch, 6},
     {"lumos_um_new_data", (DL_FUNC)&lumos_um_new_data, 10},
+    {"lumos_um_clone", (DL_FUNC)&lumos_um_clone, 1},
     {"lumos_um_learned", (DL_FUNC)&lumos_um_learned, 6},
     {"lumos_fwad_enter", (DL_FUNC)&lumos_fwad_enter, 0},
     {"lumos_fwad_exit", (DL_FUNC)&lumos_fwad_exit, 1},
@@ -69,8 +69,6 @@ static const R_CallMethodDef call_methods[] = {
     {"lumos_tape_run", (DL_FUNC)&lumos_tape_run, 2},
     {"lumos_tape_info", (DL_FUNC)&lumos_tape_info, 1},
     {"lumos_tape_is_dyn", (DL_FUNC)&lumos_tape_is_dyn, 1},
-    {"lumos_linpred_fgh", (DL_FUNC)&lumos_linpred_fgh, 4},
-    {"lumos_linpred_theta", (DL_FUNC)&lumos_linpred_theta, 3},
     {"lumos_sobol_", (DL_FUNC)&lumos_sobol_, 4},
     {NULL, NULL, 0}};
 

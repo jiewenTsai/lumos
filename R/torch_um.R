@@ -166,7 +166,15 @@ lumos_unit_marginal_data <- function(lj, data, nodes, logw, p, psi = NULL, chunk
     if (length(tapes) == 1L) ptr(tapes[[1L]]) else lapply(tapes, ptr), unname(data), as.numeric(n_unit), as.numeric(chunk),
     # nodes [d, Q] and logw [Q]: the same for every unit. nodes [N, d, Q] and logw [N, Q]: each unit its own nodes.
     if (nodes$ndim == 3L) nodes$contiguous() else nodes$unsqueeze(1L)$contiguous(), if (logw$ndim == 2L) logw else logw$unsqueeze(1L), wm, shift, as.numeric(shift_scale)))
-  modes <- c(f = 0L, fg = 1L, fgh = 2L, outer = 3L, cross = 4L, gp = 5L, hess = 6L, hess_fixed = 7L, fgp = 8L, laplace_psi = 9L, laplace_psi_f = 10L)
+  um_out_fn(h, threads, rows, none)
+}
+
+um_modes <- c(f = 0L, fg = 1L, fgh = 2L, outer = 3L, cross = 4L, gp = 5L, hess = 6L, hess_fixed = 7L, fgp = 8L,
+  laplace_psi = 9L, laplace_psi_f = 10L)
+
+# The function of (mode, p, psi, M) around a unit-marginal handle (lumos_unit_marginal_data(), lumos_unit_marginal_clone()).
+um_out_fn <- function(h, threads, rows, none) {
+  modes <- um_modes
   # mode "learned": psi is not used; M is list(m, s) with each unit's centre [N, d] and scale [N, d, d] (lower triangle,
   # log scale on the diagonal) as parameters instead of solved ones. Returns f, df/dp, df/dm, df/ds ("learned_f": f only).
   out_fn <- function(mode, p, psi = NULL, M = NULL) {
@@ -180,13 +188,26 @@ lumos_unit_marginal_data <- function(lj, data, nodes, logw, p, psi = NULL, chunk
   attr(out_fn, "um_handle") <- h
   attr(out_fn, "um_rows") <- isTRUE(rows)
   attr(out_fn, "um_none") <- none
+  attr(out_fn, "um_threads") <- as.integer(threads)
   out_fn
+}
+
+# A second unit marginal over the same recording and data, with its own mode cache (not exported).
+# fn: a function from lumos_unit_marginal_data() or from this function. The tapes, data views, nodes and the shared
+#   row-index pool are shared; each clone keeps its own last modes, so several MCMC chains can evaluate at once (for
+#   example through lumos_unit_marginal_batch()) after one recording instead of one per chain.
+# threads: C++ threads of the clone (default: those of fn).
+lumos_unit_marginal_clone <- function(fn, threads = NULL) {
+  h <- attr(fn, "um_handle", exact = TRUE)
+  if (is.null(h)) stop("lumos_unit_marginal_clone: `fn` must come from lumos_unit_marginal_data()", call. = FALSE)
+  um_out_fn(.Call(C_lumos_um_clone, h), threads %||% attr(fn, "um_threads", exact = TRUE) %||% 1L,
+    attr(fn, "um_rows", exact = TRUE), attr(fn, "um_none", exact = TRUE))
 }
 
 # Evaluate a list of independent lumos_unit_marginal_data() closures in parallel across C++ threads.
 # Per-handle failures return NULL in that slot instead of aborting the other handles.
 lumos_unit_marginal_batch <- function(fns, mode, p_list, psi_list = NULL, M_list = NULL, threads = 1L) {
-  modes <- c(f = 0L, fg = 1L, fgh = 2L, outer = 3L, cross = 4L, gp = 5L, hess = 6L, hess_fixed = 7L, fgp = 8L, laplace_psi = 9L, laplace_psi_f = 10L)
+  modes <- um_modes
   stopifnot(is.list(fns), mode %in% names(modes), is.list(p_list), length(fns) == length(p_list))
   n <- length(fns)
   if (n == 0L) return(list())

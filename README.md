@@ -1,8 +1,8 @@
 # lumos
 
-**Layer 2 scientific computing primitives, numerically guarded log-densities, and differentiable R6 posterior objects for R `torch`.**
+**Layer 2 scientific computing primitives, numerically guarded log-densities, bijectors, quadrature, function transforms, the unit-marginal engine, and batched MCMC for R `torch`.**
 
-`lumos` is a standalone R package designed to bridge raw `torch` tensors and high-precision statistical inference in R. It enforces strict `float64` / `int64` numerics, propagates tensor devices cleanly across CPU/GPU/meta tensors, and provides differentiable posterior distributions suitable for variational inference, Laplace/ELGM approximations, and modular inference.
+`lumos` is a standalone R package designed to bridge raw `torch` tensors and high-precision statistical inference in R. It enforces strict `float64` / `int64` numerics, propagates tensor devices cleanly across CPU/GPU/meta tensors, and provides the tensor building blocks that `jaba.torch` compiles hierarchical models into.
 
 ## Features
 
@@ -15,17 +15,9 @@
 - **Differentiable Tensor Bijectors (`torch_bijectors.R`)**
   - Out-of-place `float64` parameter transforms with exact log-abs-det Jacobians: `lumos_bijector_pos()`, `lumos_bijector_unit()`, `lumos_bijector_bounds()`, `lumos_bijector_ordered()`, `lumos_bijector_simplex()`, and `lumos_bijector_pd()` (log-Cholesky positive-definite matrices).
 - **Gaussian Quadrature & Cubature Rules (`torch_quad_rules.R`)**
-  - 1D Golub–Welsch Gauss–Hermite (`lumos_ghq_1d()`), degree-7 Stroud spherical-radial cubature (`lumos_stroud7()`), and automatic multi-D wrapper (`lumos_ghq_nd()`).
-- **Standalone DSL-Free Pure-Tensor Solvers (`torch_solvers.R`)**
-  - `lumos_laplace_solve()`: damped Newton mode-finding + exact autograd Hessian + Laplace log marginal likelihood returning a `lumos_laplace_normal` posterior.
-  - `lumos_schur_solve()`: bipartite Schur-Arrow Laplace solver for crossed random-effects (CCREM) in `O(n_q)` autograd passes with exact dual-side marginal SDs and `lumos_laplace_normal` posteriors.
-  - `lumos_gva_solve()`: whitened antithetic reparameterized Gaussian variational approximation returning a `lumos_laplace_normal` posterior.
-- **Standalone Differentiable R6 Posteriors (`torch_post.R`)**
-  - Primary `lumos_*` API (with backward-compatible `jaba_*` aliases):
-    - `lumos_laplace_normal`: Gaussian Laplace posterior with **1-step differentiable Newton `rsample()`** and **3rd-order Tierney–Kadane / TMC skew-mean shift**.
-    - `lumos_signed_mixture`: Signed/weighted mixture posterior objects.
-    - `lumos_latent_marginal` and `lumos_outer_marginal`: Marginal posterior wrappers for latent and outer parameters.
-    - `lumos_posterior` with standard R-style distribution helpers: `lumos_dpost()`, `lumos_ppost()`, `lumos_qpost()`, `lumos_rpost()`.
+  - 1D Golub–Welsch Gauss–Hermite (`lumos_ghq_1d()`), tensor-product multi-D wrapper (`lumos_ghq_nd()`), and scrambled Sobol points (`lumos_sobol()`).
+- **Archived in 0.6.4**
+  - The R6 posterior objects (`lumos_laplace_normal()` and relatives, `torch_post.R`), their deprecated `jaba_*` aliases, the standalone solvers (`lumos_laplace_solve()`, `lumos_schur_solve()`, `lumos_gva_solve()`), the Stroud-7 cubature and the `lumos_linpred*()` SIMD kernels had no callers and moved to the `jaba.torch-legacy` archive (`archive_20261220/`).
 
 ## Installation
 
@@ -51,11 +43,10 @@ eta <- torch_tensor(c(-12, 0, 12), dtype = torch_float64())
 y   <- torch_tensor(c(0, 1, 1), dtype = torch_float64())
 td_bern_probit(y, eta)
 
-# Differentiable Laplace normal posterior
-mu <- torch_tensor(c(0.5, -0.3), dtype = torch_float64())
-sd <- torch_tensor(c(0.4, 0.3), dtype = torch_float64())
-q  <- lumos_laplace_normal(loc = mu, scale = sd)
-q$rsample(5L)
+# Positive bijector with its exact log-abs-det Jacobian
+b <- lumos_bijector_pos(c(-1, 0, 1))
+b$x    # exp(theta)
+b$jac  # sum(theta)
 ```
 
 ## Ecosystem Architecture

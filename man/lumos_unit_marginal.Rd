@@ -4,6 +4,7 @@
 \alias{lumos_unit_marginal}
 \alias{lumos_unit_marginal_data}
 \alias{lumos_unit_marginal_batch}
+\alias{lumos_unit_marginal_clone}
 \title{Integrate unit-level latent variables out of a log density}
 \usage{
 lumos_unit_marginal(chunks, p, psi = NULL, extra = NULL, threads = 1L, rows = TRUE)
@@ -26,6 +27,8 @@ lumos_unit_marginal_data(
 )
 
 lumos_unit_marginal_batch(fns, mode, p_list, psi_list = NULL, M_list = NULL, threads = 1L)
+
+lumos_unit_marginal_clone(fn, threads = NULL)
 }
 \arguments{
 \item{chunks}{List with one element per chunk of `n` units, each a list with
@@ -76,7 +79,9 @@ and keeps the general way if either differs; with one node, or few, the second a
 
 \item{shift_scale}{Positive scalar multiplier applied to standard-normal shifted Halton nodes (default \code{1.0}); the log proposal density weight is adjusted accordingly.}
 
-\item{fns}{List of independent closures returned by \code{lumos_unit_marginal_data()} to evaluate in parallel.}
+\item{fns}{List of independent closures returned by \code{lumos_unit_marginal_data()} (or \code{lumos_unit_marginal_clone()}) to evaluate in parallel.}
+
+\item{fn}{For \code{lumos_unit_marginal_clone()}: a function returned by \code{lumos_unit_marginal_data()} or by \code{lumos_unit_marginal_clone()}. The clone shares its tapes, data views, nodes and row-index pool, and keeps its own mode cache, so several chains can evaluate at once after one recording.}
 
 \item{mode}{Evaluation mode string (including \code{"fgp"} for value and outer gradient in one pass, and \code{"laplace_psi"} / \code{"laplace_psi_f"} for full per-chain C++ Laplace solve over \code{psi}).}
 

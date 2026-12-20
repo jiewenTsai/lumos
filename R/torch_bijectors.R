@@ -25,7 +25,7 @@ lumos_bijector_unit <- function(th) {
   th <- td_as_f64(th)
   list(
     x = torch::torch_sigmoid(th),
-    jac = torch::torch_sum(-torch::nnf_softplus(-th) - torch::nnf_softplus(th))
+    jac = torch::torch_sum(torch::nnf_softplus(th$neg())$neg() - torch::nnf_softplus(th))
   )
 }
 
@@ -44,12 +44,12 @@ lumos_bijector_bounds <- function(th, lower, upper) {
   dev <- td_device_of(th)
   lo_t <- td_as_f64(lower, device = dev)
   span_t <- td_as_f64(upper - lower, device = dev)
-  u <- lumos_bijector_unit(th)
-  n_el <- as.numeric(th$numel())
-  log_span <- if (span_t$numel() == 1L) torch::torch_log(span_t) * td_scalar(n_el, device = dev) else torch::torch_sum(torch::torch_log(span_t))
+  # per element log(span) + log sigmoid(th) + log sigmoid(-th), summed once: no element count read in R, so a
+  # lumos_tape() recording replays at any shape of th
+  el <- torch::nnf_softplus(th$neg())$neg() - torch::nnf_softplus(th) + torch::torch_log(span_t)
   list(
-    x = lo_t + span_t * u$x,
-    jac = u$jac + log_span
+    x = lo_t + span_t * torch::torch_sigmoid(th),
+    jac = torch::torch_sum(el)
   )
 }
 

@@ -1,8 +1,4 @@
-\name{lumos-primitives-and-posteriors}
-\alias{post_as_f64}
-\alias{post_cat_sample}
-\alias{post_ensure_f64}
-\alias{post_norm_shape}
+\name{lumos-primitives}
 \alias{t_cholesky_ex}
 \alias{t_distribution_class}
 \alias{t_eigh}
@@ -39,19 +35,12 @@
 \alias{td_norm_trunc}
 \alias{td_pois_log}
 \alias{td_scalar}
-\alias{lumos_dpost}
-\alias{lumos_laplace_normal}
-\alias{lumos_latent_marginal}
-\alias{lumos_outer_marginal}
-\alias{lumos_posterior}
-\alias{lumos_ppost}
-\alias{lumos_qpost}
-\alias{lumos_rpost}
-\alias{lumos_signed_mixture}
 \alias{torch_internal_check}
 \alias{torch_internal_fn}
-\title{Float64 Scientific Primitives, Guarded Log-Densities, and R6 Posteriors}
+\title{Float64 Scientific Primitives and Guarded Log-Densities}
 \description{
-Strict float64/int64 special functions, numerically guarded log-densities, and differentiable R6 posterior objects (\code{lumos_laplace_normal}, \code{lumos_signed_mixture}, \code{lumos_latent_marginal}, \code{lumos_outer_marginal}, \code{lumos_posterior}). The old \code{jaba_*} names are deprecated (see \link{lumos-deprecated}).
+Strict float64/int64 special functions and numerically guarded log-densities. The R6 posterior objects
+(\code{lumos_laplace_normal} and relatives) and their deprecated \code{jaba_*} names were archived to
+\code{jaba.torch-legacy} in lumos 0.6.4.
 }
 \keyword{internal}

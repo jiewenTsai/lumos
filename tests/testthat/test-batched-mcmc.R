@@ -110,3 +110,19 @@ test_that("lumos_batched_mala handles n_chains = 1 and escapes out-of-bounds ini
   expect_true(all(abs(rb15$draws) <= 15.0))
   expect_lt(max(rb15$summary$rhat), 1.06)
 })
+
+test_that("the samplers seed their own run and restore the caller's torch generator", {
+  skip_if_not_installed("torch")
+  lp_fn <- function(z) -0.5 * torch::torch_sum(z * z, dim = 2L)
+  for (sampler in list(lumos_batched_mala, lumos_chees_hmc)) {
+    torch::torch_manual_seed(123L)
+    ref <- as.numeric(torch::torch_randn(3L))
+    torch::torch_manual_seed(123L)
+    a <- sampler(lp_fn, init = c(0, 0), n_chains = 4L, n_warmup = 10L, n_samples = 10L, seed = 7L)
+    after <- as.numeric(torch::torch_randn(3L))
+    expect_equal(after, ref)
+    b <- sampler(lp_fn, init = c(0, 0), n_chains = 4L, n_warmup = 10L, n_samples = 10L, seed = 7L)
+    expect_equal(a$summary$mean, b$summary$mean)
+  }
+})
+

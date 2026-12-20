@@ -136,20 +136,11 @@ test_that("lumos_auto_threads and lumos_device work cleanly across CPU and CUDA 
     # Verify Windows NVRTC PATH fix: t_log_ndtr on CUDA works without manual PATH setup
     z_g <- torch::torch_tensor(c(-15, 0, 5), dtype = torch::torch_float64(), device = dev_g)
     expect_true(all(is.finite(as.numeric(t_log_ndtr(z_g)$to(device = "cpu")))))
-    # Verify lumos_exact_hessian and lumos_laplace_solve with device = "cuda"
+    # Verify lumos_exact_hessian with device = "cuda"
     A_g <- torch::torch_tensor(diag(c(2, 3, 4)), dtype = torch::torch_float64(), device = dev_g)
     eval_g <- function(p) 0.5 * (p * torch::torch_matmul(A_g, p))$sum()
     gr_g <- function(p) c(2, 3, 4) * p
     H_g <- lumos_exact_hessian(eval_g, gr_g, c(1, -1, 0.5), device = dev_g)
     expect_lt(max(abs(H_g - diag(c(2, 3, 4)))), 1e-12)
-    lap_g <- lumos_laplace_solve(function(u) -eval_g(u), c(1, -1, 0.5), device = "cuda")
-    expect_lt(max(abs(lap_g$mode)), 1e-11)
   }
-})
-
-test_that("old jaba_* posterior names are deprecated aliases", {
-  skip_if_no_torch()
-  expect_warning(ln <- jaba_laplace_normal(loc = c(0, 1), scale = c(1, 2)), "lumos_laplace_normal")
-  ref <- lumos_laplace_normal(loc = c(0, 1), scale = c(1, 2))
-  expect_identical(torch::as_array(ln$log_prob(c(0.5, 0.5))), torch::as_array(ref$log_prob(c(0.5, 0.5))))
 })

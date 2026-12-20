@@ -45,6 +45,7 @@ std::vector<std::string> core_um_take_msgs() {
 #include <mutex>
 #include <stdexcept>
 #include <string>
+#include <functional>
 #include <thread>
 #include <vector>
 
@@ -136,6 +137,32 @@ Vec in3(const Comp& c, const Tensor& p, const Tensor& psi, const Tensor& u) {
   Vec v{p, psi, u};
   v.insert(v.end(), c.dat.begin(), c.dat.end());
   return v;
+}
+
+// Runs `work` on n threads with libtorch intra-op threads set to 1 meanwhile. The guard joins every started thread and
+// restores the thread count on every exit path: when making a thread throws (std::system_error), the threads already
+// started are joined before the exception leaves, so no joinable std::thread is ever destroyed (std::terminate).
+struct ThreadPoolGuard {
+  int prev;
+  std::vector<std::thread> pool;
+  ThreadPoolGuard() : prev(at::get_num_threads()) { at::set_num_threads(1); }
+  ~ThreadPoolGuard() {
+    for (auto& t : pool)
+      if (t.joinable()) t.join();
+    at::set_num_threads(prev);
+  }
+  ThreadPoolGuard(const ThreadPoolGuard&) = delete;
+  ThreadPoolGuard& operator=(const ThreadPoolGuard&) = delete;
+};
+template <class F>
+void run_threads(int n, F& work) {
+  if (n <= 1) {
+    work();
+    return;
+  }
+  ThreadPoolGuard g;
+  g.pool.reserve(n);
+  for (int t = 0; t < n; ++t) g.pool.emplace_back(std::ref(work));
 }
 
 Vec grad(const Tensor& y, const Vec& x, bool graph, bool retain) {
@@ -299,7 +326,14 @@ Tensor fixed_nodes(const Comp& c, const Tensor& z, const Tensor& p, const Tensor
   GH s = grad_hess(c, p, psi, u, graph);
   u = u - at::linalg_solve(s.H, s.g.unsqueeze(2)).squeeze(2);
   if (!graph) u = u.detach().requires_grad_(true);
-  Tensor L = at::linalg_cholesky(-grad_hess(c, p, psi, u, graph).H);
+  Tensor H = grad_hess(c, p, psi, u, graph).H;
+  H = 0.5 * (H + H.mT());  // symmetric before the factor (rounding in the second derivatives)
+  auto ch = at::linalg_cholesky_ex(-H);
+  int64_t n_bad = std::get<1>(ch).ne(0).sum().item<int64_t>();
+  if (n_bad > 0)
+    throw std::runtime_error("unit marginal: for " + std::to_string(n_bad) + " of " + std::to_string(u.size(0)) +
+                             " units the fixed nodes are not at a maximum of the log joint density (flat or with several modes)");
+  const Tensor& L = std::get<0>(ch);
   Tensor x = u.unsqueeze(0) + at::linalg_solve_triangular(L.mT(), z, true).permute({2, 0, 1});
   return graph ? x : x.detach();
 }
@@ -695,6 +729,21 @@ void* core_um_new_data(void* extra, const std::vector<void*>& tapes, const std::
   return m;
 }
 void core_um_free(void* h) { delete static_cast<Marginal*>(h); }
+// A second marginal over the same tapes and data: the tapes, the data views, the nodes and the shared row-index pool are
+// read only and shared (Tensor handles and pointers are copied, not the storage); what an evaluation changes (each
+// component's last modes u and where they were solved, the per-chunk node buffers swapped in by ChunkNodes, the row
+// setup of each component) is the clone's own. Several chains can then evaluate at once without one recording per chain.
+void* core_um_clone(void* h) {
+  const auto* src = static_cast<const Marginal*>(h);
+  auto* m = new Marginal(*src);
+  for (auto& c : m->chunks)
+    for (auto& q : c.comps) {
+      if (q.u.defined()) q.u = q.u.detach().clone();
+      if (q.p_at.defined()) q.p_at = q.p_at.detach().clone();
+      if (q.psi_at.defined()) q.psi_at = q.psi_at.detach().clone();
+    }
+  return m;
+}
 
 // Learned embeddings: each unit's centre m [N, d] and scale s [N, d, d] (lower triangle, log scale on the diagonal) are
 // parameters, nothing is solved. f = extra(p) - sum_i { sum_m wm logsumexp_k [ log p(y_i, m_i + A_i z) + log w ] + log|A_i| }.
@@ -752,16 +801,7 @@ std::vector<void*> core_um_learned(void* h, void* p_, void* m_, void* s_, int wi
     }
   };
   threads = std::min(std::max(threads, 1), n);
-  if (threads == 1) {
-    work();
-  } else {
-    int prev_threads = at::get_num_threads();
-    at::set_num_threads(1);
-    std::vector<std::thread> pool;
-    for (int t = 0; t < threads; ++t) pool.emplace_back(work);
-    for (auto& t : pool) t.join();
-    at::set_num_threads(prev_threads);
-  }
+  run_threads(threads, work);
   if (!err.empty()) throw std::runtime_error(err);
   at::NoGradGuard ng;
   Tensor f = res[0][0];
@@ -858,16 +898,7 @@ static Vec um_eval_vec(Marginal* m, int mode_raw, const Tensor& p, const Tensor&
     }
   };
   threads = std::min(std::max(threads, 1), n);
-  if (threads == 1) {
-    work();
-  } else {
-    int prev_threads = at::get_num_threads();
-    at::set_num_threads(1);
-    std::vector<std::thread> pool;
-    for (int t = 0; t < threads; ++t) pool.emplace_back(work);
-    for (auto& t : pool) t.join();
-    at::set_num_threads(prev_threads);
-  }
+  run_threads(threads, work);
   if (!err.empty()) throw std::runtime_error(err);
   at::NoGradGuard ng;
   Vec tot = res[0];
@@ -1009,15 +1040,6 @@ std::vector<std::vector<void*>> core_um_eval_batch(const std::vector<void*>& hs,
       }
     }
   };
-  if (n_thr == 1) {
-    work();
-  } else {
-    int prev_threads = at::get_num_threads();
-    at::set_num_threads(1);
-    std::vector<std::thread> pool;
-    for (int t = 0; t < n_thr; ++t) pool.emplace_back(work);
-    for (auto& t : pool) t.join();
-    at::set_num_threads(prev_threads);
-  }
+  run_threads(n_thr, work);
   return out;
 }

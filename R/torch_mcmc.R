@@ -222,6 +222,9 @@ lumos_batched_mala <- function(log_prob_fn = NULL, init, n_chains = 32L, n_warmu
   if (is.null(log_prob_fn) && is.null(val_grad_fn)) {
     stop("lumos_batched_mala: supply either `log_prob_fn` or `val_grad_fn`", call. = FALSE)
   }
+  # seed only this run: the caller's global torch generator is restored on exit
+  old_rng <- torch::torch_get_rng_state()
+  on.exit(torch::torch_set_rng_state(old_rng), add = TRUE)
   torch::torch_manual_seed(as.integer(seed))
   dev <- if (is.null(device)) lumos_device("cpu") else lumos_device(device)
   n_chains <- as.integer(n_chains)
@@ -387,6 +390,9 @@ lumos_chees_hmc <- function(log_prob_fn = NULL, init, n_chains = 32L, n_warmup =
   if (is.null(log_prob_fn) && is.null(val_grad_fn)) {
     stop("lumos_chees_hmc: supply either `log_prob_fn` or `val_grad_fn`", call. = FALSE)
   }
+  # seed only this run: the caller's global torch generator is restored on exit
+  old_rng <- torch::torch_get_rng_state()
+  on.exit(torch::torch_set_rng_state(old_rng), add = TRUE)
   torch::torch_manual_seed(as.integer(seed))
   dev <- if (is.null(device)) lumos_device("cpu") else lumos_device(device)
   n_chains <- as.integer(n_chains)
@@ -422,7 +428,8 @@ lumos_chees_hmc <- function(log_prob_fn = NULL, init, n_chains = 32L, n_warmup =
 
   # Dual averaging for step size
   log_eps <- log(step_size)
-  mu_da <- log(10 * step_size)
+  # as in lumos_batched_mala(): when preconditioned/whitened the step size is already O(1), so aim near 2x, not 10x
+  mu_da <- log((if (!is.null(precond)) 2.0 else 10.0) * step_size)
   log_eps_bar <- log_eps
   H_da <- 0
   m_da <- 0L
