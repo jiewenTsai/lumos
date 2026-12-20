@@ -1,4 +1,6 @@
 \name{lumos-primitives}
+\alias{lumos_lpdf}
+\alias{lumos_links}
 \alias{t_cholesky_ex}
 \alias{t_distribution_class}
 \alias{t_eigh}
