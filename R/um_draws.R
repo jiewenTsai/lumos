@@ -1,6 +1,6 @@
 # exp-advb：外層參數的 Preconditioned Batched MALA / ChEES-HMC 抽樣（2026-12-20）
 #
-# 接 lumos_batched_mala() 或 lumos_chees_hmc()：
+# 接 lumos_batched_mala()、lumos_chees_hmc() 或 lumos_ghmc()（sampler = "ghmc" 用 dual averaging，"meads" 用 MEADS 調參）：
 #   1. 以 lumos_fit(se = TRUE) 的外層參數估計值為起點、vcov 為預條件矩陣（Cholesky 白化）。
 #   2. 每條鏈各自維護獨立的眾數快取（避免多條鏈互相覆蓋 Comp::u 與 ψ 層暖啟動起點）。C++ 引擎只錄一次帶：
 #      第 1 條鏈建引擎，其餘用 lumos_unit_marginal_clone() 複製（共用步驟與資料，各自一份快取）。
@@ -8,12 +8,12 @@
 #   4. 單位層若需抽樣（units = TRUE），在抽出的外層參數上以現成節點權重做一次重要性重抽樣（SIR），不對每個單位跑 MCMC。
 #      有 ψ 層時先從條件後驗 ψ | φ ~ N(ψ̂(φ), H_ψ(φ)^{-1}) 抽 ψ（Cholesky），再在抽出的 ψ 上做 SIR。
 
-lumos_draws <- function(fit, sampler = c("chees_hmc", "mala"), n_chains = 16L, n_warmup = 100L, n_samples = 100L,
+lumos_draws <- function(fit, sampler = c("chees_hmc", "mala", "ghmc", "meads"), n_chains = 16L, n_warmup = 100L, n_samples = 100L,
                       step_size = 0.25, target_accept = NULL, precond = NULL, init_sd = 0.2,
                       seed = 1L, threads = NULL, natural = TRUE, units = FALSE, unit_draws = 100L, trace = FALSE, ...) {
   if (!inherits(fit, "lumos_fit")) stop("lumos_draws: `fit` must be an lumos_fit object from lumos_fit()", call. = FALSE)
   sampler <- match.arg(sampler)
-  sampler_fn <- if (sampler == "mala") lumos_batched_mala else lumos_chees_hmc
+  sampler_fn <- switch(sampler, mala = lumos_batched_mala, chees_hmc = lumos_chees_hmc, lumos_ghmc)
   spec <- fit$spec
   psi <- spec$psi
   th <- setdiff(names(fit$par), psi)
@@ -226,6 +226,7 @@ lumos_draws <- function(fit, sampler = c("chees_hmc", "mala"), n_chains = 16L, n
     trace = trace
   )
   if (!is.null(target_accept)) args$target_accept <- target_accept
+  if (sampler %in% c("ghmc", "meads")) args$adapt <- if (sampler == "meads") "meads" else "dual_averaging"
   extra_dots <- list(...)
   if (length(extra_dots) > 0L) args <- utils::modifyList(args, extra_dots)
   res <- do.call(sampler_fn, args)

@@ -1,3 +1,12 @@
+# lumos 0.7.1
+
+* New sampler `lumos_ghmc()`: generalized HMC (Horowitz 1991), one leapfrog step per iteration with a partial momentum
+  refresh, so it costs about as much as MALA per iteration but keeps its direction across iterations. Two ways to tune
+  it: `adapt = "dual_averaging"` (one step size for a target acceptance rate) and `adapt = "meads"` (Hoffman and
+  Sountsov 2022: chains in folds, each fold tuned from a neighboring fold). The accept/reject step uses a fresh uniform
+  value each iteration; `persistent = TRUE` uses Neal's (2020) persistent uniform value as in the MEADS paper.
+* `lumos_draws(sampler = )` takes `"ghmc"` and `"meads"` besides `"chees_hmc"` and `"mala"`.
+
 # lumos 0.7.0
 
 * The estimation engines moved here from jaba.torch 0.4.6: `lumos_setup()`, `lumos_fit()` (`objective = "mml"`,
