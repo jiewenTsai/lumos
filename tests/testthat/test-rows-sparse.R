@@ -36,6 +36,40 @@ test_that("rows: psi entering through exp() keeps the row by row Hessian, and ou
   for (k in c(1L, 4L)) expect_equal(o[[2]][k], fd1(\(v) g(0.1, replace(num(psi), k, v)), num(psi)[k]), tolerance = 1e-7)
 })
 
+test_that("rows: a cut tensor linear in psi beside one through exp() (random-item TPPCM, 2026-12-22)", {
+  # 0.8.1 stopped at the first evaluation ("element 0 of tensors does not require grad"): h'' was taken of the
+  # linear tensor too, whose d/dpsi has no graph
+  skip_if_no_torch()
+  testthat::skip_if_not(lumos_ad_available(), "lumos built without the function transforms")
+  set.seed(5)
+  n <- 40L
+  J <- 4L
+  y <- f64(matrix(rbinom(n * J, 1, 0.5), n, J))
+  gh <- elgm_gh(15)
+  z <- f64(sqrt(2) * gh$x)$view(c(1, 1, 15))$expand(c(n, 1, 15))
+  lw <- f64(log(gh$w) + gh$x^2 + 0.5 * log(2))$unsqueeze(1)
+  lj <- function(p, psi, u) {
+    v <- u$squeeze(3)                                                    # [Q, n]
+    la <- psi[1:J]
+    b <- psi[(J + 1):(2 * J)]
+    eta <- la$exp() * v$unsqueeze(3) - b + p[1]                           # slope exp(la[j]) (nonlinear), intercept b[j] (linear)
+    ((y * eta - torch::nnf_softplus(eta))$sum(dim = 3) - 0.5 * v * v - 0.5 * log(2 * pi))$t()
+  }
+  mk <- \(rows) lumos_unit_marginal(list(list(one = lj, all = lj, nodes = z, logw = lw)), f64(0), f64(rep(0, 2 * J)), rows = rows)
+  a <- mk(TRUE)
+  b <- mk(FALSE)
+  psi <- f64(c(-0.3, 0.1, 0.2, 0.4, 0.5, -0.2, 0, 0.3))
+  Ha <- num(a("fgh", f64(0.1), psi)[[3]])
+  Hb <- num(b("fgh", f64(0.1), psi)[[3]])
+  expect_equal(Ha, Hb, tolerance = 1e-4)
+  expect_gt(max(abs(Ha - Hb)), 0)
+  M <- f64(diag(2 * J) * 0.3 + 0.05)
+  g <- function(p0, s0) sum(num(M) * num(a("fgh", f64(p0), f64(s0))[[3]])) / 2 + num(a("f", f64(p0), f64(s0))[[1]])
+  o <- lapply(a("outer", f64(0.1), psi, M), num)
+  expect_equal(o[[1]], fd1(\(v) g(v, num(psi)), 0.1), tolerance = 1e-7)
+  for (k in c(2L, 6L)) expect_equal(o[[2]][k], fd1(\(v) g(0.1, replace(num(psi), k, v)), num(psi)[k]), tolerance = 1e-7)
+})
+
 test_that("d = 0: laplace_grad with the coloured Hessian equals the dense one (diagonal and a dense column)", {
   skip_if_no_torch()
   testthat::skip_if_not(lumos_ad_available(), "lumos built without the function transforms")

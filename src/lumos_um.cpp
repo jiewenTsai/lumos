@@ -679,7 +679,8 @@ Tensor rows_hess(const Comp& c, const Tensor& x, const Tensor& logw, const Tenso
       Tensor u = torch::autograd::grad({pre}, {par_in}, {w}, true, true, true)[0];
       if (!u.defined() || !u.requires_grad()) continue;
       Tensor jv = torch::autograd::grad({u.sum()}, {w}, {}, true, true, true)[0];  // [pre], = sum_k dpre/dpsi_k
-      Tensor u2 = torch::autograd::grad({jv}, {par_in}, {w}, true, true, true)[0];
+      // a cut tensor that is linear in psi beside a nonlinear one: its d/dpsi is a constant (no graph), its h'' is 0
+      Tensor u2 = jv.requires_grad() ? torch::autograd::grad({jv}, {par_in}, {w}, true, true, true)[0] : Tensor();
       Tensor h2 = u2.defined() && u2.requires_grad() ? torch::autograd::grad({u2.sum()}, {w}, {}, true, graph, true)[0] : Tensor();
       if (!graph) jv = jv.detach();
       Tensor jf = jv.flatten().unsqueeze(1);
@@ -814,12 +815,20 @@ Vec derive_rows(Chunk& ch, int mode, const Tensor& p0, const Tensor& psi0, const
   if (c.rows_state == 0) {
     bool ok = rows_setup(c, x, ch.logw, p0, psi0);
     if (ok) {
-      Tensor psi = psi0.detach().clone().requires_grad_(true);
-      Tensor Hs = rows_hess(c, x, ch.logw, p0.detach(), psi, false).detach(), Hr = fixed_hess(c, x, ch.logw, p0, psi0);
-      double d = (Hs - Hr).abs().max().item<double>(), sc = 1 + Hr.abs().max().item<double>();
-      if (!(d <= 1e-8 * sc)) {
-        ok = false;
-        c.rows_why = "the row by row Hessian differs from the one taken element by element (" + std::to_string(d / sc) + ")";
+      // checked at the start and at a fixed moved point: at the start psi is often 0, where exp(psi) and its derivatives
+      // are all 1 and an error in the curvature term would not show
+      Tensor mv = at::sin(at::arange(1, psi0.size(0) + 1, psi0.options()) * 1.7) * 0.4;
+      for (int pt = 0; ok && pt < 2; ++pt) {
+        Tensor psi_c = pt == 0 ? psi0.detach() : (psi0.detach() + mv);
+        Tensor xc = pt == 0 ? x : fixed_nodes(c, ch.z, p0.detach(), psi_c, false);
+        Tensor psi = psi_c.clone().requires_grad_(true);
+        Tensor Hs = rows_hess(c, xc, ch.logw, p0.detach(), psi, false).detach(), Hr = fixed_hess(c, xc, ch.logw, p0, psi_c);
+        double d = (Hs - Hr).abs().max().item<double>(), sc = 1 + Hr.abs().max().item<double>();
+        if (!(d <= 1e-8 * sc)) {
+          ok = false;
+          c.rows_why = "the row by row Hessian differs from the one taken element by element (" + std::to_string(d / sc) +
+                       (pt == 0 ? ", at the start)" : ", at a moved point)");
+        }
       }
     }
     if (ok && c.pool) {

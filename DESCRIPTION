@@ -1,6 +1,6 @@
 Package: lumos
 Title: Scientific Float64 Primitives, Bijectors, Quadrature, and Batched Engines for R torch
-Version: 0.8.2
+Version: 0.8.3
 Authors@R: person("Jie-Wen", "Tsai", email = "tsai.jiewen@gmail.com", role = c("aut", "cre", "cph"))
 Description: Provides strict float64/int64 primitives, numerically guarded
     log-density functions, differentiable tensor bijectors with exact Jacobians,

@@ -1,3 +1,12 @@
+# lumos 0.8.3
+
+- Fix: the row by row Hessian in psi (0.8.1) stopped at the first evaluation when a tensor linear in psi sat beside
+  one that is a nonlinear function of psi (a random-item TPPCM: intercepts `b[i, ]` and slopes `exp(la[i, ])`),
+  with "element 0 of tensors does not require grad". The curvature term of a linear tensor is now 0. The TPPCM
+  400 x 10 fit takes 11.4 s (32.9 s with 0.8.0, which did not use the rows here).
+- The row by row Hessian is checked against the one taken element by element at the start and at a fixed moved
+  point: the start is often psi = 0, where exp(psi) and its derivatives are all 1.
+
 # lumos 0.8.2
 
 - `lumos_fit()` results keep the outer optimizer's `counts` (function and gradient evaluations), which were computed
