@@ -6,6 +6,15 @@
   derivatives), and the curvature term `sum dF/dh * h''` is added the same way. Before, such models fell back to one
   backward pass per element of `psi`. On a 2PL with item-side empirical Bayes (400 persons, 40 items, `la` Laplace) the
   fit with standard errors goes from 50.8 s to 4.2 s with the same estimates and standard errors (to 4e-9).
+- The row by row Hessian in `p` (`hess_fixed`, used for MML standard errors) now also takes tensors with several
+  elements per unit and node whose second derivatives couple, such as the categories of a `categorical()` or
+  `partial_credit()` response under a softmax. One pass with fixed pseudo-random weights tells whether the elements of a
+  cell couple; only then is there one pass per place in the cell, so that each cross term goes to its own pair (before,
+  they were all put on the element's own pair, the check found a relative error of 0.07 to 0.5, and the general
+  algorithm was used). Tensors without coupling (one bernoulli per item) keep the single pass. On the four golden
+  polytomous models the estimates are unchanged and the standard errors now come from the fixed-node Hessian like
+  the other MML models (they move by at most 1e-3 relative). `LUMOS_UM_ROWS_FULLCHECK=1` compares every row by row
+  Hessian in `p` with the element by element one and logs the difference (diagnostic, slow).
 - The d = 0 engine's outer gradient of the Laplace objective (`laplace_grad`) uses the sparsity pattern of the Hessian
   in `psi`: columns are coloured so that columns of one colour share no row, and one Hessian-vector product per colour
   replaces the dense Hessian with a graph. Columns read by every row (a shared `psi`) get a colour each. The pattern is

@@ -81,6 +81,7 @@ using Vec = std::vector<Tensor>;
 struct RowsPool {
   std::mutex mu;
   std::atomic<int> outer{0};  // row by row Hessian in p: 0 not tried, 1 usable, -1 not usable
+  std::atomic<int> couple[2] = {{-1}, {-1}};  // per input (p, psi): elements of one cell couple (-1 not known, 0 no, 1 yes)
   std::vector<std::vector<Vec>> sets;
 };
 struct Comp {
@@ -100,6 +101,7 @@ struct Comp {
   // psi only: a cut tensor is a nonlinear elementwise function of psi (each element reads one element of psi, e.g. exp(la)[item]).
   // Its d/dpsi is then taken again at every call, in the graph, and the curvature sum dF/dh * h'' is added (exact, by AD)
   bool rows_nonlin = false;
+  std::vector<int64_t> rows_slots;  // per cut tensor: elements per unit and node (1 for the usual [n, Q] tensors)
   bool rows_red = false;  // all cut tensors spread the same way: the pair sums can be taken after summing over the nodes
   Vec rows_cell, rows_col, rows_jac;  // per cut tensor: unit * Q + node [E], column of psi [E, m] (K: none), d/dpsi [E, m]
 };
@@ -582,7 +584,74 @@ bool rows_setup(Comp& c, const Tensor& x, const Tensor& logw, const Tensor& p0, 
     c.rows_pjac.push_back(jv);
     if (c.rows_odd[b]) c.rows_pJ[b] = J;
   }
+  // several elements per unit and node (a [n, Q, K] tensor: the K categories of one response). Their second derivatives
+  // couple within a cell (softmax), so the pairs are taken per position in the cell (rows_hess). They must lie [unit, node, ...]
+  c.rows_slots.assign(cut.wide.size(), 1);
+  for (size_t b = 0; b < cut.wide.size(); ++b) {
+    int64_t E = cut.wide[b].numel();
+    if (c.rows_odd[b] || E <= n * Q) continue;
+    // the layout is checked only if the elements of a cell turn out to couple (below)
+    int64_t m = E % (n * Q) == 0 ? E / (n * Q) : -1;
+    if (m > 0 && !at::equal(c.rows_cell[b], at::arange(E, c.rows_cell[b].options()).div(m, "floor"))) m = -1;
+    c.rows_slots[b] = m;
+  }
+  bool multi = false;
+  for (int64_t m : c.rows_slots) multi = multi || m != 1;
+  // Do the elements of one cell couple (a softmax over categories), or is the second derivative diagonal in the place (one
+  // bernoulli per item)? Only coupling needs one pass per place. One pass with fixed pseudo-random weights r tells:
+  // without coupling, d/dw_d of sum_b r_b * g_b equals sum_b r_b * (d/dw_d of sum g_b). Kept in the pool once known.
+  if (multi) {
+    int known = c.pool ? c.pool->couple[ip].load() : -1;
+    if (known < 0) {
+      Vec gw = grad(lj.sum(), cut.wide, true, true);
+      Tensor probe_y = at::zeros({}, lj.options());
+      std::vector<Tensor> r(cut.wide.size());
+      for (size_t b = 0; b < cut.wide.size(); ++b) {
+        if (c.rows_odd[b]) continue;
+        r[b] = (at::arange(1, gw[b].numel() + 1, lj.options()) * (12.9898 + 7.0 * b)).sin().view_as(gw[b]);
+        probe_y = probe_y + (gw[b] * r[b]).sum();
+      }
+      Vec pr = grad(probe_y, cut.wide, false, true);
+      std::vector<Tensor> expect(cut.wide.size());
+      bool same_shape = true;
+      for (size_t b = 0; b < cut.wide.size(); ++b) {
+        if (c.rows_odd[b]) continue;
+        Vec hb = grad(gw[b].sum(), cut.wide, false, true);
+        for (size_t d = 0; d < cut.wide.size(); ++d) {
+          if (c.rows_odd[d]) continue;
+          if (hb[d].numel() != r[b].numel()) { same_shape = false; continue; }
+          Tensor t = hb[d].flatten() * r[b].flatten();
+          expect[d] = expect[d].defined() ? expect[d] + t : t;
+        }
+      }
+      double diff = 0, sc = 0;
+      for (size_t d = 0; d < cut.wide.size(); ++d) {
+        if (c.rows_odd[d] || !expect[d].defined()) continue;
+        diff = std::max(diff, (pr[d].flatten() - expect[d]).abs().max().item<double>());
+        sc = std::max(sc, pr[d].abs().max().item<double>());
+      }
+      known = (!same_shape || diff > 1e-10 * (1 + sc)) ? 1 : 0;
+      if (c.pool) c.pool->couple[ip] = known;
+    }
+    if (known == 0) {
+      std::fill(c.rows_slots.begin(), c.rows_slots.end(), 1);
+      multi = false;
+    }
+    for (int64_t m : c.rows_slots)
+      if (m < 0) {
+        c.rows_why = "the elements of one unit and node couple, and a tensor that carries them is not laid out [unit, node, ...]";
+        return false;
+      }
+  }
+  // with several elements per cell somewhere, the partner of an element is found by its place: every [n, Q] tensor must sit in the cell of its place too
+  for (size_t b = 0; multi && b < cut.wide.size(); ++b)
+    if (!c.rows_odd[b] && c.rows_slots[b] == 1 && !at::equal(c.rows_cell[b], at::arange(cut.wide[b].numel(), c.rows_cell[b].options()))) {
+      c.rows_why = "a tensor with several elements per unit and node sits beside one that is not laid out [unit, node]";
+      return false;
+    }
   c.rows_red = std::getenv("LUMOS_UM_NO_RED") == nullptr;
+  for (size_t b = 0; c.rows_red && b < c.rows_slots.size(); ++b)
+    if (c.rows_slots[b] > 1) c.rows_red = false;
   for (size_t b = 0; c.rows_red && b < c.rows_ridx.size(); ++b)
     if (!c.rows_odd[b]) c.rows_red = c.rows_pcol[b].size(0) == c.rows_pcol[main].size(0) && at::equal(c.rows_ridx[b], c.rows_ridx[main]);
   return true;
@@ -620,6 +689,7 @@ Tensor rows_hess(const Comp& c, const Tensor& x, const Tensor& logw, const Tenso
     }
   }
   auto odd = [&](int64_t b) { return !c.rows_odd.empty() && c.rows_odd[b]; };
+  auto slots = [&](int64_t b) { return c.rows_slots.empty() ? (int64_t)1 : c.rows_slots[b]; };
   Tensor flat = at::zeros({n * Q * K1}, lj.options()), flat2 = at::zeros({K1 * K1}, lj.options()), pif = pi.flatten();
   for (int64_t b = 0; b < B; ++b) {
     Tensor gb = g[b].flatten();
@@ -640,10 +710,31 @@ Tensor rows_hess(const Comp& c, const Tensor& x, const Tensor& logw, const Tenso
                                     wr * pjac[b].select(1, j) * pjac[d].select(1, j2));
         continue;
       }
+      if (slots(b) > 1 || slots(d) > 1) continue;  // done below, per position in the cell
       for (int64_t j = 0; j < c.rows_col[b].size(1); ++j)
         for (int64_t j2 = 0; j2 < c.rows_col[d].size(1); ++j2)
           flat2 = flat2.index_add(0, c.rows_col[b].select(1, j) * K1 + c.rows_col[d].select(1, j2),
                                   wbd * jac[b].select(1, j) * jac[d].select(1, j2));
+    }
+    // b or d has several elements per cell: one pass per position s of b in the cell gives, for every element e of d, the
+    // second derivative with the element of b at position s of the same cell (its partner), so cross terms go to the right pair
+    bool any_multi = slots(b) > 1;
+    for (int64_t d = 0; d < B && !any_multi; ++d) any_multi = !odd(d) && slots(d) > 1;
+    if (!any_multi) continue;
+    int64_t mb = slots(b);
+    for (int64_t sl = 0; sl < mb; ++sl) {
+      Tensor mask = at::arange(g[b].numel(), lj.options()).remainder(mb).eq(sl).to(lj.dtype()).view_as(g[b]);
+      Vec hs2 = mb == 1 ? hs : grad((g[b] * mask).sum(), cut.wide, graph, true);
+      for (int64_t d = 0; d < B; ++d) {
+        if (odd(d) || (slots(b) == 1 && slots(d) == 1)) continue;
+        Tensor cd = c.rows_cell[d];
+        Tensor partner = cd * mb + sl;  // the element of b at position sl in the cell of each element of d
+        Tensor wbd = hs2[d].flatten() * pif.index_select(0, cd);
+        Tensor colb = c.rows_col[b].index_select(0, partner), jb = jac[b].index_select(0, partner);
+        for (int64_t j = 0; j < colb.size(1); ++j)
+          for (int64_t j2 = 0; j2 < c.rows_col[d].size(1); ++j2)
+            flat2 = flat2.index_add(0, colb.select(1, j) * K1 + c.rows_col[d].select(1, j2), wbd * jb.select(1, j) * jac[d].select(1, j2));
+      }
     }
   }
   Tensor G = flat.view({n, Q, K1}).narrow(2, 0, K), Gw = G * pi.unsqueeze(2), gbar = Gw.sum(1);
@@ -809,7 +900,14 @@ Tensor hess_p_rows(Chunk& ch, const Tensor& p0, const Tensor& psi0) {
       c0.pool->outer = 1;
     }
   }
-  return rows_hess(c, x, ch.logw, p0.detach().clone().requires_grad_(true), psi0.detach(), false, 0).detach();
+  Tensor Hrows = rows_hess(c, x, ch.logw, p0.detach().clone().requires_grad_(true), psi0.detach(), false, 0).detach();
+  if (std::getenv("LUMOS_UM_ROWS_FULLCHECK")) {
+    Tensor Hr = fixed_hess(c, x, ch.logw, p0, psi0, 0);
+    char buf[200];
+    std::snprintf(buf, sizeof(buf), "full-chunk check: n %lld, max diff %.3g, scale %.3g\n", (long long)x.size(1), (Hrows - Hr).abs().max().item<double>(), Hr.abs().max().item<double>());
+    um_log(buf);
+  }
+  return Hrows;
 }
 
 // mode 0: f. 1: f, df/dpsi. 2: f, df/dpsi, d2f/dpsi2. 3: d/d(p, psi) of f + 1/2 sum(M * d2f/dpsi2), M fixed.

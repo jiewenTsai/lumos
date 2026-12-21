@@ -65,3 +65,32 @@ test_that("d = 0: laplace_grad with the coloured Hessian equals the dense one (d
   expect_equal(a, b, tolerance = 1e-10)
   expect_true(all(is.finite(a)))
 })
+
+test_that("rows in p: categories that couple through a softmax get their cross terms (hess_fixed close to hess, not equal)", {
+  skip_if_no_torch()
+  testthat::skip_if_not(lumos_ad_available(), "lumos built without the function transforms")
+  set.seed(6)
+  n <- 60L
+  J <- 3L
+  K <- 3L
+  ycat <- matrix(sample.int(K, n * J, replace = TRUE), n, J)
+  oh <- f64(array(outer(c(ycat), seq_len(K), "==") * 1, c(n, J, K)))       # [n, J, K]
+  gh <- elgm_gh(11)
+  z <- f64(sqrt(2) * gh$x)$unsqueeze(1L)
+  lw <- f64(log(gh$w) + gh$x^2 + 0.5 * log(2))
+  lj <- function(p, psi, u, y_dat) {
+    v <- u$squeeze(3L)$t()                                      # [n, Q]
+    a <- p[1:(J * K)]$view(c(J, K))
+    cc <- p[(J * K + 1):(2 * J * K)]$view(c(J, K))
+    eta <- a * v$unsqueeze(3L)$unsqueeze(4L) + cc               # [n, Q, J, K]
+    (y_dat$unsqueeze(2L) * torch::nnf_log_softmax(eta, dim = 4L))$sum(dim = c(3L, 4L)) - 0.5 * v * v - 0.5 * log(2 * pi)
+  }
+  p <- f64(c(rnorm(J * K, 0.5, 0.3), rnorm(J * K, 0, 0.5)))
+  f <- lumos_unit_marginal_data(lj, list(oh), z, lw, p * 0, chunk = 30L)
+  Hf <- num(f("hess_fixed", p)[[1]])
+  H <- num(f("hess", p)[[1]])
+  expect_equal(Hf, H, tolerance = 1e-2)
+  expect_gt(max(abs(Hf - H)), 0)                    # the rows route (nodes held fixed), not the general one
+  P <- 2L * J * K
+  expect_equal(matrix(Hf, P), t(matrix(Hf, P)), tolerance = 1e-12)
+})
