@@ -1,3 +1,19 @@
+# lumos 0.8.4
+
+- Units without a latent of their own (d = 0, crossed random effects): the psi Hessian inside the inner Newton
+  steps is now built from the sparse colouring (nc Hessian-vector products in one batched backward pass) instead
+  of a dense pass per element of psi. The dense Hessian, still used for the plan and the checks, is taken in blocks
+  of `getOption("lumos.hess_block", 64)` directions, so its memory no longer grows with q. The coloured trace
+  term of the Laplace gradient runs as one batched backward pass. The coloured Hessian is checked against the dense
+  one at first use (start and a moved point); on a mismatch the dense one is used.
+  CCREM 1000 x 30 (q = 1030): 26.2 s / 3.9 GB peak to 5.4 s / 1.2 GB, same optimization path and objective.
+- Fix (found by an external review): with a cut tensor nonlinear in psi, every cut tensor's d/dpsi was taken again
+  as one column, so a linear tensor whose elements read two elements of psi stopped with "index out of range".
+  Only the nonlinear tensors are redone now.
+- The rows check at the moved point keeps the nodes of the start (the identity holds for any fixed nodes); finding
+  a new mode there could fail on models that fit fine.
+- `LUMOS_DEBUG_MEM=1` prints resident memory at the stages of the d = 0 engine (Linux).
+
 # lumos 0.8.3
 
 - Fix: the row by row Hessian in psi (0.8.1) stopped at the first evaluation when a tensor linear in psi sat beside

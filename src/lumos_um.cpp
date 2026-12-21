@@ -101,6 +101,7 @@ struct Comp {
   // psi only: a cut tensor is a nonlinear elementwise function of psi (each element reads one element of psi, e.g. exp(la)[item]).
   // Its d/dpsi is then taken again at every call, in the graph, and the curvature sum dF/dh * h'' is added (exact, by AD)
   bool rows_nonlin = false;
+  std::vector<char> rows_nonlin_b;  // per cut tensor: nonlinear in psi (only these get d/dpsi and h'' again at each call)
   std::vector<int64_t> rows_slots;  // per cut tensor: elements per unit and node (1 for the usual [n, Q] tensors)
   bool rows_red = false;  // all cut tensors spread the same way: the pair sums can be taken after summing over the nodes
   Vec rows_cell, rows_col, rows_jac;  // per cut tensor: unit * Q + node [E], column of psi [E, m] (K: none), d/dpsi [E, m]
@@ -517,6 +518,7 @@ bool rows_setup(Comp& c, const Tensor& x, const Tensor& logw, const Tensor& p0, 
   c.rows_pjac.clear();
   c.rows_red = false;
   c.rows_nonlin = false;
+  c.rows_nonlin_b.assign(cut.wide.size(), 0);
   for (size_t b = 0; b < cut.wide.size(); ++b) {
     Tensor a0 = g0[b].flatten(), ok = a0.ne(0), den = at::where(ok, a0, at::ones_like(a0));
     Tensor un = g1[b].flatten() / den, nd = g2[b].flatten() / den;
@@ -570,7 +572,10 @@ bool rows_setup(Comp& c, const Tensor& x, const Tensor& logw, const Tensor& p0, 
       c.rows_why = "a tensor that carries psi is not linear in psi, and one of its elements reads several elements of psi";
       return false;
     }
-    if (nonlin_b) c.rows_nonlin = true;
+    if (nonlin_b) {
+      c.rows_nonlin = true;
+      c.rows_nonlin_b[b] = 1;
+    }
     auto tk = nz.to(at::kDouble).topk(m, 1);
     Tensor col = std::get<1>(tk), has = std::get<0>(tk).gt(0);
     Tensor jv = at::where(has, J.gather(1, col), at::zeros_like(std::get<0>(tk)));
@@ -673,13 +678,14 @@ Tensor rows_hess(const Comp& c, const Tensor& x, const Tensor& logw, const Tenso
   const Tensor& par_in = ip == 0 ? p : psi;
   if (ip == 1 && c.rows_nonlin) {
     for (int64_t b = 0; b < B; ++b) {
+      // a tensor linear in psi keeps its fixed d/dpsi (it may read several elements of psi: [R, m] with m > 1)
+      if (b >= (int64_t)c.rows_nonlin_b.size() || !c.rows_nonlin_b[b]) continue;
       const Tensor& pre = cut.pre[b];
       if (!pre.requires_grad()) continue;
       Tensor w = at::zeros_like(pre).requires_grad_(true);
       Tensor u = torch::autograd::grad({pre}, {par_in}, {w}, true, true, true)[0];
       if (!u.defined() || !u.requires_grad()) continue;
       Tensor jv = torch::autograd::grad({u.sum()}, {w}, {}, true, true, true)[0];  // [pre], = sum_k dpre/dpsi_k
-      // a cut tensor that is linear in psi beside a nonlinear one: its d/dpsi is a constant (no graph), its h'' is 0
       Tensor u2 = jv.requires_grad() ? torch::autograd::grad({jv}, {par_in}, {w}, true, true, true)[0] : Tensor();
       Tensor h2 = u2.defined() && u2.requires_grad() ? torch::autograd::grad({u2.sum()}, {w}, {}, true, graph, true)[0] : Tensor();
       if (!graph) jv = jv.detach();
@@ -820,9 +826,10 @@ Vec derive_rows(Chunk& ch, int mode, const Tensor& p0, const Tensor& psi0, const
       Tensor mv = at::sin(at::arange(1, psi0.size(0) + 1, psi0.options()) * 1.7) * 0.4;
       for (int pt = 0; ok && pt < 2; ++pt) {
         Tensor psi_c = pt == 0 ? psi0.detach() : (psi0.detach() + mv);
-        Tensor xc = pt == 0 ? x : fixed_nodes(c, ch.z, p0.detach(), psi_c, false);
+        // the two Hessians are taken with the nodes held fixed, so they must agree at any nodes: keep x (a new mode at the
+        // moved point could fail)
         Tensor psi = psi_c.clone().requires_grad_(true);
-        Tensor Hs = rows_hess(c, xc, ch.logw, p0.detach(), psi, false).detach(), Hr = fixed_hess(c, xc, ch.logw, p0, psi_c);
+        Tensor Hs = rows_hess(c, x, ch.logw, p0.detach(), psi, false).detach(), Hr = fixed_hess(c, x, ch.logw, p0, psi_c);
         double d = (Hs - Hr).abs().max().item<double>(), sc = 1 + Hr.abs().max().item<double>();
         if (!(d <= 1e-8 * sc)) {
           ok = false;

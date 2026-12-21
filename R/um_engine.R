@@ -584,6 +584,14 @@ um_sandwich <- function(eng, par, H, h = 1e-4) {
 
 # d = 0 引擎（無單位層潛在變項）：涵蓋純外層 MLE/MAP、純 laplace()（透過 pass() 接 um_psi），
 # 以及純離散潛在類別 enumerate()（lj 為類別函數 list，各回傳 [n_unit, 1]）。
+# 除錯：LUMOS_DEBUG_MEM 設了就印目前與峰值的常駐記憶體（Linux /proc）
+um_dbg_mem <- function(tag) {
+  if (!nzchar(Sys.getenv("LUMOS_DEBUG_MEM")) || !file.exists("/proc/self/status")) return(invisible())
+  s <- readLines("/proc/self/status")
+  g <- function(k) as.numeric(gsub("[^0-9]", "", grep(k, s, value = TRUE))) / 1024
+  message(sprintf("[mem] %-26s rss %6.0f MB  peak %6.0f MB", tag, g("^VmRSS"), g("^VmHWM")))
+}
+
 um_engine_d0 <- function(lj = NULL, data = list(), prior = NULL, n_unit = 0L) {
   ljs <- if (is.null(lj)) NULL else if (is.function(lj)) list(lj) else lj
   has_cls <- !is.null(ljs) && length(ljs) > 0L
@@ -681,10 +689,12 @@ um_engine_d0 <- function(lj = NULL, data = list(), prior = NULL, n_unit = 0L) {
       }
       eval_t(cur)
     }
+    um_dbg_mem("tape: before")
     tp <- tryCatch(
       lumos_tape(f_tp, list(th0$clone()$requires_grad_(TRUE), ps0$clone()$requires_grad_(TRUE)), check = TRUE),
       error = \(e) NULL
     )
+    um_dbg_mem("tape: recorded")
     assign(key, tp, envir = tape_cache)
     tp
   }
@@ -698,8 +708,8 @@ um_engine_d0 <- function(lj = NULL, data = list(), prior = NULL, n_unit = 0L) {
       ps_r <- ps_v$clone()$requires_grad_(TRUE)
       y <- with_enable_grad(tp(th_v, ps_r))
       g <- um_grad(y, list(ps_r))[[1L]]
-      H <- lumos_hessian(\(z) tp(th_v, z))(ps_v)
-      return(list(f = y$detach(), g = g$detach(), H = (0.5 * (H + H$t()))$detach()))
+      H <- hess_psi(tp, th_v, ps_v, paste(c(th_nm, "|", psi_nm), collapse = ","))
+      return(list(f = y$detach(), g = g$detach(), H = H))
     }
     p <- lapply(par, \(t) t$detach()$clone()$requires_grad_(TRUE))
     y <- with_enable_grad(eval_t(p))
@@ -713,17 +723,20 @@ um_engine_d0 <- function(lj = NULL, data = list(), prior = NULL, n_unit = 0L) {
   # 取代對每個 ψ 元素各一次的稠密 Hessian。稠密的欄（共用的 ψ 被所有資料讀到）各自一色，它們所在的列不參與著色，
   # 該處元素由對稱性從稠密欄取得（權重加倍）。第一次使用時和稠密算法比對，不一致或顏色數超過 q / 2 就不用
   colour_cache <- new.env(parent = emptyenv())
+  lg_checked <- new.env(parent = emptyenv())
   colour_plan <- function(tp, th_v, ps_v, key) {
     if (exists(key, envir = colour_cache, inherits = FALSE)) return(get(key, envir = colour_cache, inherits = FALSE))
     plan <- NULL
     if (!nzchar(Sys.getenv("LUMOS_NO_COLOUR"))) {
       # 型樣取兩點的聯集：目前的點與一個固定擾動的點。起始值（ψ 全為 0 等）常有恰好為 0 的元素，只看一點會漏掉
-      Hm <- as.matrix(lumos_hessian(\(z) tp(th_v, z))(ps_v)$cpu())
+      um_dbg_mem("plan: before")
+      Hm <- as.matrix(hess_dense_chunked(tp, th_v, ps_v)$cpu())
+      um_dbg_mem("plan: dense H")
       q <- nrow(Hm)
       jit <- function(v, s) if (v$numel()) v + s * torch_sin(12.9898 * torch_arange(1, v$numel(), dtype = v$dtype, device = v$device) + 78.233) else v
       th_j <- jit(th_v, 0.05)
       ps_j <- jit(ps_v, 0.3)
-      Hj <- tryCatch(as.matrix(lumos_hessian(\(z) tp(th_j, z))(ps_j)$cpu()), error = \(e) NULL)
+      Hj <- tryCatch(as.matrix(hess_dense_chunked(tp, th_j, ps_j)$cpu()), error = \(e) NULL)
       if (is.null(Hj) || !all(is.finite(Hj))) {
         assign(key, NULL, envir = colour_cache)
         return(NULL)
@@ -758,6 +771,13 @@ um_engine_d0 <- function(lj = NULL, data = list(), prior = NULL, n_unit = 0L) {
         # um_t()：張量要有自己的記憶體（2026-12-21 又遇到一次：S 在求值之間變成 0，結果每次不同）
         plan <- list(nc = nc, J = J, wt = wt, S = um_t(matrix(S, q, nc))$to(device = ps_v$device))
         plan$check <- list(th = th_j, ps = ps_j, H = Hj)
+        # H 本身由各色的 Hessian 乘向量組回：第 k 色的乘積在列 i 的值是欄 J[i, k] 的元素；稠密欄的列（D）在其他欄
+        # 沒有取到，由對稱性從稠密欄補
+        ii <- which(J > 0L)
+        rc <- cbind(row(J)[ii], J[ii])
+        filled <- matrix(FALSE, q, q)
+        filled[rc] <- TRUE
+        plan$h_idx <- list(rc = rc, kr = cbind(col(J)[ii], row(J)[ii]), fill_t = which(!filled))
       }
     }
     assign(key, plan, envir = colour_cache)
@@ -770,12 +790,64 @@ um_engine_d0 <- function(lj = NULL, data = list(), prior = NULL, n_unit = 0L) {
     i <- which(plan$J > 0)
     Wc[i] <- Wm[cbind(row(plan$J)[i], plan$J[i])] * plan$wt[i]
     Wc <- um_t(Wc)$to(device = g$device)
-    tot <- torch_zeros(1L, dtype = g$dtype, device = g$device)$squeeze(1L)
-    for (k in seq_len(plan$nc)) {
-      hv <- um_grad((g * plan$S[, k])$sum(), list(ps_r), graph = TRUE)[[1L]]
-      tot <- tot + (hv * Wc[, k])$sum()
+    # nc 個 Hessian 乘向量一次批次反傳（帶圖），取代 nc 次各自帶圖的反傳
+    HV <- lumos_batched_grad(g, ps_r, plan$S$t()$contiguous(), retain_graph = TRUE, create_graph = TRUE)   # [nc, q]
+    0.5 * (HV * Wc$t())$sum()
+  }
+
+  # 稠密的 ψ Hessian，分塊求：每塊 block 個方向一次批次反傳。記憶體和 block 成正比，不隨 q 成長
+  # （lumos_hessian 一次帶 q 個方向：CCREM 1000 x 30 的 q = 1030 時峰值 3.8 GB，2026-12-22）
+  hess_dense_chunked <- function(tp, th_v, ps_v, block = getOption("lumos.hess_block", 64L)) {
+    q <- ps_v$numel()
+    ps_r <- ps_v$clone()$requires_grad_(TRUE)
+    with_enable_grad({
+      g <- um_grad(tp(th_v, ps_r), list(ps_r), graph = TRUE)[[1L]]
+      if (!g$requires_grad) return(torch_zeros(c(q, q), dtype = ps_v$dtype, device = ps_v$device))
+      E <- torch_eye(q, dtype = ps_v$dtype, device = ps_v$device)
+      blocks <- split(seq_len(q), ceiling(seq_len(q) / block))
+      torch_cat(lapply(blocks, \(ix) lumos_batched_grad(g, ps_r, E[ix, , drop = FALSE], retain_graph = TRUE)$detach()), 1L)
+    })
+  }
+  # 著色計畫組回的 H：nc 次 Hessian 乘向量（一次批次反傳），q 很大而 H 稀疏時取代 q 次
+  hess_colour <- function(plan, tp, th_v, ps_v) {
+    q <- ps_v$numel()
+    ps_r <- ps_v$clone()$requires_grad_(TRUE)
+    HV <- with_enable_grad({
+      g <- um_grad(tp(th_v, ps_r), list(ps_r), graph = TRUE)[[1L]]
+      if (!g$requires_grad) return(torch_zeros(c(q, q), dtype = ps_v$dtype, device = ps_v$device))
+      lumos_batched_grad(g, ps_r, plan$S$t()$contiguous(), retain_graph = TRUE)$detach()
+    })
+    HVm <- as.matrix(HV$cpu())                     # [nc, q]
+    Hm <- matrix(0, q, q)
+    Hm[plan$h_idx$rc] <- HVm[plan$h_idx$kr]
+    Hm[plan$h_idx$fill_t] <- t(Hm)[plan$h_idx$fill_t]
+    um_t(0.5 * (Hm + t(Hm)))$to(device = ps_v$device)
+  }
+  # fgh_psi 的 H：有著色計畫就用它，第一次在目前的點與擾動點都和稠密的比對，不一致就整個計畫不用
+  h_checked <- new.env(parent = emptyenv())
+  hess_psi <- function(tp, th_v, ps_v, key) {
+    plan <- colour_plan(tp, th_v, ps_v, key)
+    if (!is.null(plan) && !is.null(plan$h_idx)) {
+      H <- hess_colour(plan, tp, th_v, ps_v)
+      if (exists(key, envir = h_checked, inherits = FALSE)) return(H)
+      um_dbg_mem("H check: coloured")
+      ref <- hess_dense_chunked(tp, th_v, ps_v)
+      um_dbg_mem("H check: dense")
+      ok <- max(abs(as.matrix((H - 0.5 * (ref + ref$t()))$cpu()))) <= 1e-8 * (1 + max(abs(as.matrix(ref$cpu()))))
+      if (ok) {
+        Hj <- as.matrix(hess_colour(plan, tp, plan$check$th, plan$check$ps)$cpu())
+        Hr <- 0.5 * (plan$check$H + t(plan$check$H))
+        ok <- all(is.finite(Hj)) && max(abs(Hj - Hr)) <= 1e-8 * (1 + max(abs(Hr)))
+      }
+      if (ok) {
+        assign(key, TRUE, envir = h_checked)
+        return(H)
+      }
+      assign(key, NULL, envir = colour_cache)
+      return((0.5 * (ref + ref$t()))$detach())
     }
-    0.5 * tot
+    H <- hess_dense_chunked(tp, th_v, ps_v)
+    (0.5 * (H + H$t()))$detach()
   }
 
   laplace_grad_colour <- function(plan, tp, th_v, ps_v, Wd) {
@@ -802,13 +874,15 @@ um_engine_d0 <- function(lj = NULL, data = list(), prior = NULL, n_unit = 0L) {
     ps_v <- torch_cat(lapply(unname(par[psi_nm]), \(t) t$detach()$reshape(-1L)))
     Wd <- W$detach()
     key <- paste(c(th_nm, "|", psi_nm), collapse = ",")
-    fresh <- !exists(key, envir = colour_cache, inherits = FALSE)
     plan <- colour_plan(tp, th_v, ps_v, key)
+    fresh <- !exists(key, envir = lg_checked, inherits = FALSE)
     if (!is.null(plan)) {
       out <- laplace_grad_colour(plan, tp, th_v, ps_v, Wd)
       if (!fresh) return(out)
       # 第一次：在目前的點與擾動的點都和稠密算法比對（擾動點用它自己的 H⁻¹ 當 W）
+      um_dbg_mem("grad check: coloured")
       ref <- laplace_grad_dense(tp, th_v, ps_v, Wd)
+      um_dbg_mem("grad check: dense")
       ok <- !is.null(ref) && max(abs(out - ref)) <= 1e-8 * (1 + max(abs(ref)))
       if (ok) {
         Hs <- 0.5 * (plan$check$H + t(plan$check$H))
@@ -819,8 +893,7 @@ um_engine_d0 <- function(lj = NULL, data = list(), prior = NULL, n_unit = 0L) {
         ok <- !is.null(b) && all(is.finite(a)) && max(abs(a - b)) <= 1e-8 * (1 + max(abs(b)))
       }
       if (ok) {
-        plan$check <- NULL
-        assign(key, plan, envir = colour_cache)
+        assign(key, TRUE, envir = lg_checked)
         return(out)
       }
       assign(key, NULL, envir = colour_cache)
@@ -829,15 +902,33 @@ um_engine_d0 <- function(lj = NULL, data = list(), prior = NULL, n_unit = 0L) {
     laplace_grad_dense(tp, th_v, ps_v, Wd)
   }
 
-  laplace_grad_dense <- function(tp, th_v, ps_v, Wd) {
+  # ½ tr(W H) 分塊：每塊 block 列的 H 帶圖求出、乘上 W 的那幾列、反傳後放掉圖（和一次帶 q 個方向的
+  # lumos_hessian 是同一個量；記憶體和 block 成正比）
+  laplace_grad_dense <- function(tp, th_v, ps_v, Wd, block = getOption("lumos.hess_block", 256L)) {
     th_r <- th_v$clone()$requires_grad_(TRUE)
     ps_r <- ps_v$clone()$requires_grad_(TRUE)
-    H_g <- with_enable_grad(lumos_hessian(\(z) tp(th_r, z))(ps_r))
-    if (!isTRUE(H_g$requires_grad)) return(NULL)
-    y_g <- with_enable_grad(tp(th_r, ps_r))
-    half_tr <- 0.5 * (Wd * H_g)$sum()
-    a_th <- um_grad(y_g + half_tr, list(th_r))[[1L]]
-    a_ps <- um_grad(half_tr, list(ps_r))[[1L]]
+    q <- ps_v$numel()
+    a <- with_enable_grad({
+      y_g <- tp(th_r, ps_r)
+      g <- um_grad(y_g, list(ps_r), graph = TRUE)[[1L]]
+      if (!g$requires_grad) return(NULL)
+      acc <- um_grad(y_g, list(th_r, ps_r))
+      acc[[2L]] <- torch_zeros_like(ps_r)
+      E <- torch_eye(q, dtype = ps_v$dtype, device = ps_v$device)
+      for (ix in split(seq_len(q), ceiling(seq_len(q) / block))) {
+        Hb <- lumos_batched_grad(g, ps_r, E[ix, , drop = FALSE], retain_graph = TRUE, create_graph = TRUE)
+        gb <- um_grad(0.5 * (Wd[ix, , drop = FALSE] * Hb)$sum(), list(th_r, ps_r))
+        acc[[1L]] <- acc[[1L]] + gb[[1L]]
+        acc[[2L]] <- acc[[2L]] + gb[[2L]]
+        # R torch 的張量要等 R 回收才放掉：不收的話每塊的圖會一直累積（CCREM 1000 x 30 多 760 MB）
+        rm(Hb, gb)
+        gc(verbose = FALSE)
+      }
+      acc
+    })
+    if (is.null(a)) return(NULL)
+    a_th <- a[[1L]]
+    a_ps <- a[[2L]]
     v <- torch_matmul(Wd, a_ps$detach())
     th_r2 <- th_v$clone()$requires_grad_(TRUE)
     ps_r2 <- ps_v$clone()$requires_grad_(TRUE)

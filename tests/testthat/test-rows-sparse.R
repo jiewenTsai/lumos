@@ -70,6 +70,34 @@ test_that("rows: a cut tensor linear in psi beside one through exp() (random-ite
   for (k in c(2L, 6L)) expect_equal(o[[2]][k], fd1(\(v) g(0.1, replace(num(psi), k, v)), num(psi)[k]), tolerance = 1e-7)
 })
 
+test_that("rows: a linear tensor reading two elements of psi beside a nonlinear one keeps its own d/dpsi", {
+  # external review 2026-12-22: the nonlinear pass overwrote every cut tensor's d/dpsi with one column
+  skip_if_no_torch()
+  testthat::skip_if_not(lumos_ad_available(), "lumos built without the function transforms")
+  set.seed(7)
+  n <- 40L
+  J <- 3L
+  y <- f64(matrix(rbinom(n * J, 1, 0.5), n, J))
+  gh <- elgm_gh(15)
+  z <- f64(sqrt(2) * gh$x)$view(c(1, 1, 15))$expand(c(n, 1, 15))
+  lw <- f64(log(gh$w) + gh$x^2 + 0.5 * log(2))$unsqueeze(1)
+  lj <- function(p, psi, u) {
+    v <- u$squeeze(3)
+    la <- psi[1:J]
+    off <- psi[(J + 1):(2 * J)] + psi[2 * J + 1]                       # each intercept reads two elements of psi
+    eta <- la$exp() * v$unsqueeze(3) - off + p[1]
+    ((y * eta - torch::nnf_softplus(eta))$sum(dim = 3) - 0.5 * v * v - 0.5 * log(2 * pi))$t()
+  }
+  mk <- \(rows) lumos_unit_marginal(list(list(one = lj, all = lj, nodes = z, logw = lw)), f64(0), f64(rep(0, 2 * J + 1)), rows = rows)
+  a <- mk(TRUE)
+  b <- mk(FALSE)
+  psi <- f64(c(-0.3, 0.2, 0.4, 0.5, -0.2, 0.1, 0.3))
+  Ha <- num(a("fgh", f64(0.1), psi)[[3]])
+  Hb <- num(b("fgh", f64(0.1), psi)[[3]])
+  expect_equal(Ha, Hb, tolerance = 1e-4)       # nodes held fixed vs nodes moving with psi: close, not equal
+  expect_gt(max(abs(Ha - Hb)), 0)
+})
+
 test_that("d = 0: laplace_grad with the coloured Hessian equals the dense one (diagonal and a dense column)", {
   skip_if_no_torch()
   testthat::skip_if_not(lumos_ad_available(), "lumos built without the function transforms")
