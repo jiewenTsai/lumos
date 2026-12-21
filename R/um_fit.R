@@ -100,12 +100,15 @@ lumos_callback_quad_check <- function(extra = 2L, warn_se = 0.5, warn_f = 0.05, 
     rec <- list(nodes = ctx$node_kind, points = c(ctx$node_count(), ctx$node_count(extra)), value = c(ctx$fit$value, r2$f),
       value_change = dval, se = if (is.null(V)) why_no_se else "ok", shift = NULL, shift_se = NA_real_, shift_maha = NA_real_)
     if (!is.null(V)) {
-      shift <- -as.numeric(V %*% r2$g)
+      # the change of the gradient (as the node doubling does): the optimizer leaves a small gradient of its own
+      g1 <- tryCatch(ctx$engine$eval(ctx$fit$par)$g, error = \(e) NULL)
+      dg <- if (!is.null(g1) && length(g1) == length(r2$g)) r2$g - g1 else r2$g
+      shift <- -as.numeric(V %*% dg)
       dv <- diag(V)
       rec$shift <- shift
       rec$shift_se <- if (any(dv > 0)) max(abs(shift[dv > 0]) / sqrt(dv[dv > 0])) else 0
       # 整個位移向量以共變數為尺度的長度 sqrt(gᵀ V g)。逐參數的最大值比它小 1.5 到 2 倍，一步估計又比真的重新擬合小 10% 到 40%（對抗審查 M3）
-      rec$shift_maha <- sqrt(max(sum(r2$g * as.numeric(V %*% r2$g)), 0))
+      rec$shift_maha <- sqrt(max(sum(dg * as.numeric(V %*% dg)), 0))
     }
     pts <- if (identical(ctx$node_kind, "halton")) sprintf("%d nodes", rec$points[2]) else sprintf("%d points", rec$points[2])
     msg <- if (!is.null(V) && rec$shift_se > warn_se) {
@@ -445,7 +448,7 @@ lumos_fit <- function(spec, data, chunk = 1000L, maxit = 500L, callbacks = list(
         } else {
           # 目標不是邊際概似：三明治（對抗審查 M5）。每個單位的值由 R 引擎給
           er <- if (identical(eng$backend, "r")) eng else make(be = "r")
-          ctx$vcov <- um_sandwich(er, fit$par, H_eval)$vcov
+          ctx$vcov <- um_sandwich(er, fit$par, H_eval, lower = lo_th, upper = hi_th)$vcov
           ctx$records$se_kind <- "sandwich"
         }
       }
@@ -465,7 +468,14 @@ lumos_fit <- function(spec, data, chunk = 1000L, maxit = 500L, callbacks = list(
     }
   } else {
     if (length(psi)) stop("lumos: the psi layer needs solved embeddings", call. = FALSE)
-    iwvi <- K_now > 1L && n_class == 1L
+    # the route follows the objective: iwae is fitted by IWVI (K draws per unit), elbo by the learned-embedding optimizer
+    if (spec$objective == "iwae" && K_now <= 1L && n_class == 1L) {
+      stop("lumos: learned embeddings with objective = \"iwae\" need K > 1 draws per unit (for example K = 16)", call. = FALSE)
+    }
+    if (spec$objective == "elbo" && !is.null(spec$K) && spec$K > 1L) {
+      warning("lumos: K is not used with objective = \"elbo\" (use objective = \"iwae\" for K importance draws)", call. = FALSE)
+    }
+    iwvi <- spec$objective == "iwae" && K_now > 1L && n_class == 1L
     if (iwvi) {
       # IWVI 直接從初始參數出發（不跑無正則化的解的 Laplace，避免短測驗二元模式在 Laplace 發生 Heywood 崩潰汙染起點；實驗記錄 TE313/TE317）
       hp <- spec$iwvi
@@ -486,10 +496,10 @@ lumos_fit <- function(spec, data, chunk = 1000L, maxit = 500L, callbacks = list(
         nd_eng <- if (node_kind == "grid") nodes("mml") else mk_nd(hp$k_mle)
         eng <- make(obj = "mml", nd = nd_eng)
         k_ref <- if (node_kind == "grid") spec$points else as.integer(hp$k_mle)
-        os <- tryCatch(um_one_step(eng, list(hess = function(par) hess_mml(eng, par, k_eff = k_ref)), tr$par), error = \(e) {
-          if (!grepl("not positive definite", conditionMessage(e), fixed = TRUE)) stop(e)
-          NULL
-        })
+        # any failure of the Newton steps (Hessian not positive definite, a step that cannot be evaluated or does not
+        # decrease): fall back to the outer optimizer below
+        os <- tryCatch(um_one_step(eng, list(hess = function(par) hess_mml(eng, par, k_eff = k_ref)), tr$par,
+          lower = lo_th, upper = hi_th), error = \(e) NULL)
         if (!is.null(os) && os$left <= 0.1) {
           fit$par <- os$par
           fit$value <- os$value
@@ -571,8 +581,10 @@ lumos_fit <- function(spec, data, chunk = 1000L, maxit = 500L, callbacks = list(
       })
       if (!is.null(Hl)) {
         Hl <- keep_H(Hl, "linear response")
-        ev <- eigen(Hl, symmetric = TRUE, only.values = TRUE)$values
-        if (min(ev) <= 1e-10 * max(abs(ev))) {
+        ev <- if (all(is.finite(Hl))) eigen(Hl, symmetric = TRUE, only.values = TRUE)$values else NA_real_
+        if (anyNA(ev)) {
+          warning("lumos: the information matrix has non-finite entries; no standard errors", call. = FALSE)
+        } else if (min(ev) <= 1e-10 * max(abs(ev))) {
           warning("lumos: the information matrix is not positive definite; no standard errors", call. = FALSE)
         } else {
           ctx$vcov <- solve(Hl)
@@ -687,13 +699,14 @@ um_natural_est <- function(object) {
 }
 
 # 外層參數在自然尺度的值與共變數，加上 ψ 層變數（照原樣）。var 是每個元素所屬的變數名稱，shape 是每個變數的形狀。給 um_cut() 用
+# 沒有共變數（lumos_fit(se = FALSE)）時只給值，vcov 是 NULL
 lumos_natural <- function(fit) {
-  if (is.null(fit$vcov)) stop("lumos: lumos_natural() needs lumos_fit(se = TRUE)", call. = FALSE)
   nc <- um_nat_core(fit)
   psi <- nc$psi
   k <- nc$k
-  J <- if (k > 0L && length(nc$est) > 0L) um_jacobian(nc$at_x, nc$x0) else matrix(0, length(nc$est), k)
-  np <- nrow(fit$vcov) - k
+  has_v <- !is.null(fit$vcov)
+  J <- if (has_v && k > 0L && length(nc$est) > 0L) um_jacobian(nc$at_x, nc$x0) else matrix(0, length(nc$est), k)
+  np <- if (has_v) nrow(fit$vcov) - k else sum(vapply(fit$par[psi], \(t) as.numeric(t$numel()), 0))
   # ψ 層變數接在後面，Jacobian 是單位矩陣
   Jall <- rbind(cbind(J, matrix(0, nrow(J), np)), cbind(matrix(0, np, k), diag(np)))
   est <- c(nc$est, if (np > 0L) lumos_pack(fit$par[psi]))
@@ -706,7 +719,7 @@ lumos_natural <- function(fit) {
     for (nm in intersect(names(tr$shapes), names(shapes))) shapes[[nm]] <- tr$shapes[[nm]]
   }
   ord <- if (is.character(tr$order)) tr$order else "row"
-  list(est = est, vcov = Jall %*% fit$vcov %*% t(Jall), var = c(nc$var, unlist(lapply(psi, \(nm) rep(nm, fit$par[[nm]]$numel())))), shape = shapes, order = ord)
+  list(est = est, vcov = if (has_v) Jall %*% fit$vcov %*% t(Jall), var = c(nc$var, unlist(lapply(psi, \(nm) rep(nm, fit$par[[nm]]$numel())))), shape = shapes, order = ord)
 }
 
 # 自然尺度的報告：估計值、標準誤（delta method，Jacobian 用自動微分）、區間。需要 lumos_fit(se = TRUE)

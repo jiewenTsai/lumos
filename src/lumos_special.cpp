@@ -209,18 +209,25 @@ at::ScalarType out_type(std::initializer_list<at::Tensor> ts) {
   return any ? t : at::kDouble;
 }
 
-// mode 0: value, 1: d/da, 2: d/db
+// mode 0: value, 1: d/da, 2: d/db, 3: d/da and d/db stacked on a new first dimension (one continued fraction)
 at::Tensor betainc_kernel(const at::Tensor& a, const at::Tensor& b, const at::Tensor& x, int64_t mode) {
   auto bt = at::broadcast_tensors({a, b, x});
   at::Tensor A = bt[0].to(at::kDouble).contiguous(), B = bt[1].to(at::kDouble).contiguous(),
              X = bt[2].to(at::kDouble).contiguous();
-  at::Tensor out = at::empty(A.sizes(), A.options());
+  std::vector<int64_t> sz = A.sizes().vec();
+  if (mode == 3) sz.insert(sz.begin(), 2);
+  at::Tensor out = at::empty(sz, A.options());
   const double *pa = A.data_ptr<double>(), *pb = B.data_ptr<double>(), *px = X.data_ptr<double>();
   double* po = out.data_ptr<double>();
-  at::parallel_for(0, A.numel(), 2048, [&](int64_t s, int64_t e) {
+  const int64_t N = A.numel();
+  at::parallel_for(0, N, 2048, [&](int64_t s, int64_t e) {
     for (int64_t i = s; i < e; ++i) {
       if (mode == 0) {
         po[i] = betainc1<double>(pa[i], pb[i], px[i]);
+      } else if (mode == 3) {
+        D r = betainc1<D>(pa[i], pb[i], px[i]);
+        po[i] = r.da;
+        po[N + i] = r.db;
       } else {
         D r = betainc1<D>(pa[i], pb[i], px[i]);
         po[i] = mode == 1 ? r.da : r.db;
@@ -286,12 +293,25 @@ class BetaincFn : public torch::autograd::Function<BetaincFn> {
     at::Tensor g = go[0], ga, gb, gx;
     if (ctx->needs_input_grad(2)) {
       // dI/dx = x^(a-1) (1-x)^(b-1) / B(a, b): aten ops, so differentiable again
+      // outside [0, 1] the value is constant (0 or 1), and at an edge where the density is infinite (a < 1 at 0,
+      // b < 1 at 1) the gradient is set to 0: no Inf to turn into NaN through a chain rule with a zero factor.
+      // The density is computed at a safe x there, so nothing non-finite enters the graph
       at::Tensor lbeta = at::lgamma(a) + at::lgamma(b) - at::lgamma(a + b);
-      at::Tensor dens = at::exp(at::xlogy(a - 1, x) + at::special_xlog1py(b - 1, -x) - lbeta);
+      at::Tensor in = (x >= 0) & (x <= 1);
+      at::Tensor xs = at::where(in, x, at::full({}, 0.5, x.options()));
+      at::Tensor dens = at::exp(at::xlogy(a - 1, xs) + at::special_xlog1py(b - 1, -xs) - lbeta);
+      dens = at::where(in & at::isfinite(dens), dens, at::zeros({}, dens.options()));
       gx = at::sum_to(g * dens, x.sizes());
     }
-    if (ctx->needs_input_grad(0)) ga = at::sum_to(g * call_betainc_dab(a, b, x, 1), a.sizes());
-    if (ctx->needs_input_grad(1)) gb = at::sum_to(g * call_betainc_dab(a, b, x, 2), b.sizes());
+    if (ctx->needs_input_grad(0) && ctx->needs_input_grad(1)) {
+      at::Tensor dab = call_betainc_dab(a, b, x, 3);  // both from one pass
+      ga = at::sum_to(g * dab.select(0, 0), a.sizes());
+      gb = at::sum_to(g * dab.select(0, 1), b.sizes());
+    } else if (ctx->needs_input_grad(0)) {
+      ga = at::sum_to(g * call_betainc_dab(a, b, x, 1), a.sizes());
+    } else if (ctx->needs_input_grad(1)) {
+      gb = at::sum_to(g * call_betainc_dab(a, b, x, 2), b.sizes());
+    }
     return {ga, gb, gx};
   }
 };
@@ -310,7 +330,11 @@ class GammaincFn : public torch::autograd::Function<GammaincFn> {
     bool upper = ctx->saved_data["upper"].toBool();
     at::Tensor g = go[0], ga, gx;
     if (ctx->needs_input_grad(1)) {
-      at::Tensor dens = at::exp(at::xlogy(a - 1, x) - x - at::lgamma(a));  // dP/dx
+      // dP/dx; 0 where it is infinite (a < 1 at x = 0), at x = Inf, and for x < 0 (as for betainc above)
+      at::Tensor in = (x >= 0) & at::isfinite(x);
+      at::Tensor xs = at::where(in, x, at::ones({}, x.options()));
+      at::Tensor dens = at::exp(at::xlogy(a - 1, xs) - xs - at::lgamma(a));
+      dens = at::where(in & at::isfinite(dens), dens, at::zeros({}, dens.options()));
       gx = at::sum_to(g * (upper ? -dens : dens), x.sizes());
     }
     if (ctx->needs_input_grad(0)) ga = at::sum_to(g * call_gammainc_da(a, x, upper), a.sizes());

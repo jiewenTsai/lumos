@@ -490,13 +490,9 @@ lumos_chees_hmc <- function(log_prob_fn = NULL, init, n_chains = 32L, n_warmup =
 
     # ChEES gradient before updating w (Hoffman et al. 2021 Eq. 6)
     if (it <= n_warmup && it > 10L) {
-      w_c <- w - w$mean(dim = 1L, keepdim = TRUE)
-      wp_c <- w_p - w_p$mean(dim = 1L, keepdim = TRUE)
-      sq_diff <- torch::torch_sum(wp_c^2 - w_c^2, dim = 2L)
-      dot_vr <- torch::torch_sum(wp_c * r_p, dim = 2L)
-      # Gradient of ChEES wrt log(T) weighted by accept probability
-      chees_g_c <- alpha_prob * sq_diff * dot_vr * (L_it * eps)
-      w_sum <- as.numeric(alpha_prob$sum()$item())
+      cg <- mcmc_chees_grad(w, w_p, r_p, alpha_prob, L_it * eps)
+      chees_g_c <- cg$terms
+      w_sum <- cg$w_sum
       if (is.finite(w_sum) && w_sum > 1e-6) {
         g_chees <- as.numeric((chees_g_c$sum() / w_sum)$item())
         if (is.finite(g_chees)) {
@@ -580,4 +576,24 @@ print.lumos_mcmc <- function(x, ...) {
   df[num_cols] <- lapply(df[num_cols], round, 4)
   print(df, row.names = FALSE)
   invisible(x)
+}
+
+# ChEES trajectory-length gradient terms (Hoffman et al. 2021 Eq. 6), as TFP's chees_criterion: a chain whose proposal is
+# not finite, or whose accept probability is 0, gets weight 0, and the proposals are centred on their accept-probability
+# weighted mean, so one diverging chain neither moves the centre of the others nor enters the sum.
+# Returns the per-chain terms (sum them and divide by w_sum) and w_sum.
+mcmc_chees_grad <- function(w, w_p, r_p, alpha_prob, step_len) {
+  ok <- torch::torch_isfinite(w_p)$all(dim = 2L) & torch::torch_isfinite(r_p)$all(dim = 2L) &
+    torch::torch_isfinite(alpha_prob) & (alpha_prob > 0)
+  zero <- torch::torch_zeros_like(alpha_prob)
+  a_w <- torch::torch_where(ok, alpha_prob, zero)
+  ok_c <- ok$unsqueeze(2L)
+  wp_s <- torch::torch_where(ok_c, w_p, w)
+  rp_s <- torch::torch_where(ok_c, r_p, torch::torch_zeros_like(r_p))
+  a_sum <- a_w$sum()
+  w_c <- w - w$mean(dim = 1L, keepdim = TRUE)
+  wp_c <- wp_s - (a_w$unsqueeze(2L) * wp_s)$sum(dim = 1L, keepdim = TRUE) / a_sum$clamp(min = 1e-300)
+  sq_diff <- torch::torch_sum(wp_c^2 - w_c^2, dim = 2L)
+  dot_vr <- torch::torch_sum(wp_c * rp_s, dim = 2L)
+  list(terms = torch::torch_where(ok, a_w * sq_diff * dot_vr * step_len, zero), w_sum = as.numeric(a_sum$item()))
 }

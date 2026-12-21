@@ -89,7 +89,8 @@ lumos_draws <- function(fit, sampler = c("chees_hmc", "mala"), n_chains = 16L, n
   use_batch <- spec$d > 0L && identical(fit$backend, "cpp") && n_chains > 1L && threads > 1L &&
     n_chains >= max(2L, as.integer(ceiling(threads / 2))) &&
     exists("lumos_unit_marginal_batch", envir = asNamespace("lumos"), inherits = FALSE)
-  make_one <- function() {
+  make_one <- function(batch = NULL) {
+    ub <- batch %||% use_batch
     if (spec$d == 0L) {
       eng <- um_engine_d0(lj = lj, data = data, prior = prior, n_unit = n)
       if (length(psi)) return(um_psi(eng, psi, hess = "exact"))
@@ -100,8 +101,8 @@ lumos_draws <- function(fit, sampler = c("chees_hmc", "mala"), n_chains = 16L, n
     }
     if (identical(fit$backend, "cpp")) {
       # 跨鏈平行時，每條鏈內部用單執行緒與連續大塊（用未被 threads 切碎的 chunk_orig），並對所有 d >= 1 套用單位×節點記憶體上限
-      ck <- if (use_batch) min(max(fit$chunk_orig %||% 2000L, 1L), n) else chunk
-      thr_one <- if (use_batch) 1L else threads
+      ck <- if (ub) min(max(fit$chunk_orig %||% 2000L, 1L), n) else chunk
+      thr_one <- if (ub) 1L else threads
       if (spec$d > 0L && !is.null(nd$K) && !is.null(nd$M)) {
         cell_cap <- if (isTRUE(nd$per_unit)) {
           if (thr_one > 1L) 32768L else 65536L
@@ -306,6 +307,8 @@ lumos_draws <- function(fit, sampler = c("chees_hmc", "mala"), n_chains = 16L, n
     psi_draws <- if (has_psi) matrix(NA_real_, nrow = M_u, ncol = q_psi_u) else NULL
     pu <- isTRUE(nd$per_unit)
     e1 <- chain_eng[[1L]]
+    # the chains ran one thread each (cross-chain batch); the unit loop is one engine at a time, so it gets the threads
+    if (use_batch && identical(e1$backend, "lumos_cpp")) e1 <- make_one(batch = FALSE)
     # Laplace (one node at the mode): resampling one node would give the mode itself. Draw from the Gaussian
     # approximation instead, u = mode + A eps (the R path below)
     lap_draw <- !pu && nd$K == 1L && spec$d > 0L
@@ -326,7 +329,7 @@ lumos_draws <- function(fit, sampler = c("chees_hmc", "mala"), n_chains = 16L, n
           # ψ | φ ~ N(ψ̂(φ), H^{-1})：H 是 ψ 的條件負對數 Hessian，H = L Lᵀ，ψ = ψ̂ + L^{-T} ε。
           # 解不出 ψ̂ 或 H 不正定的那一抽記 NA（不沿用上一抽）；psi_cur 只當下一次 Newton 的暖啟動起點
           cur[psi] <- psi_cur
-          r_psi <- tryCatch(chain_eng[[1L]]$eval(cur, grad = FALSE), error = \(e) NULL)
+          r_psi <- tryCatch(e1$eval(cur, grad = FALSE), error = \(e) NULL)
           ok <- !is.null(r_psi) && !is.null(r_psi$par) && is.finite(r_psi$f) && !is.null(r_psi$H)
           if (ok) {
             psi_cur <- lapply(r_psi$par[psi], \(t) t$detach()$clone())

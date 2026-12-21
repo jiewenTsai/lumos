@@ -83,6 +83,9 @@ lumos_nodes <- function(d, objective = c("mml", "laplace", "elbo", "iwae"), poin
     return(list(base = um_t(um_halton(M * K, d)), shift = um_t(sh), wm = um_t(rep(1 / M, M)), M = as.integer(M), K = as.integer(K), d = d,
       objective = objective, per_unit = TRUE, lazy = TRUE, seed = seed, scale = as.numeric(scale)))
   }
+  if (!isTRUE(all.equal(as.numeric(scale), 1))) {
+    stop("lumos: lumos_nodes(scale = ) applies to per-unit Halton nodes (per_unit = , kind = \"halton\") only", call. = FALSE)
+  }
   if (!is.null(per_unit) || (objective == "iwae" && kind == "halton")) {
     n <- if (is.null(per_unit)) 1L else as.integer(per_unit)
     q <- M * K
@@ -343,7 +346,14 @@ um_engine <- function(lj, data, n_unit, d, nodes, embed = c("solved", "learned")
   req <- function(par) lapply(par, \(t) t$detach()$requires_grad_(TRUE))
   # R 不知道 torch 張量佔多少記憶體，不會主動回收。每 gc_every 塊叫一次 gc()（環境變數 ADVB_GC_EVERY，預設 10，0 是不叫。實驗記錄 TE256）
   gc_every <- as.integer(Sys.getenv("ADVB_GC_EVERY", "10"))
-  tidy <- function(a) if (gc_every > 0L && ((a - 1L) %/% chunk) %% gc_every == 0L) gc(FALSE)
+  # 計數跨呼叫累積：單塊的 eval 不會每次都 gc
+  gc_n <- new.env()
+  gc_n$k <- 0L
+  tidy <- function(a) {
+    if (gc_every <= 0L) return(invisible())
+    gc_n$k <- gc_n$k + 1L
+    if (gc_n$k %% gc_every == 0L) gc(FALSE)
+  }
   # emb：learned 時是 list(m, s)
   eval <- function(par, emb = NULL, grad = TRUE) {
     f <- 0
@@ -355,7 +365,8 @@ um_engine <- function(lj, data, n_unit, d, nodes, embed = c("solved", "learned")
       r <- rows(a)
       p <- if (grad) req(par) else lapply(par, \(t) t$detach())
       if (embed == "solved") {
-        y <- with_enable_grad(solved(p, r, dat, if (grad) 2L else 0L))$y
+        # one graph Newton step gives the first derivatives (2^1 - 1), as the C++ engine's gradient modes
+        y <- with_enable_grad(solved(p, r, dat, if (grad) 1L else 0L))$y
         if (grad) g_par <- Map(`+`, g_par, lapply(um_grad(y, unname(p)), \(t) t$detach()))
       } else {
         m <- take(emb$m, r)$detach()$requires_grad_(grad)
@@ -432,13 +443,13 @@ um_engine <- function(lj, data, n_unit, d, nodes, embed = c("solved", "learned")
         q <- g_e$shape[2L]
         Hte <- torch_zeros(c(np, n, q), dtype = dt64())
         for (i in seq_len(np)) {
-          h <- um_grad(g_th[i], c(unname(p), list(m, s)), graph = TRUE)
+          h <- um_grad(g_th[i], c(unname(p), list(m, s)), graph = FALSE)
           H[i, ] <- H[i, ] + flat(h[seq_len(k)])$detach()
           Hte[i, , ] <- torch_cat(list(h[[k + 1L]]$reshape(c(n, -1L)), h[[k + 2L]]$reshape(c(n, -1L))), dim = 2L)$detach()
         }
         Hee <- torch_zeros(c(n, q, q), dtype = dt64())
         for (j in seq_len(q)) {
-          h <- um_grad(g_e[, j]$sum(), list(m, s), graph = TRUE)
+          h <- um_grad(g_e[, j]$sum(), list(m, s), graph = FALSE)
           Hee[, j, ] <- torch_cat(list(h[[1L]]$reshape(c(n, -1L)), h[[2L]]$reshape(c(n, -1L))), dim = 2L)$detach()
         }
       })
@@ -455,7 +466,7 @@ um_engine <- function(lj, data, n_unit, d, nodes, embed = c("solved", "learned")
       p <- req(par)
       with_enable_grad({
         g <- flat(um_grad(prior(p), unname(p), graph = TRUE))
-        for (i in seq_len(np)) H[i, ] <- H[i, ] + flat(um_grad(g[i], unname(p), graph = TRUE))$detach()
+        for (i in seq_len(np)) H[i, ] <- H[i, ] + flat(um_grad(g[i], unname(p)))$detach()
       })
     }
     0.5 * (H + H$t())
@@ -568,13 +579,19 @@ um_optim <- function(eng, par, emb = NULL, maxit = 500L, on_eval = NULL, lower =
 # 三明治標準誤：V = H⁻¹ B H⁻¹，B = Σ_i g_i g_iᵀ，g_i 是單位 i 的貢獻對參數的梯度。目標不是邊際概似（Laplace、ELBO、IWAE）時用它（對抗審查 M5）
 # g_i 用每個單位的值做中央差分：2 × (參數個數) 次不帶梯度的求值，不需要每個單位各做一次反向
 # eng 要有 unit_values(par)（R 引擎）。H 是目標的 Hessian（含先驗），矩陣。回傳的 g_sum 是 Σ_i g_i，可以和引擎的梯度對照
-um_sandwich <- function(eng, par, H, h = 1e-4) {
+um_sandwich <- function(eng, par, H, h = 1e-4, lower = -Inf, upper = Inf) {
   if (!is.function(eng$unit_values)) stop("lumos: the sandwich needs an engine with unit_values() (the R engine)", call. = FALSE)
   x <- lumos_pack(par)
-  G <- vapply(seq_along(x), \(i) {
+  lo <- rep_len(as.numeric(lower), length(x))
+  up <- rep_len(as.numeric(upper), length(x))
+  n_u <- as.integer(eng$n_unit %||% length(eng$unit_values(par)))
+  # central differences; one-sided where a step would leave the bounds
+  G <- matrix(vapply(seq_along(x), \(i) {
     hi <- h * (1 + abs(x[i]))
-    (eng$unit_values(lumos_unpack(replace(x, i, x[i] + hi), par)) - eng$unit_values(lumos_unpack(replace(x, i, x[i] - hi), par))) / (2 * hi)
-  }, numeric(length(eng$unit_values(par))))
+    a <- min(x[i] + hi, up[i])
+    b <- max(x[i] - hi, lo[i])
+    (eng$unit_values(lumos_unpack(replace(x, i, a), par)) - eng$unit_values(lumos_unpack(replace(x, i, b), par))) / (a - b)
+  }, numeric(n_u)), nrow = n_u)
   B <- crossprod(G)
   Hi <- solve(as.matrix(H))
   V <- Hi %*% B %*% Hi
@@ -596,8 +613,8 @@ um_engine_d0 <- function(lj = NULL, data = list(), prior = NULL, n_unit = 0L) {
   ljs <- if (is.null(lj)) NULL else if (is.function(lj)) list(lj) else lj
   has_cls <- !is.null(ljs) && length(ljs) > 0L
   if (has_cls) {
-    um_check_data(data, n_unit)
     if (is.null(n_unit) || n_unit < 1L) n_unit <- data[[1L]]$shape[1L]
+    um_check_data(data, n_unit)
   }
   zero_u <- if (has_cls) torch_zeros(c(as.integer(n_unit), 1L, 1L), dtype = dt64()) else NULL
 
@@ -857,8 +874,10 @@ um_engine_d0 <- function(lj = NULL, data = list(), prior = NULL, n_unit = 0L) {
       y <- tp(th_r, ps_r)
       g <- um_grad(y, list(ps_r), graph = TRUE)[[1L]]
       ht <- half_tr_colour(plan, Wd, g, ps_r)
-      a_th <- um_grad(y + ht, list(th_r))[[1L]]
-      a_ps <- um_grad(ht, list(ps_r))[[1L]]
+      # one backward pass over the third-order graph gives both: d(y + ht)/dpsi minus the known g = dy/dpsi
+      a2 <- um_grad(y + ht, list(th_r, ps_r))
+      a_th <- a2[[1L]]
+      a_ps <- a2[[2L]] - g
       v <- torch_matmul(Wd, a_ps$detach())
       b_th <- um_grad((g * v)$sum(), list(th_r))[[1L]]
       as.numeric((a_th - b_th)$cpu())
@@ -1075,7 +1094,9 @@ lumos_um_engine <- function(lj, data, d, nodes, par, psi = character(), chunk = 
 
 # optim 走非 ψ 的參數，給 C++ 引擎用（有沒有 ψ 都可以）；支援下界 lower、上界 upper 與 free 遮罩（FALSE 固定在 par 的值）
 um_optim_cpp <- function(eng, par, maxit = 500L, on_eval = NULL, lower = -Inf, upper = Inf, free = NULL, optimizer = "lbfgsb") {
-  x0 <- lumos_pack(par[eng$th])
+  # outer parameters: the engine's th, or (R psi engines, um_psi()) every parameter that is not in psi
+  th <- eng$th %||% setdiff(names(par), eng$psi %||% character())
+  x0 <- lumos_pack(par[th])
   P <- length(x0)
   if (is.null(free)) free <- rep(TRUE, P)
   if (length(free) != P) stop("lumos: `free` must match the number of outer parameters", call. = FALSE)
@@ -1091,7 +1112,7 @@ um_optim_cpp <- function(eng, par, maxit = 500L, on_eval = NULL, lower = -Inf, u
   both <- function(x) {
     if (!identical(x, st$x)) {
       cur <- st$par
-      cur[eng$th] <- lumos_unpack(x, par[eng$th])
+      cur[th] <- lumos_unpack(x, par[th])
       # 試探步讓內層 Newton 出錯或目標不是有限值時，回大懲罰值與零梯度，L-BFGS-B 自己縮步長，不中斷整場擬合
       r <- tryCatch(eng$eval(cur), error = \(e) NULL)
       if (is.null(r) || !is.finite(r$f) || any(!is.finite(r$g))) {
@@ -1119,7 +1140,7 @@ um_optim_cpp <- function(eng, par, maxit = 500L, on_eval = NULL, lower = -Inf, u
 # 試探步失敗時給 optim 的目標值（有限的大數：L-BFGS-B 不接受 Inf）
 um_penalty <- 1e100
 
-# 外層最佳化：C++ 引擎（lumos_um_engine()）用 um_optim_cpp()，其餘用 um_optim()
+# 外層最佳化。分派看 embedding：學的 embedding（R 或 C++）要帶 emb，走 um_optim()；解出的（C++ 引擎、R 的 ψ 層）走 um_optim_cpp()
 lumos_optimize <- function(eng, par, ...) {
-  if (identical(eng$backend, "lumos_cpp")) um_optim_cpp(eng, par, ...) else um_optim(eng, par, ...)
+  if (identical(eng$embed, "learned")) um_optim(eng, par, ...) else um_optim_cpp(eng, par, ...)
 }

@@ -202,6 +202,12 @@ static void tape_finalizer(SEXP x) {
     R_ClearExternalPtr(x);
   }
 }
+// handle of a unit marginal: NULL after saveRDS / readRDS (an error instead of a crash)
+static void* um_ptr(SEXP x) {
+  if (TYPEOF(x) != EXTPTRSXP || !R_ExternalPtrAddr(x))
+    Rf_error("lumos: the unit marginal is not live (a fit saved and read back cannot evaluate; refit it)");
+  return R_ExternalPtrAddr(x);
+}
 static void* tape_ptr(SEXP x) {
   if (TYPEOF(x) != EXTPTRSXP || !R_ExternalPtrAddr(x)) Rf_error("lumos: not a live tape");
   return R_ExternalPtrAddr(x);
@@ -354,11 +360,12 @@ SEXP lumos_um_clone(SEXP h) {
   return out;
 }
 SEXP lumos_um_learned(SEXP h, SEXP p, SEXP m, SEXP s, SEXP with_grad, SEXP threads) {
+  void* hp = um_ptr(h);
   std::vector<void*> res;
   LUMOS_BEGIN
   std::vector<XPtrTorchTensor> k;
   void *pr = raw(p, k), *mr = raw(m, k), *sr = raw(s, k);
-  res = core_um_learned(R_ExternalPtrAddr(h), pr, mr, sr, Rf_asInteger(with_grad), Rf_asInteger(threads));
+  res = core_um_learned(hp, pr, mr, sr, Rf_asInteger(with_grad), Rf_asInteger(threads));
   LUMOS_END
   SEXP out = PROTECT(Rf_allocVector(VECSXP, res.size()));
   for (size_t j = 0; j < res.size(); ++j) SET_VECTOR_ELT(out, j, XPtrTorchTensor(res[j]));
@@ -366,11 +373,12 @@ SEXP lumos_um_learned(SEXP h, SEXP p, SEXP m, SEXP s, SEXP with_grad, SEXP threa
   return out;
 }
 SEXP lumos_um_eval(SEXP h, SEXP mode, SEXP p, SEXP psi, SEXP m, SEXP threads) {
+  void* hp = um_ptr(h);
   std::vector<void*> res;
   LUMOS_BEGIN
   std::vector<XPtrTorchTensor> k;
   void *pr = raw(p, k), *ur = raw(psi, k), *mr = Rf_isNull(m) ? nullptr : raw(m, k);
-  res = core_um_eval(R_ExternalPtrAddr(h), Rf_asInteger(mode), pr, ur, mr, Rf_asInteger(threads));
+  res = core_um_eval(hp, Rf_asInteger(mode), pr, ur, mr, Rf_asInteger(threads));
   LUMOS_END
   for (const auto& msg : core_um_take_msgs()) REprintf("%s", msg.c_str());
   SEXP out = PROTECT(Rf_allocVector(VECSXP, res.size()));
@@ -387,6 +395,7 @@ SEXP lumos_um_eval_batch(SEXP handles, SEXP mode, SEXP p_list, SEXP psi_list, SE
   if (has_m && Rf_xlength(m_list) != C) {
     Rf_error("lumos: lumos_um_eval_batch requires m_list of length %lld", (long long)C);
   }
+  for (R_xlen_t c = 0; c < C; ++c) um_ptr(VECTOR_ELT(handles, c));
   std::vector<std::vector<void*>> res;
   LUMOS_BEGIN
   std::vector<XPtrTorchTensor> k;

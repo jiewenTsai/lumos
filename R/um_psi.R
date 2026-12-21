@@ -74,7 +74,7 @@ um_psi <- function(eng, psi, hess = c("exact", "fixed")) {
       repeat {
         cand <- put(par, x + al * step)
         rc <- tryCatch(gh(cand), error = \(e) NULL)
-        if (!is.null(rc) && is.finite(as.numeric(rc$f$item())) && as.numeric(rc$f$item()) <= as.numeric(r$f$item()) + 1e-10) break
+        if (!is.null(rc) && is.finite(as.numeric(rc$f$item())) && as.numeric(rc$f$item()) <= as.numeric(r$f$item()) + 1e-10 * max(1, abs(as.numeric(r$f$item())))) break
         al <- al * 0.5
         if (al < 1e-6) stop("lumos: the inner solve for psi could not decrease the objective", call. = FALSE)
       }
@@ -112,8 +112,13 @@ um_psi <- function(eng, psi, hess = c("exact", "fixed")) {
     a <- eng$pass(par, function(y, p, cx) {
       ps <- unname(p[psi])
       Hc <- if (hess == "exact" || is.null(cx)) rows(flat(um_grad(y, ps, graph = TRUE)), ps, TRUE) else fixed_h(p, cx, cx$x(), TRUE)
-      tot <- y + 0.5 * (W * Hc)$sum()
-      list(th = flat(um_grad(tot, unname(p[th]))), ps = flat(um_grad(0.5 * (W * Hc)$sum(), ps)))
+      ht <- 0.5 * (W * Hc)$sum()
+      # one backward pass over the Hessian graph for both blocks (the psi block of y is subtracted: its gradient is 0
+      # at the inner optimum only up to the solve tolerance)
+      gy <- um_grad(y, ps)
+      a2 <- um_grad(y + ht, c(unname(p[th]), ps))
+      nt <- length(th)
+      list(th = flat(a2[seq_len(nt)]), ps = flat(Map(`-`, a2[nt + seq_along(ps)], gy)))
     })
     v <- torch_matmul(W, a$ps)
     b <- eng$pass(par, function(y, p, cx) {

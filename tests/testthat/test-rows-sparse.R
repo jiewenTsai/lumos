@@ -149,7 +149,7 @@ test_that("d = 0: laplace_grad with the coloured Hessian equals the dense one (d
     old <- Sys.getenv("LUMOS_NO_COLOUR")
     on.exit(Sys.setenv(LUMOS_NO_COLOUR = old))
     Sys.setenv(LUMOS_NO_COLOUR = if (colour) "" else "1")
-    lay <- um_psi(um_engine_d0(prior = prior), c("u", "m"))
+    lay <- lumos:::um_psi(lumos:::um_engine_d0(prior = prior), c("u", "m"))
     r <- lay$eval(par)
     c(r$f, r$g)
   }

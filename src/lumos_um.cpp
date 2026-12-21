@@ -393,6 +393,8 @@ void solve_mode(Comp& c, const Tensor& p, const Tensor& psi, double tol) {
     }
     Tensor step = at::cholesky_solve(g.unsqueeze(2), L).squeeze(2);
     double big = step.abs().max().item<double>();
+    if (!std::isfinite(big))  // NaN or Inf in the gradient or Hessian: no step can be taken (else 80 x 30 useless trials)
+      throw std::runtime_error("unit marginal: the gradient or Hessian of the log joint density is not finite at a unit's mode");
     double dec = (g * step).sum(1).abs().max().item<double>();
     double dec_tol = 1e-8;
     if (big < 1e-3 && dec < 1e-4) {
@@ -1402,7 +1404,7 @@ static Vec um_solve_psi_laplace(Marginal* m, bool rows, const Tensor& p, const T
         try {
           Vec cand = um_eval_vec(m, 2 | flag, p, s_try, none, threads);
           if (all_finite(cand[0]) && all_finite(cand[1]) && all_finite(cand[2]) &&
-              cand[0].item<double>() <= f_old + 1e-10) {
+              cand[0].item<double>() <= f_old + 1e-10 * std::max(1.0, std::abs(f_old))) {
             rc = std::move(cand);
             accepted = true;
             break;
@@ -1412,7 +1414,7 @@ static Vec um_solve_psi_laplace(Marginal* m, bool rows, const Tensor& p, const T
       } else {
         try {
           Vec f_cand = um_eval_vec(m, 0 | flag, p, s_try, none, threads);
-          if (all_finite(f_cand[0]) && f_cand[0].item<double>() <= f_old + 1e-10) {
+          if (all_finite(f_cand[0]) && f_cand[0].item<double>() <= f_old + 1e-10 * std::max(1.0, std::abs(f_old))) {
             Vec cand = um_eval_vec(m, 2 | flag, p, s_try, none, threads);
             if (all_finite(cand[0]) && all_finite(cand[1]) && all_finite(cand[2])) {
               rc = std::move(cand);
@@ -1517,7 +1519,7 @@ static Vec um_unit_post(Marginal* m, const Tensor& p, const Tensor& psi, bool pl
           } else {
             Tensor wt = w.t().unsqueeze(2);  // [Q, n, 1]
             Tensor mean = (wt * x).sum(0);
-            res[i] = {mean, ((wt * x.pow(2)).sum(0) - mean.pow(2)).clamp_min(0).sqrt()};
+            res[i] = {mean, (wt * (x - mean.unsqueeze(0)).pow(2)).sum(0).sqrt()};  // centred: no cancellation
           }
         }
         for (Tensor& t : res[i]) t = t.detach();

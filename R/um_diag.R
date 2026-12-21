@@ -269,7 +269,7 @@ lumos_units <- function(lj, par, data, d, nodes, chunk = 2000L) {
         w <- nnf_softmax(lj(par, x, dat) + lw, dim = 2L)$unsqueeze(3L)
         m <- (w * x)$sum(dim = 2L)
         mean[a:(a + len - 1L), ] <- m
-        sd[a:(a + len - 1L), ] <- ((w * x$pow(2))$sum(dim = 2L) - m$pow(2))$clamp(min = 0)$sqrt()
+        sd[a:(a + len - 1L), ] <- (w * (x - m$unsqueeze(2L))$pow(2))$sum(dim = 2L)$sqrt()   # centred: no cancellation
       }
     })
   }

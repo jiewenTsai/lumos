@@ -1,3 +1,38 @@
+# lumos 0.8.6
+
+The rest of the external review (each reproduced first, a regression test for each in test-review-1222b.R):
+
+- Gradients at the edges of the special functions: `t_betainc()` in x at 0 and 1 (and outside [0, 1]) and
+  `t_gammainc()` / `t_gammaincc()` in x at 0 and Inf gave Inf or NaN, and NaN through a chain rule with a zero factor.
+  The gradient is now 0 where the density is infinite or the value is constant, and finite edge values are kept (a = 1
+  at x = 0). d/da and d/db of `t_betainc()` come from one pass of the continued fraction instead of two.
+- `dzipois()` at zi = 0 or 1, `stukel()` far out in the branch not taken, `cloglog()` at p = 1: NaN gradients
+  (0 times Inf) are gone. `td_norm_cens()` can be recorded with x and status as tape inputs (it read them back to R).
+- ChEES-HMC: one diverging chain (a huge proposal, rejected) moved log T by a gradient 1e5 to 1e26 times too large, and a
+  non-finite one skipped the adaptation of every chain. Chains with a non-finite proposal or accept probability 0 now
+  get weight 0, and proposals are centred on their accept-weighted mean (as TFP's `chees_criterion`).
+- `lumos_optimize()` dispatches on the embedding: a learned C++ engine goes to the learned optimizer (it failed on
+  `emb =`), and an R psi-layer engine (`um_psi()`) to the solved one (it failed with "argument is of length zero").
+- `lumos_fit(embedding = "learned")`: the route follows the objective. `iwae` is fitted by IWVI and needs K > 1 (it ended
+  in a confusing bound error); `elbo` with K > 1 warns that K is not used (it took the IWVI route before).
+- The one-step refinement after IWVI stays inside the bounds and halves its step until the objective decreases; any
+  failure falls back to the optimizer (only a Hessian that is not positive definite did before).
+- A unit-marginal handle from a saved and reloaded fit gives an error instead of a crash.
+- Inner solves: NaN in a unit's gradient or Hessian stops at once (it ran 80 x 30 useless trials first); the psi line
+  searches accept with a relative tolerance 1e-10 (1 + |f|), not an absolute 1e-10.
+- Smaller: `um_engine_d0()` infers n_unit before checking the data; `lumos_nodes(scale = )` errors where the scale is not
+  used; `um_sandwich()` works with one unit and takes one-sided steps at the bounds; the posterior SD of units is
+  centred (no cancellation); a non-finite linear-response Hessian warns instead of stopping the fit; the
+  quadrature check uses the change of the gradient; `lumos_natural()` works without a covariance (values only).
+
+Speed (engineering, same objective):
+
+- R engines: the gradient takes one graph Newton step (first derivatives need one, as in the C++ engine), the
+  linear-response Hessian builds no graph it does not use, and `gc()` runs every 10 chunks across calls (it ran on every
+  call when there was one chunk).
+- One backward pass instead of two over the third-order graph in the Laplace gradient of the psi layer (R and d = 0).
+- `lumos_draws(units = TRUE)` draws the units on an engine with all threads (it used the one-thread chain engine).
+
 # lumos 0.8.5
 
 Speed (engineering, same objective):

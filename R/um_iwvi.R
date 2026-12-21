@@ -78,7 +78,7 @@ um_iwvi_logw <- function(lj, par, mb, lsb, eps, dat) {
 }
 # 往 MLE 走 Newton 步（Westling & McCormick 2019 的一步修正）。eng：解的 MML 引擎，給梯度。eng_h：算 Hessian 的引擎（節點可以較少）。
 # Hessian 只算一次。走完一步後再算一次梯度，估還會再走多遠（以標準誤為單位）。超過 tol 就用同一個 Hessian 再走，最多 max_steps 步
-um_one_step <- function(eng, eng_h, par, tol = 0.05, max_steps = 3L) {
+um_one_step <- function(eng, eng_h, par, tol = 0.05, max_steps = 3L, lower = -Inf, upper = Inf) {
   H <- as.matrix(eng_h$hess(par))
   H <- 0.5 * (H + t(H))
   ev <- eigen(H, symmetric = TRUE, only.values = TRUE)$values
@@ -87,12 +87,27 @@ um_one_step <- function(eng, eng_h, par, tol = 0.05, max_steps = 3L) {
   x <- lumos_pack(par)
   r <- eng$eval(par)
   path <- NULL
+  lo <- if (length(lower)) rep_len(as.numeric(lower), length(x)) else rep(-Inf, length(x))
+  hi <- if (length(upper)) rep_len(as.numeric(upper), length(x)) else rep(Inf, length(x))
   for (k in seq_len(max_steps)) {
     dx <- -as.numeric(V %*% r$g)
     path <- c(path, max(abs(dx) / sqrt(diag(V))))
-    x <- x + dx
-    par <- lumos_unpack(x, par)
-    r <- eng$eval(par)
+    # stay inside the bounds, and halve the step until the objective can be evaluated and does not go up
+    ok <- FALSE
+    for (h in 1:20) {
+      x_try <- pmin(pmax(x + dx, lo), hi)
+      p_try <- lumos_unpack(x_try, par)
+      r_try <- tryCatch(eng$eval(p_try), error = \(e) NULL)
+      if (!is.null(r_try) && is.finite(r_try$f) && all(is.finite(r_try$g)) && r_try$f <= r$f + 1e-8 * (1 + abs(r$f))) {
+        ok <- TRUE
+        break
+      }
+      dx <- dx / 2
+    }
+    if (!ok) stop("lumos: the Newton step from the IWVI estimate cannot decrease the objective", call. = FALSE)
+    x <- x_try
+    par <- p_try
+    r <- r_try
     left <- max(abs(as.numeric(V %*% r$g)) / sqrt(diag(V)))
     if (left < tol) break
   }
