@@ -1,3 +1,19 @@
+# lumos 0.8.1
+
+- The row by row Hessian in `psi` (modes `"fgh"` and `"outer"`) now also takes tensors that are a nonlinear elementwise
+  function of `psi`, such as an item slope `exp(la)[item]`, where each element reads one element of `psi`. Their
+  derivative in `psi` is taken again with automatic differentiation at every call (in the graph for third
+  derivatives), and the curvature term `sum dF/dh * h''` is added the same way. Before, such models fell back to one
+  backward pass per element of `psi`. On a 2PL with item-side empirical Bayes (400 persons, 40 items, `la` Laplace) the
+  fit with standard errors goes from 50.8 s to 4.2 s with the same estimates and standard errors (to 4e-9).
+- The d = 0 engine's outer gradient of the Laplace objective (`laplace_grad`) uses the sparsity pattern of the Hessian
+  in `psi`: columns are coloured so that columns of one colour share no row, and one Hessian-vector product per colour
+  replaces the dense Hessian with a graph. Columns read by every row (a shared `psi`) get a colour each. The pattern is
+  taken at the current point and at a fixed perturbed one, and the first use is compared with the dense algorithm at
+  both; it falls back to the dense way when they differ or when there are more than `q / 2` colours. Set
+  `LUMOS_NO_COLOUR=1` to turn it off. On the 87 golden pure-Laplace models the results are unchanged (objective to
+  2e-14, standard errors to 2e-7) and the 20 slowest fits are 1.6 times faster (median).
+
 # lumos 0.8.0
 
 - `lumos_callback_quad_check()` no longer skips silently when there are no standard errors. It records the change of

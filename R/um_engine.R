@@ -686,6 +686,91 @@ um_engine_d0 <- function(lj = NULL, data = list(), prior = NULL, n_unit = 0L) {
     list(f = y$detach(), g = g$detach(), H = H$detach())
   }
 
+  # ½ tr(W ∂H) 只需要 H 的非零元素。H 在 ψ 上通常很稀疏（golden 的 d = 0 案例中位數 2% 非零，多數是對角），
+  # 所以用 H 的稀疏型樣把欄著色（Curtis-Powell-Reid：同色的欄沒有共同的非零列），每色一次帶圖的 Hessian 乘向量，
+  # 取代對每個 ψ 元素各一次的稠密 Hessian。稠密的欄（共用的 ψ 被所有資料讀到）各自一色，它們所在的列不參與著色，
+  # 該處元素由對稱性從稠密欄取得（權重加倍）。第一次使用時和稠密算法比對，不一致或顏色數超過 q / 2 就不用
+  colour_cache <- new.env(parent = emptyenv())
+  colour_plan <- function(tp, th_v, ps_v, key) {
+    if (exists(key, envir = colour_cache, inherits = FALSE)) return(get(key, envir = colour_cache, inherits = FALSE))
+    plan <- NULL
+    if (!nzchar(Sys.getenv("LUMOS_NO_COLOUR"))) {
+      # 型樣取兩點的聯集：目前的點與一個固定擾動的點。起始值（ψ 全為 0 等）常有恰好為 0 的元素，只看一點會漏掉
+      Hm <- as.matrix(lumos_hessian(\(z) tp(th_v, z))(ps_v)$cpu())
+      q <- nrow(Hm)
+      jit <- function(v, s) if (v$numel()) v + s * torch_sin(12.9898 * torch_arange(1, v$numel(), dtype = v$dtype, device = v$device) + 78.233) else v
+      th_j <- jit(th_v, 0.05)
+      ps_j <- jit(ps_v, 0.3)
+      Hj <- tryCatch(as.matrix(lumos_hessian(\(z) tp(th_j, z))(ps_j)$cpu()), error = \(e) NULL)
+      if (is.null(Hj) || !all(is.finite(Hj))) {
+        assign(key, NULL, envir = colour_cache)
+        return(NULL)
+      }
+      nz <- Hm != 0 | Hj != 0
+      D <- which(colSums(nz) > max(8, 0.1 * q))
+      nzc <- nz
+      nzc[D, ] <- FALSE
+      nzc[, D] <- FALSE
+      diag(nzc) <- TRUE
+      col <- integer(q)
+      used <- list()
+      for (j in setdiff(seq_len(q), D)) {
+        r <- which(nzc[, j])
+        k <- 1L
+        while (k <= length(used) && any(used[[k]][r])) k <- k + 1L
+        if (k > length(used)) used[[k]] <- logical(q)
+        used[[k]][r] <- TRUE
+        col[j] <- k
+      }
+      col[D] <- length(used) + seq_along(D)
+      nc <- max(col, 0L)
+      if (nc > 0L && nc <= q / 2) {
+        take <- nzc
+        take[, D] <- TRUE
+        J <- matrix(0L, q, nc)
+        for (j in seq_len(q)) J[take[, j], col[j]] <- j
+        wt <- matrix(0, q, nc)
+        wt[J > 0] <- 1
+        if (length(D)) wt[-D, col[D]] <- 2 * wt[-D, col[D]]
+        S <- vapply(seq_len(nc), \(k) as.numeric(col == k), numeric(q))
+        # um_t()：張量要有自己的記憶體（2026-12-21 又遇到一次：S 在求值之間變成 0，結果每次不同）
+        plan <- list(nc = nc, J = J, wt = wt, S = um_t(matrix(S, q, nc))$to(device = ps_v$device))
+        plan$check <- list(th = th_j, ps = ps_j, H = Hj)
+      }
+    }
+    assign(key, plan, envir = colour_cache)
+    plan
+  }
+  # 著色後的 ½ tr(W H)，留在圖上
+  half_tr_colour <- function(plan, Wd, g, ps_r) {
+    Wm <- as.matrix(Wd$cpu())
+    Wc <- matrix(0, nrow(plan$J), plan$nc)
+    i <- which(plan$J > 0)
+    Wc[i] <- Wm[cbind(row(plan$J)[i], plan$J[i])] * plan$wt[i]
+    Wc <- um_t(Wc)$to(device = g$device)
+    tot <- torch_zeros(1L, dtype = g$dtype, device = g$device)$squeeze(1L)
+    for (k in seq_len(plan$nc)) {
+      hv <- um_grad((g * plan$S[, k])$sum(), list(ps_r), graph = TRUE)[[1L]]
+      tot <- tot + (hv * Wc[, k])$sum()
+    }
+    0.5 * tot
+  }
+
+  laplace_grad_colour <- function(plan, tp, th_v, ps_v, Wd) {
+    th_r <- th_v$clone()$requires_grad_(TRUE)
+    ps_r <- ps_v$clone()$requires_grad_(TRUE)
+    with_enable_grad({
+      y <- tp(th_r, ps_r)
+      g <- um_grad(y, list(ps_r), graph = TRUE)[[1L]]
+      ht <- half_tr_colour(plan, Wd, g, ps_r)
+      a_th <- um_grad(y + ht, list(th_r))[[1L]]
+      a_ps <- um_grad(ht, list(ps_r))[[1L]]
+      v <- torch_matmul(Wd, a_ps$detach())
+      b_th <- um_grad((g * v)$sum(), list(th_r))[[1L]]
+      as.numeric((a_th - b_th)$cpu())
+    })
+  }
+
   laplace_grad <- function(par, psi_nm, W) {
     th_nm <- setdiff(names(par), psi_nm)
     if (length(th_nm) == 0L) return(numeric(0))
@@ -694,6 +779,35 @@ um_engine_d0 <- function(lj = NULL, data = list(), prior = NULL, n_unit = 0L) {
     th_v <- torch_cat(lapply(unname(par[th_nm]), \(t) t$detach()$reshape(-1L)))
     ps_v <- torch_cat(lapply(unname(par[psi_nm]), \(t) t$detach()$reshape(-1L)))
     Wd <- W$detach()
+    key <- paste(c(th_nm, "|", psi_nm), collapse = ",")
+    fresh <- !exists(key, envir = colour_cache, inherits = FALSE)
+    plan <- colour_plan(tp, th_v, ps_v, key)
+    if (!is.null(plan)) {
+      out <- laplace_grad_colour(plan, tp, th_v, ps_v, Wd)
+      if (!fresh) return(out)
+      # 第一次：在目前的點與擾動的點都和稠密算法比對（擾動點用它自己的 H⁻¹ 當 W）
+      ref <- laplace_grad_dense(tp, th_v, ps_v, Wd)
+      ok <- !is.null(ref) && max(abs(out - ref)) <= 1e-8 * (1 + max(abs(ref)))
+      if (ok) {
+        Hs <- 0.5 * (plan$check$H + t(plan$check$H))
+        Wj <- tryCatch(um_t(solve(Hs))$to(device = Wd$device), error = \(e) NULL)
+        if (is.null(Wj)) Wj <- um_t(diag(nrow(Hs)))$to(device = Wd$device)
+        a <- laplace_grad_colour(plan, tp, plan$check$th, plan$check$ps, Wj)
+        b <- laplace_grad_dense(tp, plan$check$th, plan$check$ps, Wj)
+        ok <- !is.null(b) && all(is.finite(a)) && max(abs(a - b)) <= 1e-8 * (1 + max(abs(b)))
+      }
+      if (ok) {
+        plan$check <- NULL
+        assign(key, plan, envir = colour_cache)
+        return(out)
+      }
+      assign(key, NULL, envir = colour_cache)
+      return(ref)
+    }
+    laplace_grad_dense(tp, th_v, ps_v, Wd)
+  }
+
+  laplace_grad_dense <- function(tp, th_v, ps_v, Wd) {
     th_r <- th_v$clone()$requires_grad_(TRUE)
     ps_r <- ps_v$clone()$requires_grad_(TRUE)
     H_g <- with_enable_grad(lumos_hessian(\(z) tp(th_r, z))(ps_r))

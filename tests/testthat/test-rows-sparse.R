@@ -1,0 +1,67 @@
+# 2026-12-21：兩個精確改寫的等價測試
+# (1) ψ 經逐元素的非線性函數進入（exp(la)[item]）時，逐列 Hessian 仍然可用：d/dψ 每次用 AD 重算，加上 dF/dh · h''
+# (2) d = 0 引擎的 laplace_grad 用 H 的稀疏型樣著色，結果和稠密算法相同
+f64 <- function(x, ...) torch::torch_tensor(x, dtype = torch::torch_float64(), ...)$clone()
+num <- function(x) as.numeric(x$cpu())
+fd1 <- function(f, x, h = 1e-5) (f(x + h) - f(x - h)) / (2 * h)
+
+test_that("rows: psi entering through exp() keeps the row by row Hessian, and outer matches finite differences", {
+  skip_if_no_torch()
+  testthat::skip_if_not(lumos_ad_available(), "lumos built without the function transforms")
+  set.seed(4)
+  n <- 40L
+  J <- 5L
+  y <- f64(matrix(rbinom(n * J, 1, 0.5), n, J))
+  gh <- elgm_gh(15)
+  z <- f64(sqrt(2) * gh$x)$view(c(1, 1, 15))$expand(c(n, 1, 15))
+  lw <- f64(log(gh$w) + gh$x^2 + 0.5 * log(2))$unsqueeze(1)
+  lj <- function(p, psi, u) {
+    v <- u$squeeze(3)                                   # [Q, n]
+    eta <- psi$exp() * v$unsqueeze(3) + p[1]            # [Q, n, J]: the slope of item j is exp(psi[j])
+    ((y * eta - torch::nnf_softplus(eta))$sum(dim = 3) - 0.5 * v * v - 0.5 * log(2 * pi))$t()
+  }
+  mk <- \(rows) lumos_unit_marginal(list(list(one = lj, all = lj, nodes = z, logw = lw)), f64(0), f64(rep(0, J)), rows = rows)
+  a <- mk(TRUE)
+  b <- mk(FALSE)
+  psi <- f64(c(-0.4, -0.2, 0, 0.2, 0.4))
+  Ha <- num(a("fgh", f64(0.1), psi)[[3]])
+  Hb <- num(b("fgh", f64(0.1), psi)[[3]])
+  expect_equal(Ha, Hb, tolerance = 1e-4)
+  expect_gt(max(abs(Ha - Hb)), 0)   # the rows route, not the general one
+  # third derivatives: outer is the gradient of f + sum(M * H) / 2, H the rows Hessian
+  M <- f64(diag(J) * 0.3 + 0.1)
+  g <- function(p0, s0) sum(num(M) * num(a("fgh", f64(p0), f64(s0))[[3]])) / 2 + num(a("f", f64(p0), f64(s0))[[1]])
+  o <- lapply(a("outer", f64(0.1), psi, M), num)
+  expect_equal(o[[1]], fd1(\(v) g(v, num(psi)), 0.1), tolerance = 1e-7)
+  for (k in c(1L, 4L)) expect_equal(o[[2]][k], fd1(\(v) g(0.1, replace(num(psi), k, v)), num(psi)[k]), tolerance = 1e-7)
+})
+
+test_that("d = 0: laplace_grad with the coloured Hessian equals the dense one (diagonal and a dense column)", {
+  skip_if_no_torch()
+  testthat::skip_if_not(lumos_ad_available(), "lumos built without the function transforms")
+  set.seed(5)
+  G <- 12L
+  grp <- rep(seq_len(G), each = 6)
+  y <- rpois(length(grp), exp(0.3 + rnorm(G, 0, 0.5)[grp]))
+  yt <- f64(y)
+  gi <- torch::torch_tensor(grp, dtype = torch::torch_long())
+  # psi = (u[1..G], m): u is read by its own group only, m by all rows (a dense column of H)
+  prior <- function(p) {
+    eta <- p$m + p$u[gi]
+    -(yt * eta - eta$exp())$sum() + 0.5 * (p$u / p$ls$exp())$pow(2)$sum() + G * p$ls + 0.5 * p$m$pow(2)$sum() + 0.5 * p$b$pow(2)$sum() +
+      0.1 * p$b$sum() * p$m$sum()
+  }
+  par <- list(b = f64(0.2), ls = f64(-0.5), u = f64(rnorm(G, 0, 0.3)), m = f64(0.1))
+  run <- function(colour) {
+    old <- Sys.getenv("LUMOS_NO_COLOUR")
+    on.exit(Sys.setenv(LUMOS_NO_COLOUR = old))
+    Sys.setenv(LUMOS_NO_COLOUR = if (colour) "" else "1")
+    lay <- um_psi(um_engine_d0(prior = prior), c("u", "m"))
+    r <- lay$eval(par)
+    c(r$f, r$g)
+  }
+  a <- run(TRUE)
+  b <- run(FALSE)
+  expect_equal(a, b, tolerance = 1e-10)
+  expect_true(all(is.finite(a)))
+})

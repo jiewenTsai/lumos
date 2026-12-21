@@ -97,6 +97,9 @@ struct Comp {
   // p only: tensors whose shape differs from the main one. Their pairs are taken with one pass per parameter they carry
   std::vector<char> rows_odd;
   Vec rows_pJ;  // d/dp of an odd tensor before it is spread [R, K], undefined for the others
+  // psi only: a cut tensor is a nonlinear elementwise function of psi (each element reads one element of psi, e.g. exp(la)[item]).
+  // Its d/dpsi is then taken again at every call, in the graph, and the curvature sum dF/dh * h'' is added (exact, by AD)
+  bool rows_nonlin = false;
   bool rows_red = false;  // all cut tensors spread the same way: the pair sums can be taken after summing over the nodes
   Vec rows_cell, rows_col, rows_jac;  // per cut tensor: unit * Q + node [E], column of psi [E, m] (K: none), d/dpsi [E, m]
 };
@@ -511,6 +514,7 @@ bool rows_setup(Comp& c, const Tensor& x, const Tensor& logw, const Tensor& p0, 
   c.rows_pcol.clear();
   c.rows_pjac.clear();
   c.rows_red = false;
+  c.rows_nonlin = false;
   for (size_t b = 0; b < cut.wide.size(); ++b) {
     Tensor a0 = g0[b].flatten(), ok = a0.ne(0), den = at::where(ok, a0, at::ones_like(a0));
     Tensor un = g1[b].flatten() / den, nd = g2[b].flatten() / den;
@@ -554,15 +558,17 @@ bool rows_setup(Comp& c, const Tensor& x, const Tensor& logw, const Tensor& p0, 
       return false;
     }
     Tensor chk = torch::autograd::grad({pre.sum()}, {par}, {}, true, true, true)[0];
-    if (ip == 1 && chk.requires_grad()) {
-      c.rows_why = "a tensor that carries psi is not linear in psi";
-      return false;
-    }
+    bool nonlin_b = ip == 1 && chk.requires_grad();
     Vec cols;
     for (int64_t k = 0; k < K; ++k) cols.push_back(grad(gT.select(0, k), {w}, false, true)[0].flatten());
     Tensor J = at::stack(cols, 1).detach();  // [R, K]
     Tensor nz = J.ne(0);
     int64_t m = std::max<int64_t>(nz.sum(1).max().item<int64_t>(), 1);
+    if (nonlin_b && m > 1) {
+      c.rows_why = "a tensor that carries psi is not linear in psi, and one of its elements reads several elements of psi";
+      return false;
+    }
+    if (nonlin_b) c.rows_nonlin = true;
     auto tk = nz.to(at::kDouble).topk(m, 1);
     Tensor col = std::get<1>(tk), has = std::get<0>(tk).gt(0);
     Tensor jv = at::where(has, J.gather(1, col), at::zeros_like(std::get<0>(tk)));
@@ -590,12 +596,35 @@ Tensor rows_hess(const Comp& c, const Tensor& x, const Tensor& logw, const Tenso
   Tensor S = lj + logw;
   Tensor pi = (S - at::logsumexp(S, {1}, true)).exp();
   Vec g = grad(lj.sum(), cut.wide, true, true);
+  // d/dpsi of the cut tensors: fixed when they are linear in psi. Nonlinear (rows_nonlin, one element of psi per element):
+  // taken now with AD as J * 1 (double backward), in the graph when third derivatives are wanted, and h'' the same way again
+  Vec jac_now = c.rows_jac, pjac_now = c.rows_pjac, h2_now(B);
+  const Vec& jac = jac_now;
+  const Vec& pjac = pjac_now;
+  const Tensor& par_in = ip == 0 ? p : psi;
+  if (ip == 1 && c.rows_nonlin) {
+    for (int64_t b = 0; b < B; ++b) {
+      const Tensor& pre = cut.pre[b];
+      if (!pre.requires_grad()) continue;
+      Tensor w = at::zeros_like(pre).requires_grad_(true);
+      Tensor u = torch::autograd::grad({pre}, {par_in}, {w}, true, true, true)[0];
+      if (!u.defined() || !u.requires_grad()) continue;
+      Tensor jv = torch::autograd::grad({u.sum()}, {w}, {}, true, true, true)[0];  // [pre], = sum_k dpre/dpsi_k
+      Tensor u2 = torch::autograd::grad({jv}, {par_in}, {w}, true, true, true)[0];
+      Tensor h2 = u2.defined() && u2.requires_grad() ? torch::autograd::grad({u2.sum()}, {w}, {}, true, graph, true)[0] : Tensor();
+      if (!graph) jv = jv.detach();
+      Tensor jf = jv.flatten().unsqueeze(1);
+      pjac_now[b] = jf;
+      jac_now[b] = jf.index_select(0, c.rows_ridx[b]);
+      h2_now[b] = h2.defined() ? h2.flatten() : at::zeros({pre.numel()}, lj.options());
+    }
+  }
   auto odd = [&](int64_t b) { return !c.rows_odd.empty() && c.rows_odd[b]; };
   Tensor flat = at::zeros({n * Q * K1}, lj.options()), flat2 = at::zeros({K1 * K1}, lj.options()), pif = pi.flatten();
   for (int64_t b = 0; b < B; ++b) {
     Tensor gb = g[b].flatten();
     for (int64_t j = 0; j < c.rows_col[b].size(1); ++j)
-      flat = flat.index_add(0, c.rows_cell[b] * K1 + c.rows_col[b].select(1, j), gb * c.rows_jac[b].select(1, j));
+      flat = flat.index_add(0, c.rows_cell[b] * K1 + c.rows_col[b].select(1, j), gb * jac[b].select(1, j));
     if (odd(b)) continue;
     Vec hs = grad(g[b].sum(), cut.wide, graph, true);
     Tensor pie = pif.index_select(0, c.rows_cell[b]);
@@ -608,13 +637,13 @@ Tensor rows_hess(const Comp& c, const Tensor& x, const Tensor& logw, const Tenso
         for (int64_t j = 0; j < c.rows_pcol[b].size(1); ++j)
           for (int64_t j2 = 0; j2 < c.rows_pcol[d].size(1); ++j2)
             flat2 = flat2.index_add(0, c.rows_pcol[b].select(1, j) * K1 + c.rows_pcol[d].select(1, j2),
-                                    wr * c.rows_pjac[b].select(1, j) * c.rows_pjac[d].select(1, j2));
+                                    wr * pjac[b].select(1, j) * pjac[d].select(1, j2));
         continue;
       }
       for (int64_t j = 0; j < c.rows_col[b].size(1); ++j)
         for (int64_t j2 = 0; j2 < c.rows_col[d].size(1); ++j2)
           flat2 = flat2.index_add(0, c.rows_col[b].select(1, j) * K1 + c.rows_col[d].select(1, j2),
-                                  wbd * c.rows_jac[b].select(1, j) * c.rows_jac[d].select(1, j2));
+                                  wbd * jac[b].select(1, j) * jac[d].select(1, j2));
     }
   }
   Tensor G = flat.view({n, Q, K1}).narrow(2, 0, K), Gw = G * pi.unsqueeze(2), gbar = Gw.sum(1);
@@ -636,7 +665,7 @@ Tensor rows_hess(const Comp& c, const Tensor& x, const Tensor& logw, const Tenso
         for (int64_t d = 0; d < B; ++d) {
           Tensor wd = hs[d].flatten() * pif.index_select(0, c.rows_cell[d]), row = at::zeros({K1}, lj.options());
           for (int64_t j2 = 0; j2 < c.rows_col[d].size(1); ++j2)
-            row = row.index_add(0, c.rows_col[d].select(1, j2), wd * c.rows_jac[d].select(1, j2));
+            row = row.index_add(0, c.rows_col[d].select(1, j2), wd * jac[d].select(1, j2));
           (odd(d) ? Ro : Rm).select(0, k).add_(row);
         }
       }
@@ -660,6 +689,18 @@ Tensor rows_hess(const Comp& c, const Tensor& x, const Tensor& logw, const Tenso
     if (g2.requires_grad())
       for (int64_t j = 0; j < K; ++j) H2.select(0, j).copy_(grad(g2.select(0, j), {p}, false, true)[0]);
     return -(E + cov) + H2;
+  }
+  if (c.rows_nonlin) {
+    // sum_r dF/dh_r * h''_r on the diagonal place of the one element of psi that h_r reads (F: minus the log marginal)
+    Tensor F = -at::logsumexp(S, {1}).sum();
+    Vec w = grad(F, cut.wide, graph, true);
+    Tensor flatd = at::zeros({K1}, lj.options());
+    for (int64_t b = 0; b < B; ++b) {
+      if (!h2_now[b].defined()) continue;
+      Tensor wp = at::zeros({cut.pre[b].numel()}, lj.options()).index_add(0, c.rows_ridx[b], w[b].flatten());
+      flatd = flatd.index_add(0, c.rows_pcol[b].select(1, 0), wp * h2_now[b]);
+    }
+    return -(E + cov) + at::diag(flatd.narrow(0, 0, K));
   }
   return -(E + cov);
 }
