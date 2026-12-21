@@ -1,5 +1,9 @@
 # lumos 0.8.0
 
+- `lumos_callback_quad_check()` no longer skips silently when there are no standard errors. It records the change of
+  the objective, warns when the information matrix is not positive definite (the move cannot be measured in SE then),
+  and warns when the estimates would move by more than `warn_se` SE or, without SE, the objective by more than `warn_f`.
+
 * New functions for what libtorch lacks, all with gradients and recorded by `lumos_tape()`: `t_betainc()` (regularized
   incomplete beta, which libtorch does not have), `t_stdtr()` (Student t distribution function), and `t_gammainc()` /
   `t_gammaincc()` now also have the gradient in the shape `a` (libtorch's has none) and agree with `pgamma()` to

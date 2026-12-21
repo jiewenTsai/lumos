@@ -85,20 +85,41 @@ lumos_callback_log <- function(every = 10L) {
 }
 
 # 求積檢查：在估計值上把點數加 extra，算新目標的梯度，走一步 Newton 估計「加點後估計值會移動多少」，除以 SE
-# 只換節點表，資料與模式不重建，也不重新擬合。需要 lumos_fit(se = TRUE)。有 ψ 層時看的是外層參數
-lumos_callback_quad_check <- function(extra = 2L) {
+# 只換節點表，資料與模式不重建，也不重新擬合。有 ψ 層時看的是外層參數
+# 沒有 SE 時（se = FALSE，或訊息矩陣不正定）不再靜默跳過：記下目標值的變化，資訊矩陣不正定時一定提醒（E14：
+# 稀疏資料的 MML 把鑑別度估到 10，21 點只準到 0.16，那時正好沒有 SE，檢查什麼都沒說）
+# 提醒的門檻：移動超過 warn_se 個 SE，或沒有 SE 時目標值變化超過 warn_f
+lumos_callback_quad_check <- function(extra = 2L, warn_se = 0.5, warn_f = 0.05, warn = TRUE) {
   lumos_callback("quad_check", on_fit_end = function(ctx) {
     sp <- ctx$spec
-    if (sp$d == 0L || sp$embedding != "solved" || sp$objective != "mml" || is.null(ctx$vcov_th)) return(invisible())
-    r2 <- ctx$make_more(extra)$eval(ctx$fit$par)
-    shift <- -as.numeric(ctx$vcov_th %*% r2$g)
-    ctx$records$quad_check <- list(nodes = ctx$node_kind, points = c(ctx$node_count(), ctx$node_count(extra)), value = c(ctx$fit$value, r2$f),
-      shift = shift, shift_se = local({
-        dv <- diag(ctx$vcov_th)
-        if (any(dv > 0)) max(abs(shift[dv > 0]) / sqrt(dv[dv > 0])) else 0
-      }),
+    if (sp$d == 0L || sp$embedding != "solved" || sp$objective != "mml") return(invisible())
+    V <- ctx$vcov_th
+    r2 <- ctx$make_more(extra)$eval(ctx$fit$par, grad = !is.null(V))
+    dval <- r2$f - ctx$fit$value
+    why_no_se <- if (is.null(V)) (if (isTRUE(ctx$se_asked)) "not positive definite" else "not computed (se = FALSE)")
+    rec <- list(nodes = ctx$node_kind, points = c(ctx$node_count(), ctx$node_count(extra)), value = c(ctx$fit$value, r2$f),
+      value_change = dval, se = if (is.null(V)) why_no_se else "ok", shift = NULL, shift_se = NA_real_, shift_maha = NA_real_)
+    if (!is.null(V)) {
+      shift <- -as.numeric(V %*% r2$g)
+      dv <- diag(V)
+      rec$shift <- shift
+      rec$shift_se <- if (any(dv > 0)) max(abs(shift[dv > 0]) / sqrt(dv[dv > 0])) else 0
       # 整個位移向量以共變數為尺度的長度 sqrt(gᵀ V g)。逐參數的最大值比它小 1.5 到 2 倍，一步估計又比真的重新擬合小 10% 到 40%（對抗審查 M3）
-      shift_maha = sqrt(max(sum(r2$g * as.numeric(ctx$vcov_th %*% r2$g)), 0)))
+      rec$shift_maha <- sqrt(max(sum(r2$g * as.numeric(V %*% r2$g)), 0))
+    }
+    pts <- if (identical(ctx$node_kind, "halton")) sprintf("%d nodes", rec$points[2]) else sprintf("%d points", rec$points[2])
+    msg <- if (!is.null(V) && rec$shift_se > warn_se) {
+      sprintf("with %s the estimates would move by %.2f SE (objective %+.4f): the integral may need more points", pts, rec$shift_se, dval)
+    } else if (identical(why_no_se, "not positive definite")) {
+      sprintf(paste0("the information matrix is not positive definite, so the quadrature check cannot measure the move in SE ",
+        "(with %s the objective changes by %+.4f). Some parameters may not be identified (a prior, as in MAP, can help), ",
+        "and a steep latent effect can need many more points"), pts, dval)
+    } else if (is.null(V) && abs(dval) > warn_f) {
+      sprintf("with %s the objective changes by %+.4f (no standard errors to scale it): the integral may need more points", pts, dval)
+    }
+    rec$warned <- !is.null(msg)
+    ctx$records$quad_check <- rec
+    if (!is.null(msg) && warn) warning("lumos: quadrature check: ", msg, call. = FALSE)
   })
 }
 
@@ -330,6 +351,7 @@ lumos_fit <- function(spec, data, chunk = 1000L, maxit = 500L, callbacks = list(
   ctx$make_more <- function(extra) if (halton_mml) make(2L * K_now) else make(spec$points + extra)
   ctx$node_count <- function(extra = NULL) if (halton_mml) (if (is.null(extra)) K_now else 2L * K_now) else spec$points + (extra %||% 0L)
   ctx$records <- list()
+  ctx$se_asked <- isTRUE(se) || isTRUE(units)
   call_cb <- function(hook) for (cb in callbacks) if (is.function(cb$hooks[[hook]])) cb$hooks[[hook]](ctx)
   on_eval <- function(stage) function(f, k) {
     ctx$stage <- stage

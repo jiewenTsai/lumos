@@ -74,7 +74,7 @@ lumos_callback(name, ...)
 
 lumos_callback_log(every = 10L)
 
-lumos_callback_quad_check(extra = 2L)
+lumos_callback_quad_check(extra = 2L, warn_se = 0.5, warn_f = 0.05, warn = TRUE)
 
 lumos_callback_mode_check(spread = 2, mass = 1e-3, chunk = 1000L)
 
@@ -149,6 +149,15 @@ lumos_callback_mode_check(spread = 2, mass = 1e-3, chunk = 1000L)
 \item{name}{Callback name.}
 \item{every}{Logging interval in evaluations.}
 \item{extra}{Extra quadrature points per dimension for \code{lumos_callback_quad_check()}.}
+
+\item{warn_se}{\code{lumos_callback_quad_check()} warns when the estimates would move by more than this many standard errors.}
+
+\item{warn_f}{Without standard errors, \code{lumos_callback_quad_check()} warns when the objective changes by more than this.
+It always warns when the information matrix is not positive definite, since the move cannot be measured in SE then.}
+
+\item{warn}{\code{FALSE}: only record, never warn. The record \code{fit$records$quad_check} holds \code{value_change},
+\code{se} (\code{"ok"}, \code{"not positive definite"} or \code{"not computed (se = FALSE)"}), \code{shift_se},
+\code{shift_maha} and \code{warned}.}
 \item{spread}{Mode-search perturbation distance for \code{lumos_callback_mode_check()}.}
 \item{mass}{Relative Laplace mass threshold for flagging secondary modes.}
 \item{per_unit, kind, scale}{Node layout for \code{lumos_nodes()}: per-unit node sets, \code{"rnorm"} or \code{"halton"} nodes, and the node scale.}
