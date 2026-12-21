@@ -16,8 +16,31 @@ test_that("outer helpers reproduce the pre-move results exactly", {
   old <- readRDS(test_path("fixtures", "outer_old.rds"))
   # nlminb 在 NaN 的問題上會警告「NA/NaN function evaluation」，新舊都一樣
   new <- suppressWarnings(outer_run_all(new_impl))
-  for (nm in names(new)) expect_identical(new[[nm]], old[[nm]], label = nm)
+  # 0.8.5 changed the BFGS line search on purpose (full step first; failure after a restart away from a stationary
+  # point): its results are checked in the next test, everything else must still be identical
+  qn_keys <- c("bfgs", "auto", "qn", "qn_b0")
+  for (nm in names(new)) {
+    if (is.list(new[[nm]]) && all(qn_keys %in% names(new[[nm]]))) {
+      for (k in setdiff(names(new[[nm]]), qn_keys)) expect_identical(new[[nm]][[k]], old[[nm]][[k]], label = paste(nm, k))
+    } else {
+      expect_identical(new[[nm]], old[[nm]], label = nm)
+    }
+  }
   expect_identical(lumos_mem_budget(123456789), old$mem_override)
+})
+
+test_that("BFGS tries the full step: a quadratic in one iteration; a non-stationary stop is not convergence (0.8.5)", {
+  probs <- outer_problems()
+  q <- lumos_bfgs(probs$quadratic$par, probs$quadratic$fn, probs$quadratic$gr)
+  expect_equal(q$iterations, 1L)
+  expect_equal(q$convergence, 0L)
+  r <- lumos_bfgs(probs$rosenbrock$par, probs$rosenbrock$fn, probs$rosenbrock$gr)
+  expect_equal(r$convergence, 0L)
+  expect_lt(max(abs(r$par - 1)), 1e-6)
+  # the minimum sits on the edge of a region where the objective is NaN: not a stationary point
+  n <- suppressWarnings(lumos_bfgs(probs$nan_path$par, probs$nan_path$fn, probs$nan_path$gr))
+  expect_equal(n$convergence, 1L)
+  expect_equal(n$par, c(0.8, -1.6, 0.4), tolerance = 1e-6)
 })
 
 test_that("BFGS and the optimiser entry solve the test problems", {

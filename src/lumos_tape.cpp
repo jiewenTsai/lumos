@@ -135,7 +135,8 @@ void capture(Tape* t, int s) {
 
 bool is_random(const std::string& nm) {
   static const char* pats[] = {"rand", "bernoulli", "normal", "multinomial", "poisson", "uniform",
-                               "exponential", "cauchy", "geometric", "dropout", "binomial", "_sample"};
+                               "exponential", "cauchy", "geometric", "dropout", "binomial", "_sample",
+                               "_standard_gamma"};  // not "gamma": lgamma, polygamma are deterministic
   for (const char* p : pats)
     if (nm.find(p) != std::string::npos) return true;
   return false;
@@ -469,7 +470,16 @@ int core_tape_is_dyn(void* x) {
   return it != t->slot_of.end() && t->dyn[it->second] ? 1 : 0;
 }
 
-void core_tape_free(void* h) { delete static_cast<Tape*>(h); }
+void core_tape_free(void* h) {
+  auto* t = static_cast<Tape*>(h);
+  // freed while still recording on this thread (should not happen after lumos_tape's on.exit): take the callback off
+  // first, or it would read freed memory on every later op
+  if (g_rec == t) {
+    at::removeCallback(g_handle);
+    g_rec = nullptr;
+  }
+  delete t;
+}
 
 std::vector<double> core_tape_info(void* h) {
   auto* t = static_cast<Tape*>(h);

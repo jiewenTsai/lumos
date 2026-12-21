@@ -119,6 +119,8 @@ lumos_profile <- function(fit, par, index = 1L, grid = NULL, n_points = 7L, span
   # 準備單點擬合用的 spec 副本（不改動原本 fit$par）
   make_spec_from <- function(cur_par) {
     sp <- fit$spec
+    # the nodes the fit ended with: every grid point on the same K (no node doubling per point)
+    if (!is.null(fit$records$nodes_auto$K)) sp$K <- as.integer(fit$records$nodes_auto$K)
     if (um_is_fun_model(sp$module)) {
       sp$module <- fit$spec$module
       sp$module$par <- lapply(cur_par, \(t) t$detach()$clone())
@@ -139,7 +141,18 @@ lumos_profile <- function(fit, par, index = 1L, grid = NULL, n_points = 7L, span
     }
     u_val
   }
+  n_fixed_base <- sum(vapply(base_fixed, \(v) sum(!is.na(v)), 1L))
+  only_one <- length(x_mle) - n_fixed_base - (if (is.null(base_fixed[[par]]) || is.na(base_fixed[[par]][index])) 1L else 0L) == 0L
   run_pt <- function(u_val, warm_par) {
+    if (only_one && !is.null(fit$engine)) {
+      # nothing else to optimize: the profile is the objective itself at this value
+      cur <- fit$par
+      v <- as.numeric(cur[[par]]$reshape(-1L))
+      v[index] <- u_val
+      cur[[par]] <- torch::torch_tensor(v, dtype = dt64())$reshape(cur[[par]]$shape)
+      r <- fit$engine$eval(cur, grad = FALSE)
+      return(list(par = r$par %||% cur, value = r$f, conv = if (is.finite(r$f)) 0L else 1L, nat = to_nat(cur, u_val)))
+    }
     fx_pt <- base_fixed
     v_nm <- if (!is.null(fx_pt[[par]])) fx_pt[[par]] else rep(NA_real_, k_par)
     v_nm[index] <- u_val

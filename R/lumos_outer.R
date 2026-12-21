@@ -74,7 +74,7 @@ lumos_bfgs <- function(par, fn, gr, lower = -Inf, upper = Inf, maxit = 200L, rel
       B <- lumos_pd_inverse(lumos_fd_hessian_forward(g_, p, g, lower, upper))
       s_dir <- -as.numeric(B %*% g)
     }
-    a_max <- 1
+    a_max <- Inf   # the largest step that stays inside the bounds
     up <- s_dir > 0 & is.finite(upper)
     dn <- s_dir < 0 & is.finite(lower)
     if (any(up)) a_max <- min(a_max, min((upper[up] - p[up]) / s_dir[up]))
@@ -82,7 +82,8 @@ lumos_bfgs <- function(par, fn, gr, lower = -Inf, upper = Inf, maxit = 200L, rel
     if (a_max < 1e-8) {
       return(out(p, f, it - 1L, 2L, "bound is active"))
     }
-    a <- min(1, 0.95 * a_max)
+    a <- if (a_max > 1) 1 else 0.95 * a_max   # the full quasi-Newton step unless a bound is nearer
+
     ok <- FALSE
     slope <- sum(g * s_dir)
     for (ls in 1:30) {
@@ -95,7 +96,12 @@ lumos_bfgs <- function(par, fn, gr, lower = -Inf, upper = Inf, maxit = 200L, rel
       a <- a / 2
     }
     if (!ok) {
-      if (restarted) return(out(p, f, it - 1L, 0L, "line search cannot improve (converged to noise level)"))
+      if (restarted) {
+        # converged only when the gradient is near the test; otherwise report failure, so the caller can fall back to nlminb
+        near <- max(abs(g) * pmax(1, abs(p))) <= 1e3 * gtol * max(1, abs(f))
+        return(out(p, f, it - 1L, if (near) 0L else 1L,
+          if (near) "line search cannot improve (converged to noise level)" else "line search cannot improve"))
+      }
       B <- lumos_pd_inverse(lumos_fd_hessian_forward(g_, p, g, lower, upper))
       restarted <- TRUE
       next

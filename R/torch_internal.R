@@ -90,8 +90,20 @@ t_betainc <- function(a, b, x) {
 t_stdtr <- function(df, t) {
   df <- lumos_as_tensor(df)
   t <- lumos_as_tensor(t)
-  tail <- 0.5 * t_betainc(df / 2, 0.5, df / (df + t * t))
-  torch::torch_where(t > 0, 1 - tail, tail)
+  # t^2 >= df: the tail I_{df / (df + t^2)}(df / 2, 1 / 2). t^2 < df: 1/2 + sign(t) / 2 * I_{t^2 / (df + t^2)}(1 / 2, df / 2),
+  # accurate near 0 (the first form is 1 minus a number near 1 there). |t| < 1e-5: 1/2 + t f(0) (error O(t^3)). The inputs
+  # of the branches not taken are replaced by safe values, so that their gradients (Inf at t = 0) do not give 0 * Inf = NaN
+  tiny <- t$abs() < 1e-5
+  ts <- torch::torch_where(tiny, torch::torch_ones_like(t), t)
+  t2 <- ts * ts
+  big <- t2 >= df
+  tb <- torch::torch_where(big, ts, torch::torch_ones_like(ts) * (df + 1)$sqrt())
+  tail <- 0.5 * t_betainc(df / 2, 0.5, df / (df + tb * tb))
+  f_big <- torch::torch_where(tb > 0, 1 - tail, tail)
+  tm <- torch::torch_where(big, torch::torch_ones_like(ts) * (0.5 * df)$sqrt(), ts)
+  f_mid <- 0.5 + 0.5 * tm$sign() * t_betainc(torch::torch_ones_like(df) * 0.5, df / 2, tm * tm / (df + tm * tm))
+  f0 <- (torch::torch_lgamma((df + 1) / 2) - torch::torch_lgamma(df / 2) - 0.5 * (df * pi)$log())$exp()
+  torch::torch_where(tiny, 0.5 + t * f0, torch::torch_where(big, f_big, f_mid))
 }
 
 # 索引從 1 起算，和 R torch 一樣，但索引的值不回到 R：可以是 lumos_tape() 的輸入（資料）

@@ -70,6 +70,37 @@ test_that("rows: a cut tensor linear in psi beside one through exp() (random-ite
   for (k in c(2L, 6L)) expect_equal(o[[2]][k], fd1(\(v) g(0.1, replace(num(psi), k, v)), num(psi)[k]), tolerance = 1e-7)
 })
 
+test_that("rows: places of a cell that couple (partial credit steps) are coloured, one pass per colour", {
+  # 2026-12-22: J items x 2 steps per cell couple only within an item, so 2 colours do what 2J passes did
+  skip_if_no_torch()
+  testthat::skip_if_not(lumos_ad_available(), "lumos built without the function transforms")
+  set.seed(11)
+  n <- 30L
+  J <- 4L
+  yk <- matrix(sample(0:2, n * J, TRUE), n, J)
+  Y <- f64(array(outer(c(yk), 0:2, `==`) * 1, c(n, J, 3)))$unsqueeze(2)          # [n, 1, J, 3]
+  gh <- elgm_gh(11)
+  z <- f64(sqrt(2) * gh$x)$view(c(1, 1, 11))$expand(c(n, 1, 11))
+  lw <- f64(log(gh$w) + gh$x^2 + 0.5 * log(2))$unsqueeze(1)
+  lj <- function(p, psi, u) {
+    v <- u$squeeze(3)$t()                                                      # [n, Q]: cut tensors laid out [unit, node, ...]
+    la <- psi[1:J]
+    b <- psi[(J + 1):(3 * J)]$view(c(J, 2))
+    st <- la$exp()$view(c(1, 1, J, 1)) * (v$unsqueeze(3)$unsqueeze(4) - b$view(c(1, 1, J, 2))) + p[1]
+    zc <- torch::torch_cat(list(torch::torch_zeros_like(st[, , , 1:1]), st$cumsum(4)), dim = 4)
+    lp <- zc - zc$logsumexp(4, keepdim = TRUE)
+    (lp * Y)$sum(c(3, 4)) - 0.5 * v * v - 0.5 * log(2 * pi)
+  }
+  mk <- \(rows) lumos_unit_marginal(list(list(one = lj, all = lj, nodes = z, logw = lw)), f64(0), f64(rep(0, 3 * J)), rows = rows)
+  psi <- f64(c(-0.3, 0.1, 0.2, 0.4, -0.5, 0.2, -0.1, 0.6, 0, 0.3, -0.4, 0.5))
+  H_col <- num(mk(TRUE)("fgh", f64(0.1), psi)[[3]])
+  withr::with_envvar(c(LUMOS_UM_NO_SLOT_COLOUR = "1"), H_pass <- num(mk(TRUE)("fgh", f64(0.1), psi)[[3]]))
+  H_gen <- num(mk(FALSE)("fgh", f64(0.1), psi)[[3]])
+  expect_equal(H_col, H_pass, tolerance = 1e-12)   # same nodes, same pairs: equal up to rounding
+  expect_equal(H_col, H_gen, tolerance = 1e-4)     # nodes held fixed vs moving: close
+  expect_gt(max(abs(H_col - H_gen)), 0)            # so the rows were in use
+})
+
 test_that("rows: a linear tensor reading two elements of psi beside a nonlinear one keeps its own d/dpsi", {
   # external review 2026-12-22: the nonlinear pass overwrote every cut tensor's d/dpsi with one column
   skip_if_no_torch()

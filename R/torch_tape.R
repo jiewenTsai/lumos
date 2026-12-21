@@ -24,15 +24,16 @@
 lumos_tape <- function(f, inputs, check = TRUE, tol = 1e-10) {
   stopifnot(is.list(inputs), all(vapply(inputs, inherits, logical(1), "torch_tensor")))
   tp <- .Call(C_lumos_tape_begin, inputs)
-  y <- tryCatch(do.call(f, inputs), error = function(e) {
-    .Call(C_lumos_tape_end, tp, NULL)
-    stop(e)
-  })
+  # the recorder must come off on every way out of f: an error, an interrupt, or a jump to an outer handler
+  # (tryCatch(error =) alone left it installed, and every later lumos_tape() in the session failed)
+  ended <- FALSE
+  on.exit(if (!ended) .Call(C_lumos_tape_end, tp, NULL), add = TRUE)
+  y <- do.call(f, inputs)
   single <- inherits(y, "torch_tensor")
   if (!single && !(is.list(y) && length(y) > 0L && all(vapply(y, inherits, logical(1), "torch_tensor")))) {
-    .Call(C_lumos_tape_end, tp, NULL)
     stop("lumos_tape: f must return a tensor or a non-empty list of tensors", call. = FALSE)
   }
+  ended <- TRUE
   why <- .Call(C_lumos_tape_end, tp, if (single) list(y) else unname(y))
   if (nzchar(why)) stop("lumos_tape: cannot replay: ", why, call. = FALSE)
   info <- .Call(C_lumos_tape_info, tp)

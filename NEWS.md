@@ -1,3 +1,35 @@
+# lumos 0.8.5
+
+Speed (engineering, same objective):
+
+- Row by row Hessian in psi with several elements per unit and node that couple (partial credit steps): the places of
+  a cell are coloured so that places of one colour never couple with the same place of any tensor, and one backward
+  pass per colour replaces one per place. Random-item TPPCM 1000 x 15 (30 places in 2 colours): 70.1 s / 3.15 GB peak to
+  18.7 s / 0.64 GB, same objective (14068.79288). The pass for the whole of g[b] is skipped when nothing uses it.
+- The inner Newton solve for psi (C++) stops when the next step is below 1e-8, before evaluating there (that evaluation
+  only confirmed a step it would not take). Random-item TPPCM 1000 x 15: 18.7 to 14.9 s, same objective.
+- `LUMOS_UM_TIME=1` prints the wall time of each unit marginal call and the CPU time of its stages (measurement only).
+
+Fixes from an external review (each reproduced first):
+
+- `lumos_tape()`: the recorder came off only on an error. An interrupt or a jump to an outer handler (for example
+  `tryCatch(warning = )`) left it on, every later `lumos_tape()` in the session failed, and the freed tape could be
+  read. It now comes off on every exit (`on.exit`), and freeing a tape that is still recording removes the callback.
+- `lumos_draws()` sampled with the module's data instead of the data the fit used (`lumos_fit(spec, data = )`).
+- `lumos_draws(units = TRUE)` with `objective = "laplace"` returned the mode for every unit draw (one node, weight 1).
+  It now draws u = mode + A eps from the Gaussian approximation.
+- `lumos_unit_marginal()`: the chunks had no start and size, so with more than 16 chunks `unit_post` put the values on
+  the wrong units and `unit_sir` returned no rows.
+- `lumos_bfgs()` never tried the full quasi-Newton step (0.95 of it at most, also far from the bounds), so a quadratic
+  took 7 iterations instead of 1 or 2. After a restart, a failed line search away from a stationary point now reports
+  failure, and `lumos_outer_optimize()` hands over to nlminb.
+- `mcmc_diagnostics()`: chains that are each constant at different values gave rhat = 1; now Inf (NA when all equal).
+- `lumos_profile()`: each grid point uses the K the fit ended with (no node doubling per point), and a model with one
+  outer parameter evaluates the objective instead of stopping with "fixed leaves no free outer parameter".
+- `t_stdtr()` (Student t CDF): gradient NaN at t = 0 and relative error near 1e-4 at |t| ~ 1e-6. Now accurate to about
+  1e-15 in value and gradient (checked against `pt`, `dt` for df 1, 3.5, 30).
+- Tapes: `_standard_gamma` is a random op (it was folded into a constant, so a Gamma draw repeated at every replay).
+
 # lumos 0.8.4
 
 - Units without a latent of their own (d = 0, crossed random effects): the psi Hessian inside the inner Newton

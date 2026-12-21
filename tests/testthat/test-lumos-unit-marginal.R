@@ -223,6 +223,7 @@ test_that("modes laplace_psi and laplace_psi_f match manual R Newton single and 
       H <- 0.5 * (r[[3L]] + r[[3L]]$t())
       ch <- torch::linalg_cholesky_ex(H)
       step <- -torch::torch_cholesky_solve(r[[2L]]$unsqueeze(2L), ch$L)$squeeze(2L)
+      if (max(abs(num(step))) < 1e-8) break   # as the C++ solve (0.8.5): no evaluation for a negligible step
       al <- 1
       repeat {
         rc <- fn("fgh", p, s + al * step)

@@ -151,7 +151,8 @@ mcmc_diagnostics <- function(draws, par_names = NULL) {
       W <- mean(chain_vars)
       B <- N * stats::var(chain_means)
       var_hat <- ((N - 1) / N) * W + (1 / N) * B
-      out$rhat[j] <- if (W > 0) sqrt(var_hat / W) else 1.0
+      # every chain constant: at different values the chains have not mixed (Inf), at one value there is nothing to say
+      out$rhat[j] <- if (W > 0) sqrt(var_hat / W) else if (B > 0) Inf else NA_real_
 
       # Bulk ESS via split-chain autocorrelation (Geyer 1992 initial monotone positive sequence)
       if (var_hat > 0) {

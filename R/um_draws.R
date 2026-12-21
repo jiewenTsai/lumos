@@ -37,7 +37,7 @@ lumos_draws <- function(fit, sampler = c("chees_hmc", "mala"), n_chains = 16L, n
   if (um_is_fun_model(spec$module)) {
     lj <- spec$module$lj
     prior <- spec$module$prior
-    data <- spec$module$data
+    data <- fit$data %||% spec$module$data   # the data the fit used (lumos_fit(spec, data = ) may differ from the module's)
     lo <- spec$module$lower
     hi <- spec$module$upper
   } else {
@@ -306,7 +306,10 @@ lumos_draws <- function(fit, sampler = c("chees_hmc", "mala"), n_chains = 16L, n
     psi_draws <- if (has_psi) matrix(NA_real_, nrow = M_u, ncol = q_psi_u) else NULL
     pu <- isTRUE(nd$per_unit)
     e1 <- chain_eng[[1L]]
-    sir_cpp <- if (identical(e1$backend, "lumos_cpp") && is.function(e1$um_fn) && is.function(e1$vec) && "unit_sir" %in% names(um_modes) &&
+    # Laplace (one node at the mode): resampling one node would give the mode itself. Draw from the Gaussian
+    # approximation instead, u = mode + A eps (the R path below)
+    lap_draw <- !pu && nd$K == 1L && spec$d > 0L
+    sir_cpp <- if (!lap_draw && identical(e1$backend, "lumos_cpp") && is.function(e1$um_fn) && is.function(e1$vec) && "unit_sir" %in% names(um_modes) &&
       isTRUE(getOption("lumos.unit_cpp", TRUE))) {
       function(cur, U) e1$um_fn("unit_sir", e1$vec(cur[e1$th]), if (length(e1$psi)) e1$vec(cur[e1$psi]), U)[[1L]]
     }
@@ -363,6 +366,11 @@ lumos_draws <- function(fit, sampler = c("chees_hmc", "mala"), n_chains = 16L, n
           len <- min(chunk, n - a + 1L)
           dat_c <- lapply(data, \(t) t$narrow(1L, a, len))
           e <- with_enable_grad(um_solve(lj, cur, torch_zeros(c(len, spec$d), dtype = dt64()), dat_c, k = 0L))
+          if (lap_draw) {
+            eps <- torch_randn(c(len, spec$d), dtype = dt64())
+            u_draws[idx_m, a:(a + len - 1L), ] <- as.matrix((e$c$detach() + torch_einsum("nj,nkj->nk", list(eps, e$A$detach())))$cpu())
+            next
+          }
           torch::with_no_grad({
             if (pu) {
               ndc <- if (isTRUE(nd$lazy)) um_nodes_at(nd, a:(a + len - 1L)) else list(z = nd$z$narrow(1L, a, len), logw = nd$logw$narrow(1L, a, len))
