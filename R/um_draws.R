@@ -140,7 +140,17 @@ lumos_draws <- function(fit, sampler = c("chees_hmc", "mala"), n_chains = 16L, n
       lapply(seq_len(n_chains), \(c) s0_t)
     }
     p_fixed_t <- if (D < n_full) torch_tensor(x0_full, dtype = dt64()) else NULL
-    num_t <- function(t) as.numeric(t$detach())
+    # values and gradients of all chains in two conversions to R instead of two per chain (TE344)
+    take_fg <- function(res_b, n_min) {
+      ok <- vapply(res_b, \(rk) !is.null(rk) && length(rk) >= n_min, logical(1))
+      if (!any(ok)) return(list(ok = ok))
+      f <- rep(NA_real_, length(ok))
+      f[ok] <- as.numeric(torch_stack(lapply(res_b[ok], \(rk) rk[[1L]]$reshape(-1L)[1L]))$detach())
+      gm <- as.matrix(torch_stack(lapply(res_b[ok], \(rk) rk[[2L]]$reshape(-1L)))$detach())
+      g <- matrix(NA_real_, length(ok), ncol(gm))
+      g[ok, ] <- gm
+      list(ok = ok, f = f, g = g)
+    }
     val_grad_fn <- function(z_mat) {
       C <- nrow(z_mat)
       lp <- rep(-Inf, C)
@@ -155,23 +165,22 @@ lumos_draws <- function(fit, sampler = c("chees_hmc", "mala"), n_chains = 16L, n
       if (length(idx) == 0L) return(list(lp = lp, grad = gr))
 
       if (is.null(p_fixed_t)) {
-        z_t <- torch_tensor(z_mat, dtype = dt64())$clone()
-        p_list <- lapply(idx, \(c) z_t[c, ])
+        z_t <- torch_tensor(if (length(idx) == C) z_mat else z_mat[idx, , drop = FALSE], dtype = dt64())
+        p_list <- torch::torch_unbind(z_t, 1L)
       } else {
         p_list <- lapply(idx, \(c) torch_tensor(full_x(z_mat[c, ]), dtype = dt64())$clone())
       }
 
       if (q_psi == 0L) {
         res_b <- lumos_unit_marginal_batch(um_fns[idx], "fgp", p_list, threads = threads)
-        for (k in seq_along(idx)) {
+        fg <- take_fg(res_b, 2L)
+        for (k in which(fg$ok)) {
           c <- idx[k]
-          rk <- res_b[[k]]
-          if (is.null(rk) || length(rk) < 2L) next
-          fv <- num_t(rk[[1L]])
-          gv <- num_t(rk[[2L]])
-          if (!is.finite(fv) || any(!is.finite(gv[i_free]))) next
+          fv <- fg$f[k]
+          gv <- fg$g[k, i_free]
+          if (!is.finite(fv) || any(!is.finite(gv))) next
           lp[c] <- -fv
-          gr[c, ] <- -gv[i_free]
+          gr[c, ] <- -gv
         }
         return(list(lp = lp, grad = gr))
       }
@@ -179,16 +188,15 @@ lumos_draws <- function(fit, sampler = c("chees_hmc", "mala"), n_chains = 16L, n
       # ψ 層：每條鏈在 C++ 獨立完成阻尼 Newton + 回溯線搜尋 + outer + cross（零解包、無 R 鎖步等待）
       s_list <- s_cache[idx]
       res_b <- lumos_unit_marginal_batch(um_fns[idx], "laplace_psi", p_list, s_list, threads = threads)
-      for (k in seq_along(idx)) {
+      fg <- take_fg(res_b, 3L)
+      for (k in which(fg$ok)) {
         c <- idx[k]
-        rk <- res_b[[k]]
-        if (is.null(rk) || length(rk) < 3L) next
-        fv <- num_t(rk[[1L]])
-        gv <- num_t(rk[[2L]])
-        if (!is.finite(fv) || any(!is.finite(gv[i_free]))) next
+        fv <- fg$f[k]
+        gv <- fg$g[k, i_free]
+        if (!is.finite(fv) || any(!is.finite(gv))) next
         lp[c] <- -fv
-        gr[c, ] <- -gv[i_free]
-        s_cache[[c]] <- rk[[3L]]$detach()
+        gr[c, ] <- -gv
+        s_cache[[c]] <- res_b[[k]][[3L]]$detach()
       }
       list(lp = lp, grad = gr)
     }
@@ -258,7 +266,7 @@ lumos_draws <- function(fit, sampler = c("chees_hmc", "mala"), n_chains = 16L, n
       at <- 0L
       for (nm in th) {
         k <- cur[[nm]]$numel()
-        cur[[nm]] <- xv$narrow(1L, at + 1L, k)$reshape(cur[[nm]]$shape)
+        cur[[nm]] <- xv[(at + 1L):(at + k)]$reshape(cur[[nm]]$shape)  # a slice: vmap has no batching rule for narrow(Tensor start)
         at <- at + k
       }
       torch_cat(lapply(unname(nat_fn(cur)), \(t) t$reshape(-1L)))

@@ -63,20 +63,7 @@ um_nodes_at <- function(nodes, r = NULL) {
 # per_unit = n（只給 iwae）：每個單位各自的節點，z [n, M, K, d]、logw [n, M, K]。共用節點時抽樣誤差不會隨單位數平均掉（實驗記錄 TE276）
 # kind："rnorm" 或 "halton"（Halton 序列，每個單位各自隨機平移並打亂順序）
 um_nodes_n <- function(nodes) if (isTRUE(nodes$lazy)) nodes$shift$shape[1L] else nodes$z$shape[1L]
-um_halton <- function(q, d) {
-  primes <- c(2, 3, 5, 7, 11, 13, 17, 19, 23, 29)[seq_len(d)]
-  vapply(primes, \(b) {
-    i <- seq_len(q)
-    f <- 1
-    r <- numeric(q)
-    while (any(i > 0)) {
-      f <- f / b
-      r <- r + f * (i %% b)
-      i <- i %/% b
-    }
-    r
-  }, numeric(q))
-}
+um_halton <- function(q, d) lumos_halton(q, d)
 um_with_seed <- function(seed, expr) {
   old <- if (exists(".Random.seed", envir = globalenv())) get(".Random.seed", envir = globalenv())
   on.exit(if (is.null(old)) rm(".Random.seed", envir = globalenv()) else assign(".Random.seed", old, envir = globalenv()))

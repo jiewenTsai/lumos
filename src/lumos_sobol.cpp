@@ -6,6 +6,7 @@
 #include <R.h>
 #include <Rinternals.h>
 #include <cstdint>
+#include <vector>
 
 namespace {
 
@@ -142,6 +143,42 @@ extern "C" SEXP lumos_sobol_(SEXP n_, SEXP d_, SEXP scramble_, SEXP seed_) {
       int c = 0;  // Gray code order: the lowest zero bit of i
       while ((i >> c) & 1) ++c;
       x ^= v[c];
+    }
+  }
+  UNPROTECT(1);
+  return ans;
+}
+
+// Halton points 1..n in d dimensions: radical inverse of i in the first d primes (no limit on d).
+// The arithmetic is the same as lumos's former R version, so the points are identical.
+extern "C" SEXP lumos_halton_(SEXP n_, SEXP d_) {
+  const int n = Rf_asInteger(n_), d = Rf_asInteger(d_);
+  if (n == NA_INTEGER || n < 1) Rf_error("lumos_halton: n must be a positive integer");
+  if (d == NA_INTEGER || d < 1) Rf_error("lumos_halton: d must be a positive integer");
+  std::vector<int> primes;
+  for (int c = 2; (int)primes.size() < d; ++c) {
+    bool p = true;
+    for (int q : primes) {
+      if (q * q > c) break;
+      if (c % q == 0) { p = false; break; }
+    }
+    if (p) primes.push_back(c);
+  }
+  SEXP ans = PROTECT(Rf_allocMatrix(REALSXP, n, d));
+  double* out = REAL(ans);
+  for (int j = 0; j < d; ++j) {
+    const double b = primes[j];
+    const int bi = primes[j];
+    double* col = out + (R_xlen_t)j * n;
+    for (int i = 1; i <= n; ++i) {
+      double f = 1.0, r = 0.0;
+      int k = i;
+      while (k > 0) {
+        f = f / b;
+        r = r + f * (double)(k % bi);
+        k /= bi;
+      }
+      col[i - 1] = r;
     }
   }
   UNPROTECT(1);

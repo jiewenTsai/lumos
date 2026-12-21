@@ -158,12 +158,12 @@ mcmc_diagnostics <- function(draws, par_names = NULL) {
         max_lag <- N - 1L
         # Average autocovariance across M split chains
         sp_c <- sweep(sp, 2L, chain_means, "-")
-        rho <- numeric(max_lag)
-        for (lag in seq_len(max_lag)) {
-          acov <- mean(colSums(sp_c[seq_len(N - lag), , drop = FALSE] *
-                               sp_c[(lag + 1L):N, , drop = FALSE]) / N)
-          rho[lag] <- 1 - (W - acov) / var_hat
-        }
+        # 各延遲的自我共變數用 FFT 一次算完：補零到 2N 以上，沒有繞回，和逐延遲加總相同（O(N log N)，不是 O(N^2)）
+        Np <- stats::nextn(2L * N)
+        acov <- rowMeans(apply(sp_c, 2L, function(x) {
+          Re(stats::fft(Mod(stats::fft(c(x, numeric(Np - N))))^2, inverse = TRUE))[seq_len(N)] / Np
+        })) / N
+        rho <- 1 - (W - acov[-1L]) / var_hat
         # Even-odd pairs: P_0 = 1 + rho[1], P_m = rho[2m] + rho[2m+1] (guaranteed >= 0 for reversible chains)
         p_prev <- if (max_lag >= 1L && is.finite(rho[1L])) 1 + rho[1L] else 1
         pair_sum <- p_prev

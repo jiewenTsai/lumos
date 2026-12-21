@@ -37,6 +37,11 @@ void* core_um_new_data(void* extra, const std::vector<void*>& tapes, const std::
                        int64_t chunk, void* z, void* logw, void* wm, void* shift, double shift_scale);
 void core_um_free(void* h);
 void* core_um_clone(void* h);
+void core_pool_shutdown();
+void* core_index_select(void* x, int64_t dim, void* idx);
+void* core_gather(void* x, int64_t dim, void* idx);
+void* core_betainc(void* a, void* b, void* x);
+void* core_gammainc(void* a, void* x, bool upper);
 std::vector<void*> core_um_learned(void* h, void* p, void* m, void* s, int with_grad, int threads);
 std::vector<void*> core_um_eval(void* h, int mode, void* p, void* psi, void* m, int threads);
 std::vector<std::vector<void*>> core_um_eval_batch(const std::vector<void*>& hs, int mode,
@@ -100,6 +105,29 @@ SEXP lumos_depth() {
   int n = 0;
   LUMOS_BEGIN n = core_depth(); LUMOS_END
   return Rf_ScalarInteger(n);
+}
+// index counted from 1, never read in R (lumos_special.cpp); dim counted from 0 here
+SEXP lumos_index_select(SEXP x, SEXP dim, SEXP idx) {
+  void* r = nullptr;
+  LUMOS_BEGIN std::vector<XPtrTorchTensor> k;
+  r = core_index_select(raw(x, k), (int64_t)Rf_asInteger(dim), raw(idx, k)); LUMOS_END
+  return XPtrTorchTensor(r);
+}
+SEXP lumos_gather(SEXP x, SEXP dim, SEXP idx) {
+  void* r = nullptr;
+  LUMOS_BEGIN std::vector<XPtrTorchTensor> k;
+  r = core_gather(raw(x, k), (int64_t)Rf_asInteger(dim), raw(idx, k)); LUMOS_END
+  return XPtrTorchTensor(r);
+}
+SEXP lumos_betainc(SEXP a, SEXP b, SEXP x) {
+  void* r = nullptr;
+  LUMOS_BEGIN std::vector<XPtrTorchTensor> k; r = core_betainc(raw(a, k), raw(b, k), raw(x, k)); LUMOS_END
+  return XPtrTorchTensor(r);
+}
+SEXP lumos_gammainc(SEXP a, SEXP x, SEXP upper) {
+  void* r = nullptr;
+  LUMOS_BEGIN std::vector<XPtrTorchTensor> k; r = core_gammainc(raw(a, k), raw(x, k), Rf_asLogical(upper) == 1); LUMOS_END
+  return XPtrTorchTensor(r);
 }
 SEXP lumos_wrap(SEXP x, SEXP level) {
   void* r = nullptr;
@@ -254,6 +282,7 @@ SEXP lumos_torch_build() {
 }
 
 SEXP lumos_sobol_(SEXP, SEXP, SEXP, SEXP);       // lumos_sobol.cpp (plain C++, both builds)
+SEXP lumos_halton_(SEXP, SEXP);
 
 static void um_fin(SEXP x) {
   if (void* h = R_ExternalPtrAddr(x)) core_um_free(h);
@@ -424,10 +453,18 @@ static const R_CallMethodDef call_methods[] = {
     {"lumos_tape_info", (DL_FUNC)&lumos_tape_info, 1},
     {"lumos_tape_is_dyn", (DL_FUNC)&lumos_tape_is_dyn, 1},
     {"lumos_sobol_", (DL_FUNC)&lumos_sobol_, 4},
+    {"lumos_halton_", (DL_FUNC)&lumos_halton_, 2},
+    {"lumos_index_select", (DL_FUNC)&lumos_index_select, 3},
+    {"lumos_gather", (DL_FUNC)&lumos_gather, 3},
+    {"lumos_betainc", (DL_FUNC)&lumos_betainc, 3},
+    {"lumos_gammainc", (DL_FUNC)&lumos_gammainc, 3},
     {NULL, NULL, 0}};
 
 void R_init_lumos(DllInfo* dll) {
   R_registerRoutines(dll, NULL, call_methods, NULL, NULL);
   R_useDynamicSymbols(dll, FALSE);
 }
+
+// join the worker threads before the library is unloaded, so that none runs code that is gone
+void R_unload_lumos(DllInfo*) { core_pool_shutdown(); }
 }

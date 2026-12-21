@@ -1,3 +1,21 @@
+# lumos 0.8.0
+
+* New functions for what libtorch lacks, all with gradients and recorded by `lumos_tape()`: `t_betainc()` (regularized
+  incomplete beta, which libtorch does not have), `t_stdtr()` (Student t distribution function), and `t_gammainc()` /
+  `t_gammaincc()` now also have the gradient in the shape `a` (libtorch's has none) and agree with `pgamma()` to
+  about 1e-12 instead of 2e-9 (relative; they no longer call libtorch's). They are registered as libtorch
+  operators (`lumos::betainc`, `lumos::gammainc`). Values match `pbeta()`, `pt()` and `pgamma()` to about 1e-12, the
+  gradients match finite differences to 1e-7; a second derivative in a shape parameter stops with an error.
+* New `lumos_index_select()` and `lumos_gather()`: indexing counted from 1 whose index values never go back to R, so a
+  tape can take the index as an input. jaba.torch uses it for designs where units read different items, which were
+  3 to 12 times slower with a one-hot product.
+* New `lumos_halton()` in C++: any dimension (the R version stopped at 10) and 60 to 90 times faster, same points.
+* The effective sample size in `lumos_draws()` summaries computes all autocovariances by FFT (exact, zero-padded):
+  25 s to 0.9 s for 16 chains of 4000 draws and 100 parameters, same ESS to 1e-10.
+* The unit-marginal engine keeps one pool of worker threads instead of starting threads on every call, and the
+  batched samplers turn each step's results into R numbers in two calls: `lumos_draws()` takes 2 to 3 times less
+  time on small models (2PL 27.9 s to 10.7 s), with the same draws.
+
 # lumos 0.7.2
 
 * Two outer samplers are kept: `lumos_chees_hmc()` (the default of `lumos_draws()`) and `lumos_batched_mala()`.

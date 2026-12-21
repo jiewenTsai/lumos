@@ -34,6 +34,11 @@ SEXP lumos_tape_info(SEXP) { return lumos_unavailable(); }
 SEXP lumos_tape_is_dyn(SEXP) { return lumos_unavailable(); }
 
 SEXP lumos_sobol_(SEXP, SEXP, SEXP, SEXP);       // lumos_sobol.cpp (plain C++, both builds)
+SEXP lumos_halton_(SEXP, SEXP);
+SEXP lumos_index_select(SEXP, SEXP, SEXP) { return lumos_unavailable(); }
+SEXP lumos_gather(SEXP, SEXP, SEXP) { return lumos_unavailable(); }
+SEXP lumos_betainc(SEXP, SEXP, SEXP) { return lumos_unavailable(); }
+SEXP lumos_gammainc(SEXP, SEXP, SEXP) { return lumos_unavailable(); }
 
 SEXP lumos_um_new(SEXP, SEXP, SEXP, SEXP, SEXP) { return lumos_unavailable(); }
 SEXP lumos_um_eval(SEXP, SEXP, SEXP, SEXP, SEXP, SEXP) { return lumos_unavailable(); }
@@ -70,6 +75,11 @@ static const R_CallMethodDef call_methods[] = {
     {"lumos_tape_info", (DL_FUNC)&lumos_tape_info, 1},
     {"lumos_tape_is_dyn", (DL_FUNC)&lumos_tape_is_dyn, 1},
     {"lumos_sobol_", (DL_FUNC)&lumos_sobol_, 4},
+    {"lumos_halton_", (DL_FUNC)&lumos_halton_, 2},
+    {"lumos_index_select", (DL_FUNC)&lumos_index_select, 3},
+    {"lumos_gather", (DL_FUNC)&lumos_gather, 3},
+    {"lumos_betainc", (DL_FUNC)&lumos_betainc, 3},
+    {"lumos_gammainc", (DL_FUNC)&lumos_gammainc, 3},
     {NULL, NULL, 0}};
 
 void R_init_lumos(DllInfo* dll) {

@@ -18,8 +18,14 @@
 #include <ATen/Parallel.h>
 #include <torch/torch.h>
 
+#include <unistd.h>
+
 #include <algorithm>
 #include <atomic>
+#include <condition_variable>
+#include <exception>
+#include <functional>
+#include <thread>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -140,30 +146,160 @@ Vec in3(const Comp& c, const Tensor& p, const Tensor& psi, const Tensor& u) {
   return v;
 }
 
-// Runs `work` on n threads with libtorch intra-op threads set to 1 meanwhile. The guard joins every started thread and
-// restores the thread count on every exit path: when making a thread throws (std::system_error), the threads already
-// started are joined before the exception leaves, so no joinable std::thread is ever destroyed (std::terminate).
-struct ThreadPoolGuard {
-  int prev;
-  std::vector<std::thread> pool;
-  ThreadPoolGuard() : prev(at::get_num_threads()) { at::set_num_threads(1); }
-  ~ThreadPoolGuard() {
-    for (auto& t : pool)
-      if (t.joinable()) t.join();
-    at::set_num_threads(prev);
+// Runs `work` on n threads (the calling thread is one of them) with libtorch intra-op threads set to 1 meanwhile.
+//
+// The other n - 1 threads come from a pool that lives as long as the library and sleeps on a condition variable
+// between jobs. Making threads anew for every call cost about as much as the call itself when a sampler calls here
+// every few milliseconds (TE343, TE344). A call made while the pool is busy (a nested call), or in a process forked
+// after the pool was made, runs on fresh threads as before. `work` must not throw: the callers
+// catch inside it; anything that escapes is rethrown here after every thread has finished.
+struct Pool {
+  std::mutex mu;
+  std::condition_variable cv_job, cv_done;
+  std::vector<std::thread> workers;
+  std::function<void()>* job = nullptr;
+  std::atomic<uint64_t> gen{0};
+  int want = 0;                 // workers that take part in the current job
+  std::atomic<int> left{0};     // workers of the current job not yet done
+  std::exception_ptr err;
+  bool stop = false;
+  std::atomic<bool> busy{false};
+  pid_t pid = 0;
+
+  void loop(int id) {
+    uint64_t seen = 0;
+    for (;;) {
+      {
+        std::unique_lock<std::mutex> lk(mu);
+        cv_job.wait(lk, [&] { return stop || gen.load(std::memory_order_acquire) != seen; });
+      }
+      std::function<void()>* f;
+      int w;
+      {
+        std::lock_guard<std::mutex> lk(mu);
+        if (stop) return;
+        seen = gen.load(std::memory_order_acquire);
+        f = job;
+        w = want;
+      }
+      if (id < w) {
+        try {
+          (*f)();
+        } catch (...) {
+          std::lock_guard<std::mutex> lk(mu);
+          if (!err) err = std::current_exception();
+        }
+        if (left.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+          std::lock_guard<std::mutex> lk(mu);
+          cv_done.notify_one();
+        }
+      }
+    }
   }
-  ThreadPoolGuard(const ThreadPoolGuard&) = delete;
-  ThreadPoolGuard& operator=(const ThreadPoolGuard&) = delete;
+  void grow(int n) {  // n workers at least
+    while ((int)workers.size() < n) {
+      int id = (int)workers.size();
+      workers.emplace_back([this, id] { loop(id); });
+    }
+  }
+  void shutdown() {
+    {
+      std::lock_guard<std::mutex> lk(mu);
+      stop = true;
+    }
+    cv_job.notify_all();
+    for (auto& t : workers)
+      if (t.joinable()) t.join();
+    workers.clear();
+  }
 };
+Pool* g_pool = nullptr;
+std::mutex g_pool_mu;
+
+Pool* pool_get() {
+  std::lock_guard<std::mutex> lk(g_pool_mu);
+  if (g_pool && g_pool->pid != getpid()) g_pool = nullptr;  // forked child: the workers are not here; leave the copy
+  if (!g_pool) {
+    g_pool = new Pool();
+    g_pool->pid = getpid();
+  }
+  return g_pool;
+}
+
+struct ThreadCountGuard {
+  int prev;
+  ThreadCountGuard() : prev(at::get_num_threads()) { at::set_num_threads(1); }
+  ~ThreadCountGuard() { at::set_num_threads(prev); }
+};
+
+// fresh threads per call (nested calls)
+template <class F>
+void run_threads_fresh(int n, F& work) {
+  std::vector<std::thread> pool;
+  std::exception_ptr err;
+  std::mutex mu;
+  auto safe = [&] {
+    try {
+      work();
+    } catch (...) {
+      std::lock_guard<std::mutex> lk(mu);
+      if (!err) err = std::current_exception();
+    }
+  };
+  {
+    ThreadCountGuard g;
+    pool.reserve(n);
+    try {
+      for (int t = 0; t < n; ++t) pool.emplace_back(safe);
+    } catch (...) {
+      for (auto& t : pool) t.join();
+      throw;
+    }
+    for (auto& t : pool) t.join();
+  }
+  if (err) std::rethrow_exception(err);
+}
 template <class F>
 void run_threads(int n, F& work) {
   if (n <= 1) {
     work();
     return;
   }
-  ThreadPoolGuard g;
-  g.pool.reserve(n);
-  for (int t = 0; t < n; ++t) g.pool.emplace_back(std::ref(work));
+  Pool* p = pool_get();
+  bool expected = false;
+  if (!p->busy.compare_exchange_strong(expected, true)) {
+    run_threads_fresh(n, work);
+    return;
+  }
+  struct Release {
+    Pool* p;
+    ~Release() { p->busy.store(false); }
+  } rel{p};
+  std::function<void()> f = [&work] { work(); };
+  ThreadCountGuard g;
+  {
+    std::lock_guard<std::mutex> lk(p->mu);
+    p->grow(n - 1);
+    p->job = &f;
+    p->want = n - 1;
+    p->err = nullptr;
+    p->left.store(n - 1, std::memory_order_release);
+    p->gen.fetch_add(1, std::memory_order_acq_rel);
+  }
+  p->cv_job.notify_all();
+  std::exception_ptr mine;
+  try {
+    work();
+  } catch (...) {
+    mine = std::current_exception();
+  }
+  {
+    std::unique_lock<std::mutex> lk(p->mu);
+    p->cv_done.wait(lk, [&] { return p->left.load(std::memory_order_acquire) == 0; });
+    p->job = nullptr;
+  }
+  if (mine) std::rethrow_exception(mine);
+  if (p->err) std::rethrow_exception(p->err);
 }
 
 Vec grad(const Tensor& y, const Vec& x, bool graph, bool retain) {
@@ -749,9 +885,9 @@ void* core_um_clone(void* h) {
 // Learned embeddings: each unit's centre m [N, d] and scale s [N, d, d] (lower triangle, log scale on the diagonal) are
 // parameters, nothing is solved. f = extra(p) - sum_i { sum_m wm logsumexp_k [ log p(y_i, m_i + A_i z) + log w ] + log|A_i| }.
 // Returns f, and with grad: df/dp, df/dm, df/ds. For marginals made by core_um_new_data only.
-std::vector<void*> core_um_learned(void* h, void* p_, void* m_, void* s_, int with_grad, int threads) {
-  auto* mg = static_cast<Marginal*>(h);
-  Tensor p0 = from_raw::Tensor(p_).detach(), m0 = from_raw::Tensor(m_).detach(), s0 = from_raw::Tensor(s_).detach();
+// {f} or {f, df/dp, df/dm, df/ds} as tensors (core_um_learned() hands them to R)
+Vec um_learned(Marginal* mg, const Tensor& p_in, const Tensor& m_in, const Tensor& s_in, int with_grad, int threads) {
+  Tensor p0 = p_in.detach(), m0 = m_in.detach(), s0 = s_in.detach();
   Tensor none = at::zeros({0}, p0.options());
   int off = mg->extra ? 1 : 0, n = (int)mg->chunks.size() + off;
   std::vector<Vec> res(n);
@@ -807,7 +943,7 @@ std::vector<void*> core_um_learned(void* h, void* p_, void* m_, void* s_, int wi
   at::NoGradGuard ng;
   Tensor f = res[0][0];
   for (int i = 1; i < n; ++i) f = f + res[i][0];
-  std::vector<void*> out{make_raw::Tensor(f)};
+  Vec out{f};
   if (with_grad) {
     Tensor gp = res[0][1];
     Vec gm, gs;
@@ -816,10 +952,17 @@ std::vector<void*> core_um_learned(void* h, void* p_, void* m_, void* s_, int wi
       gm.push_back(res[i][2]);
       gs.push_back(res[i][3]);
     }
-    out.push_back(make_raw::Tensor(gp));
-    out.push_back(make_raw::Tensor(at::cat(gm, 0)));
-    out.push_back(make_raw::Tensor(at::cat(gs, 0)));
+    out.push_back(gp);
+    out.push_back(at::cat(gm, 0));
+    out.push_back(at::cat(gs, 0));
   }
+  return out;
+}
+
+std::vector<void*> core_um_learned(void* h, void* p_, void* m_, void* s_, int with_grad, int threads) {
+  Vec r = um_learned(static_cast<Marginal*>(h), from_raw::Tensor(p_), from_raw::Tensor(m_), from_raw::Tensor(s_), with_grad, threads);
+  std::vector<void*> out;
+  for (auto& t : r) out.push_back(make_raw::Tensor(t));
   return out;
 }
 
@@ -1137,4 +1280,13 @@ std::vector<std::vector<void*>> core_um_eval_batch(const std::vector<void*>& hs,
   };
   run_threads(n_thr, work);
   return out;
+}
+
+void core_pool_shutdown() {
+  std::lock_guard<std::mutex> lk(g_pool_mu);
+  if (g_pool && g_pool->pid == getpid()) {
+    g_pool->shutdown();
+    delete g_pool;
+  }
+  g_pool = nullptr;
 }

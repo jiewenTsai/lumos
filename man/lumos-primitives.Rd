@@ -7,8 +7,6 @@
 \alias{t_eigvalsh}
 \alias{t_entr}
 \alias{t_erfcx}
-\alias{t_gammainc}
-\alias{t_gammaincc}
 \alias{t_ldl_factor}
 \alias{t_ldl_solve}
 \alias{t_log_ndtr}
