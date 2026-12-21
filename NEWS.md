@@ -1,3 +1,14 @@
+# lumos 0.7.2
+
+* Two outer samplers are kept: `lumos_chees_hmc()` (the default of `lumos_draws()`) and `lumos_batched_mala()`.
+  `lumos_ghmc()` from 0.7.1 (with its `"meads"` adaptation and `persistent` option) is removed, and
+  `lumos_draws(sampler = "ghmc")` / `"meads"` stop with a message. On four benchmark models (categorical DSEM,
+  three-level categorical DSEM, 2PL, a three-layer flagship model; 3-5 seeds each) ChEES-HMC had the smallest
+  seconds per 400 effective draws on every model and the smallest spread across seeds on the two large ones. GHMC
+  was faster than MALA at the median but less stable on the hardest model (worst seed 1435 s vs 1100 s, largest
+  R-hat 1.18 vs 1.12, mean error 0.21 vs 0.09 posterior SD) and on a target with a hard wall; MEADS was 2-4 times
+  slower than ChEES-HMC. Memory was the same for all four.
+
 # lumos 0.7.1
 
 * New sampler `lumos_ghmc()`: generalized HMC (Horowitz 1991), one leapfrog step per iteration with a partial momentum

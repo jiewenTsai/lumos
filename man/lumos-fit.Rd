@@ -54,7 +54,7 @@ lumos_set_hparams(spec, ...)
 lumos_fit(spec, data, chunk = 1000L, maxit = 500L, callbacks = list(),
   se = FALSE, units = FALSE, threads = NULL, fixed = NULL)
 
-lumos_draws(fit, sampler = c("chees_hmc", "mala", "ghmc", "meads"), n_chains = 16L, n_warmup = 100L,
+lumos_draws(fit, sampler = c("chees_hmc", "mala"), n_chains = 16L, n_warmup = 100L,
   n_samples = 100L, step_size = 0.25, target_accept = NULL, precond = NULL,
   init_sd = 0.2, seed = 1L, threads = NULL, natural = TRUE, units = FALSE,
   unit_draws = 100L, trace = FALSE, ...)
@@ -134,7 +134,7 @@ lumos_callback_mode_check(spread = 2, mass = 1e-3, chunk = 1000L)
 \item{grid}{Optional numeric vector of grid values.}
 \item{n_points}{Number of profile grid points when \code{grid} is \code{NULL}.}
 \item{span}{Half-width in unconstrained SEs when \code{grid} is \code{NULL}.}
-\item{sampler}{Outer MCMC sampler: \code{"chees_hmc"} (default), \code{"mala"}, \code{"ghmc"} or \code{"meads"} (see \code{lumos_ghmc()}).}
+\item{sampler}{Outer MCMC sampler: \code{"chees_hmc"} (default; \code{\link{lumos_chees_hmc}()}) or \code{"mala"} (\code{\link{lumos_batched_mala}()}). \code{"ghmc"} and \code{"meads"} (lumos 0.7.1) were removed in 0.7.2.}
 \item{n_chains}{Number of parallel chains.}
 \item{n_warmup}{Number of warmup iterations.}
 \item{n_samples}{Number of post-warmup draws per chain.}

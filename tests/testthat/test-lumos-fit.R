@@ -77,6 +77,7 @@ test_that("the C++ engine agrees with the R engine, and draws, profile and weak 
   expect_s3_class(dr, "lumos_draws")
   expect_identical(dr$natural$summary$par, c("mu", "s"))
   expect_lt(abs(dr$summary$mean[1] - lumos_pack(fc$par)[1]), 4 * fc$se[1])
+  expect_error(lumos_draws(fc, sampler = "ghmc"), "removed in lumos 0.7.2")
 })
 
 test_that("C++ unit_post and unit_sir give the R path's unit posteriors and draws", {
