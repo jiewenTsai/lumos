@@ -1,3 +1,16 @@
+# lumos 0.8.2
+
+- `lumos_fit()` results keep the outer optimizer's `counts` (function and gradient evaluations), which were computed
+  but dropped.
+- `lumos_fit(optimizer = "nlminb")` runs the main outer fit with `stats::nlminb()` (PORT) instead of `optim()`
+  L-BFGS-B (still the default). Both honour the module's bounds. In our timings nlminb needed fewer evaluations on
+  DSEM and the longitudinal CCREM (19 to 33 percent faster) and more on 2PL, GRM and MNLFA; the optimum was the same.
+- Learned embeddings (`embedding = "learned"`, ELBO): the outer parameters get the typical scale `1 / sqrt(N)` in the
+  optimizer (`parscale`), the embeddings scale 1. Their gradients and curvatures grow with the number of units, the
+  embeddings' do not, and without the scaling L-BFGS-B stopped at a wrong point for N = 20000 (one item slope at 0,
+  reported as converged) in 2PL and GRM. Where the old run converged the optimum is the same with 2 to 4 times fewer
+  evaluations.
+
 # lumos 0.8.1
 
 - The row by row Hessian in `psi` (modes `"fgh"` and `"outer"`) now also takes tensors that are a nonlinear elementwise

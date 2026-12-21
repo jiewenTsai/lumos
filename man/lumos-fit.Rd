@@ -52,7 +52,8 @@ lumos_setup(module, embedding = c("solved", "learned"),
 lumos_set_hparams(spec, ...)
 
 lumos_fit(spec, data, chunk = 1000L, maxit = 500L, callbacks = list(),
-  se = FALSE, units = FALSE, threads = NULL, fixed = NULL)
+  se = FALSE, units = FALSE, threads = NULL, fixed = NULL,
+  optimizer = c("lbfgsb", "nlminb"))
 
 lumos_draws(fit, sampler = c("chees_hmc", "mala"), n_chains = 16L, n_warmup = 100L,
   n_samples = 100L, step_size = 0.25, target_accept = NULL, precond = NULL,
@@ -120,6 +121,7 @@ lumos_callback_mode_check(spread = 2, mass = 1e-3, chunk = 1000L)
 \item{spec}{Model specification returned by \code{lumos_setup()}.}
 \item{chunk}{Maximum number of units per chunk.}
 \item{maxit}{Maximum optimizer iterations.}
+\item{optimizer}{Outer optimizer of \code{lumos_fit()}: \code{"lbfgsb"} (default, \code{optim()} L-BFGS-B) or \code{"nlminb"} (PORT). Both honour the module's bounds. nlminb needed fewer evaluations on the larger models we timed (DSEM, longitudinal CCREM) and more on small ones; the end points agreed. The result keeps the optimizer's \code{counts}.}
 \item{callbacks}{List of callback objects from \code{lumos_callback()}.}
 \item{se}{Logical: compute standard errors.}
 \item{units}{Logical: compute unit-level posterior summaries / SIR draws.}

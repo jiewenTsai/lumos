@@ -502,7 +502,21 @@ lumos_unpack <- function(x, like) {
   out
 }
 # on_eval(f, n_eval)：每次求值之後呼叫，給流程層的 callback 用；支援參數下界 lower 與上界 upper
-um_optim <- function(eng, par, emb = NULL, maxit = 500L, on_eval = NULL, lower = -Inf, upper = Inf) {
+# 外層最佳化器：optim 的 L-BFGS-B（預設）或 nlminb（PORT）。兩者都收界。回傳 optim 的欄位格式
+# E06（2026-12-21）：nlminb 在 DSEM、旗艦型 c 快 19 到 33%，簡單模式慢約 1.8 倍，終點目標值相同
+# parscale：參數的典型尺度（optim 的意義），NULL 是全部 1
+um_run_optim <- function(x0, fn, gr, lo, hi, maxit, optimizer = "lbfgsb", parscale = NULL) {
+  optimizer <- match.arg(optimizer, c("lbfgsb", "nlminb"))
+  ps <- parscale %||% rep(1, length(x0))
+  if (optimizer == "lbfgsb") {
+    return(optim(x0, fn, gr, method = "L-BFGS-B", lower = lo, upper = hi, control = list(maxit = maxit, factr = 1e5, parscale = ps)))
+  }
+  o <- stats::nlminb(x0, fn, gr, scale = 1 / ps, lower = lo, upper = hi, control = list(iter.max = maxit, eval.max = 2L * maxit))
+  list(par = o$par, value = o$objective, convergence = o$convergence, message = o$message,
+    counts = c("function" = o$evaluations[[1L]], gradient = o$evaluations[[2L]]))
+}
+
+um_optim <- function(eng, par, emb = NULL, maxit = 500L, on_eval = NULL, lower = -Inf, upper = Inf, optimizer = "lbfgsb") {
   like <- c(par, if (eng$embed == "learned") emb)
   k <- length(par)
   last <- new.env()
@@ -534,7 +548,15 @@ um_optim <- function(eng, par, emb = NULL, maxit = 500L, on_eval = NULL, lower =
   lo <- c(lo_p, rep(-Inf, ne))
   hi <- c(hi_p, rep(Inf, ne))
   x0 <- pmin(pmax(x0, lo), hi)
-  o <- optim(x0, \(x) both(x)$f, \(x) both(x)$g, method = "L-BFGS-B", lower = lo, upper = hi, control = list(maxit = maxit, factr = 1e5))
+  # 學的 embedding：外層參數的梯度與曲率約和單位數 N 成正比，每個單位的 embedding 是 O(1)。不調尺度時
+  # L-BFGS-B 在大 N 會停在錯的點（E10：N = 20000 一題的 a 壓到 0、回報收斂）。外層參數的尺度設成 1 / sqrt(N)
+  # （曲率的 -1/2 次方，對角前置條件），embedding 維持 1（E28）
+  ps <- NULL
+  if (eng$embed == "learned" && ne > 0L) {
+    n_u <- tryCatch(as.integer(emb[[1L]]$size(1L)), error = \(e) NA_integer_)
+    if (!is.na(n_u) && n_u > 1L) ps <- c(rep(1 / sqrt(n_u), np), rep(1, ne))
+  }
+  o <- um_run_optim(x0, \(x) both(x)$f, \(x) both(x)$g, lo, hi, maxit, optimizer, ps)
   if (identical(both(o$par)$f, um_penalty)) {
     stop("lumos: the outer optimizer ended at a point where the objective cannot be evaluated", call. = FALSE)
   }
@@ -961,7 +983,7 @@ lumos_um_engine <- function(lj, data, d, nodes, par, psi = character(), chunk = 
 }
 
 # optim 走非 ψ 的參數，給 C++ 引擎用（有沒有 ψ 都可以）；支援下界 lower、上界 upper 與 free 遮罩（FALSE 固定在 par 的值）
-um_optim_cpp <- function(eng, par, maxit = 500L, on_eval = NULL, lower = -Inf, upper = Inf, free = NULL) {
+um_optim_cpp <- function(eng, par, maxit = 500L, on_eval = NULL, lower = -Inf, upper = Inf, free = NULL, optimizer = "lbfgsb") {
   x0 <- lumos_pack(par[eng$th])
   P <- length(x0)
   if (is.null(free)) free <- rep(TRUE, P)
@@ -997,8 +1019,7 @@ um_optim_cpp <- function(eng, par, maxit = 500L, on_eval = NULL, lower = -Inf, u
   }
   # 確保自由參數起點落在 [lo, hi] 內
   x0_f <- pmin(pmax(x0[idx_f], lo[idx_f]), hi[idx_f])
-  o <- optim(x0_f, \(z) both(full(z))$f, \(z) both(full(z))$g[idx_f], method = "L-BFGS-B",
-    lower = lo[idx_f], upper = hi[idx_f], control = list(maxit = maxit, factr = 1e5))
+  o <- um_run_optim(x0_f, \(z) both(full(z))$f, \(z) both(full(z))$g[idx_f], lo[idx_f], hi[idx_f], maxit, optimizer)
   r_end <- both(full(o$par))
   if (identical(r_end$f, um_penalty)) stop("lumos: the outer optimizer ended at a point where the objective cannot be evaluated", call. = FALSE)
   list(par = st$par, value = o$value, convergence = o$convergence, counts = o$counts, H = st$r$H, emb = NULL)

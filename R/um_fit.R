@@ -194,7 +194,10 @@ um_cores <- function() {
 # fixed：具名 list，每個元素是和該參數等長的數值向量（未受限尺度），NA 是自由、其他值是固定在那個值。
 #   例：fixed = list(a = c(NA, 0.5, NA)) 把 a 的第 2 個元素固定在 0.5。只給解的 embedding 與 objective = "mml"；ψ 參數不能固定
 #   固定的元素標準誤是 0，vcov 維持原本尺寸，Hessian 只含自由元素
-lumos_fit <- function(spec, data, chunk = 1000L, maxit = 500L, callbacks = list(), se = FALSE, units = FALSE, threads = NULL, fixed = NULL) {
+# optimizer：外層最佳化器，"lbfgsb"（optim 的 L-BFGS-B，預設）或 "nlminb"（PORT）。只換主擬合，起點與 IWVI 後的修正照舊
+lumos_fit <- function(spec, data, chunk = 1000L, maxit = 500L, callbacks = list(), se = FALSE, units = FALSE, threads = NULL, fixed = NULL,
+                      optimizer = c("lbfgsb", "nlminb")) {
+  optimizer <- match.arg(optimizer)
   threads <- as.integer(threads %||% um_cores())
   if (um_is_fun_model(spec$module)) {
     m <- NULL
@@ -371,7 +374,7 @@ lumos_fit <- function(spec, data, chunk = 1000L, maxit = 500L, callbacks = list(
   }
   if (spec$embedding == "solved") {
     eng <- make()
-    fit <- um_optim_cpp(eng, par, maxit = maxit, on_eval = on_eval("main"), lower = lo_th, upper = hi_th, free = free)
+    fit <- um_optim_cpp(eng, par, maxit = maxit, on_eval = on_eval("main"), lower = lo_th, upper = hi_th, free = free, optimizer = optimizer)
     # halton 而且使用者沒有給 K：自動加節點。在估計值上把 K 加倍，用梯度差 (g2 - g1) 估計「估計值會移動幾個 SE」（取逐參數最大值，
     # 與 3 維以下 quad_check 一致，並同步記錄聯合長度 shift_maha）。超過 k_tol 就用 2K 接著擬合，直到 k_max
     if (halton_mml && is.null(spec$K)) {
@@ -396,7 +399,7 @@ lumos_fit <- function(spec, data, chunk = 1000L, maxit = 500L, callbacks = list(
         if (!is.finite(sh_se) || sh_se <= spec$k_tol) break
         K_now <- 2L * K_now
         eng <- e2
-        fit <- um_optim_cpp(eng, fit$par, maxit = maxit, on_eval = on_eval("main"), lower = lo_th, upper = hi_th, free = free)
+        fit <- um_optim_cpp(eng, fit$par, maxit = maxit, on_eval = on_eval("main"), lower = lo_th, upper = hi_th, free = free, optimizer = optimizer)
       }
       ctx$records$nodes_auto <- list(K = K_now, path = path, reached_max = K_now >= spec$k_max)
       if (K_now >= spec$k_max && !is.null(path) && utils::tail(path$shift, 1L) > spec$k_tol) {
@@ -556,7 +559,7 @@ lumos_fit <- function(spec, data, chunk = 1000L, maxit = 500L, callbacks = list(
       backend <- "r"
       eng <- um_engine(lj, data, n, spec$d, nodes(spec$objective), embed = "learned", chunk = chunk, prior = prior)
     }
-    fit <- um_optim(eng, start_par, emb, maxit = maxit, on_eval = on_eval("main"), lower = lo_th, upper = hi_th)
+    fit <- um_optim(eng, start_par, emb, maxit = maxit, on_eval = on_eval("main"), lower = lo_th, upper = hi_th, optimizer = optimizer)
     ctx$fit <- fit
     if (fit$convergence != 0L) warning("lumos: the optimiser did not converge (code ", fit$convergence, ")", call. = FALSE)
     if (se) {
@@ -598,7 +601,7 @@ lumos_fit <- function(spec, data, chunk = 1000L, maxit = 500L, callbacks = list(
     ctx$records$fixed <- nm_el[-i_free]
     ctx$records$fixed_mask <- !free
   }
-  structure(list(module = m, spec = spec, par = fit$par, emb = fit$emb, value = fit$value, convergence = fit$convergence, backend = backend,
+  structure(list(module = m, spec = spec, par = fit$par, emb = fit$emb, value = fit$value, convergence = fit$convergence, counts = fit$counts, backend = backend,
     backend_why = why, engine = eng, records = ctx$records, vcov = ctx$vcov, hessian = H_out,
     se = if (!is.null(ctx$vcov)) stats::setNames(sqrt(diag(ctx$vcov)), nm_all[seq_len(nrow(ctx$vcov))]), units = unit_out,
     data = data, chunk = chunk, chunk_orig = chunk_orig), class = "lumos_fit")
