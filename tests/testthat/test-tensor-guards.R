@@ -35,6 +35,20 @@ test_that("tensors made inside the package own their memory and are float64", {
   expect_identical(in_ns(quote(torch_tensor(1:3)))$dtype$.type(), "Long")
 })
 
+test_that("lumos_tensor() is the same way in for code outside the package", {
+  x <- local({ set.seed(4); rnorm(40) })
+  a <- lumos_tensor(matrix(x, 40))
+  b <- lumos_tensor(array(x, c(1, 40, 1)), requires_grad = TRUE)
+  for (i in 1:3) gc()
+  z <- lapply(1:20000, \(i) matrix(0, 40))
+  expect_identical(a$dtype$.type(), "Double")
+  expect_true(b$requires_grad)
+  expect_equal(as.numeric(a$sum()), sum(x), tolerance = 1e-12)
+  expect_equal(as.numeric(b$sum()), sum(x), tolerance = 1e-12)
+  expect_identical(lumos_tensor(1:3)$dtype$.type(), "Long")
+  expect_identical(lumos_tensor(x, dtype = torch::torch_float32())$dtype$.type(), "Float")
+})
+
 test_that("no function of the package calls torch::torch_tensor() directly", {
   direct <- function(e) {
     if (is.function(e)) return(direct(body(e)) || direct(as.list(formals(e))))

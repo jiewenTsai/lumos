@@ -11,6 +11,11 @@ torch_tensor <- function(data, dtype = NULL, device = NULL, requires_grad = FALS
   t
 }
 
+# The same function for code outside the package (exported): a tensor that owns its memory, float64 for doubles.
+lumos_tensor <- function(data, dtype = NULL, device = NULL, requires_grad = FALSE) {
+  torch_tensor(data, dtype = dtype, device = device, requires_grad = requires_grad)
+}
+
 # 2. Arithmetic. With an R number on the left, torch makes a float32 tensor of it: `0.5 * t` for a 0-dim float64 t is
 #    float32, and `0.1 * t` rounds 0.1 to float32 first. An R vector on the right is rounded the same way. Here the R
 #    side takes the dtype of the tensor. Other operands go to base unchanged.

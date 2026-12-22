@@ -11,6 +11,9 @@
   copies it and makes doubles float64, and `+ - * / ^` give an R number or vector the dtype of the tensor it meets. Code
   outside the package is not changed. A test fails when a function calls `torch::torch_tensor()` directly. Both can go
   when R torch fixes the two traps (mlverse/torch pull requests 1471 and 1496).
+- New `lumos_tensor()`: the same copying, float64-by-default way to make a tensor, for code outside the package. Use it
+  instead of `torch::torch_tensor()` for anything passed to lumos: a tensor made by `torch_tensor()` from a matrix or
+  array with a single column or row (n x 1, 1 x n, n x 1 x 1) shares the memory of the R object, and lumos cannot tell.
 
 # lumos 0.8.7
 
