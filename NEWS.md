@@ -1,8 +1,11 @@
-# lumos (development version)
+# lumos 0.8.8
 
 - In R torch a number on the left of a 0-dim double tensor gives a float32 result (`0.5 * x$sum()`), and a number on the left of
   any double tensor is rounded to float32 first (`0.1 * x`). The engine, the importance-weighted optimizer and the samplers
   now write the tensor first. Fits do not change beyond rounding.
+- Draws change slightly for the same seed, because the step constants of the samplers are no longer rounded to float32
+  and a chain amplifies that: in a 2PL check with 70 iterations the largest change of a draw was 7e-4 (MALA, one chain;
+  the draws have SD 0.76) and 2e-6 (ChEES-HMC). Means agreed to 5 decimals. Estimates and scores did not change.
 - A `prior` or `log_prior()` that returns a float32 tensor is converted to double, with a warning that says how to write
   it. Before, it made the reported objective float32 (gradients were still double).
 - Tensors made from R matrices with one row or one column are copied in the remaining places (`torch_tensor()` borrows
