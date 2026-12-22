@@ -61,10 +61,20 @@ lumos_torch_build <- function() {
   tryCatch(.Call(C_lumos_torch_build), error = function(e) NA_character_)
 }
 
-.torch_build_now <- function() {
-  f <- file.path(system.file(package = "torch"), "build-version")
-  if (file.exists(f)) trimws(readLines(f, warn = FALSE)[1]) else NA_character_
+# The id of a libtorch build, read the same way as in ./configure: the first line of torch's build-version file, or,
+# when an installation of torch has no such file, MAJOR.MINOR.PATCH from the libtorch header.
+.torch_build_id <- function(home) {
+  f <- file.path(home, "build-version")
+  if (file.exists(f)) return(gsub("[[:space:]]", "", readLines(f, n = 1L, warn = FALSE)))
+  h <- file.path(home, "include", "torch", "csrc", "api", "include", "torch", "version.h")
+  if (!file.exists(h)) return(NA_character_)
+  x <- readLines(h, warn = FALSE)
+  num <- function(k) sub(sprintf("^#define TORCH_VERSION_%s[[:space:]]*([0-9]+).*", k), "\\1",
+    grep(sprintf("^#define TORCH_VERSION_%s[[:space:]]*[0-9]", k), x, value = TRUE)[1L])
+  v <- c(num("MAJOR"), num("MINOR"), num("PATCH"))
+  if (anyNA(v)) NA_character_ else paste(v, collapse = ".")
 }
+.torch_build_now <- function() .torch_build_id(system.file(package = "torch"))
 
 #' @rdname lumos-func
 #' @export

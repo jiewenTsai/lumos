@@ -3,10 +3,14 @@
 // Direction numbers: S. Joe and F. Y. Kuo, "Constructing Sobol sequences with better two-dimensional projections",
 // SIAM J. Sci. Comput. 30 (2008) 2635-2654 (file new-joe-kuo-6.21201, BSD-style licence), first 64 dimensions.
 // Each polynomial is stored with its leading and constant bits.
-#include <R.h>
-#include <Rinternals.h>
+// Standard headers first and no short R names: the R macro length() breaks <locale> of newer libc++ (Apple clang 21).
 #include <cstdint>
 #include <vector>
+#ifndef R_NO_REMAP
+#define R_NO_REMAP
+#endif
+#include <R.h>
+#include <Rinternals.h>
 
 namespace {
 

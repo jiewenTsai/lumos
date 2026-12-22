@@ -2,22 +2,39 @@
 # lumos configure: build the function transforms (lumos_grad, lumos_vmap, ...)
 # against the libtorch of the installed R torch when it is there; otherwise
 # build a stub, so that lumos still installs and lumos_ad_available() is FALSE.
-# Set LUMOS_NO_AD=1 to force the stub.
+# Set LUMOS_NO_AD=1 to force the stub. LUMOS_CXXFLAGS adds compiler flags (for a compiler that needs some to compile
+# the libtorch headers). LUMOS_TORCH_HOME points to a torch installation other than the one R finds.
 
 : "${R_HOME=$(R RHOME)}"
 RSCRIPT="${R_HOME}/bin/Rscript"
+
+# Does the C++17 compiler of R compile this file with these flags?
+CXX="$("${R_HOME}/bin/R" CMD config CXX17) $("${R_HOME}/bin/R" CMD config CXX17STD)"
+PROBE="${TMPDIR:-/tmp}/lumos_probe_$$"
+compiles() { # $1 = source text, $2 = flags
+  printf '%s\n' "$1" > "${PROBE}.cpp"
+  ${CXX} $2 -c "${PROBE}.cpp" -o "${PROBE}.o" > "${PROBE}.log" 2>&1; rc=$?
+  if [ ${rc} -eq 0 ] && grep -q "unknown warning option\|unrecognized command.line option\|unknown argument" "${PROBE}.log"; then rc=1; fi
+  rm -f "${PROBE}.cpp" "${PROBE}.o" "${PROBE}.log"
+  return ${rc}
+}
+# No fused multiply-add in lumos' own C++ (clang on arm64 contracts a * b + c by default): the Halton points then
+# equal the ones computed in R bit for bit on every platform. libtorch itself is not affected.
+AUTO_CXXFLAGS=""
+if compiles "int main() { return 0; }" "-ffp-contract=off"; then AUTO_CXXFLAGS="-ffp-contract=off"; fi
 
 use_stub() {
   echo "lumos: $1; building without the function transforms (lumos_ad_available() will be FALSE)"
   sed -e "s|@LUMOS_OBJECTS@|lumos_stub.o lumos_sobol.o|" \
       -e "s|@LUMOS_CPPFLAGS@||" \
+      -e "s|@LUMOS_CXXFLAGS@|${AUTO_CXXFLAGS} ${LUMOS_CXXFLAGS}|" \
       -e "s|@LUMOS_LIBS@||" src/Makevars.in > src/Makevars
   exit 0
 }
 
 if [ "${LUMOS_NO_AD}" = "1" ]; then use_stub "LUMOS_NO_AD=1"; fi
 
-TORCH_HOME=$("${RSCRIPT}" -e 'cat(system.file(package = "torch"))' 2>/dev/null)
+TORCH_HOME="${LUMOS_TORCH_HOME:-$("${RSCRIPT}" -e 'cat(system.file(package = "torch"))' 2>/dev/null)}"
 [ -n "${TORCH_HOME}" ] || use_stub "R package torch not found"
 
 INC="${TORCH_HOME}/include"
@@ -29,13 +46,40 @@ found_lib() { [ -f "${LIB}/lib$1.so" ] || [ -f "${LIB}/lib$1.dylib" ]; }
 for l in lantern torch_cpu c10; do
   found_lib "$l" || use_stub "libtorch library lib$l not found in ${LIB}; run torch::install_torch()"
 done
-[ -f "${TORCH_HOME}/build-version" ] || use_stub "torch build-version not found"
-TORCH_VERSION=$(head -n 1 "${TORCH_HOME}/build-version")
+# The id of the libtorch build: the first line of torch's build-version file; some installations of torch do not have
+# that file, then MAJOR.MINOR.PATCH from the libtorch header. R/torch_func.R (.torch_build_id) reads it the same way.
+VH="${INC}/torch/csrc/api/include/torch/version.h"
+vh_num() { sed -n "s/^#define TORCH_VERSION_$1[[:space:]]*\\([0-9][0-9]*\\).*/\\1/p" "${VH}" | head -n 1; }
+if [ -f "${TORCH_HOME}/build-version" ]; then
+  TORCH_VERSION=$(head -n 1 "${TORCH_HOME}/build-version" | tr -d '[:space:]')
+elif [ -f "${VH}" ]; then
+  TORCH_VERSION="$(vh_num MAJOR).$(vh_num MINOR).$(vh_num PATCH)"
+  echo "lumos: torch has no build-version file; using ${TORCH_VERSION} from torch/version.h"
+fi
+case "${TORCH_VERSION}" in
+  [0-9]*.[0-9]*.[0-9]*) ;;
+  *) use_stub "the libtorch version could not be read (no build-version file, no usable torch/version.h)" ;;
+esac
 
+# Apple clang 21 makes it an error that a libtorch header (c10/util/strong_type.h, libtorch 2.7) specializes
+# std::is_arithmetic. Add the flag that turns this off only when the header fails without it and compiles with it.
+HDR_SRC='#include <c10/util/strong_type.h>
+int main() { return 0; }'
+HDR_INC="-I${INC} -I${INC}/torch/csrc/api/include"
+if [ -f "${INC}/c10/util/strong_type.h" ] && ! compiles "${HDR_SRC}" "${HDR_INC} ${LUMOS_CXXFLAGS}"; then
+  if compiles "${HDR_SRC}" "${HDR_INC} -Wno-invalid-specialization ${LUMOS_CXXFLAGS}"; then
+    AUTO_CXXFLAGS="${AUTO_CXXFLAGS} -Wno-invalid-specialization"
+    echo "lumos: this compiler needs -Wno-invalid-specialization for the libtorch headers; added"
+  else
+    echo "lumos: a libtorch header does not compile with this compiler; the build may fail (set LUMOS_CXXFLAGS, or LUMOS_NO_AD=1)"
+  fi
+fi
 echo "lumos: building the function transforms against libtorch ${TORCH_VERSION} (${TORCH_HOME})"
+[ -z "${LUMOS_CXXFLAGS}" ] || echo "lumos: extra compiler flags from LUMOS_CXXFLAGS: ${LUMOS_CXXFLAGS}"
 CPPFLAGS="-I\"${INC}\" -I\"${INC}/torch/csrc/api/include\" -Ivendor -D_GLIBCXX_USE_CXX11_ABI=1 -DLUMOS_TORCH_BUILD='\"${TORCH_VERSION}\"'"
 LIBS="-L\"${LIB}\" -llantern -ltorch_cpu -lc10 -Wl,-rpath,\"${LIB}\""
 sed -e "s|@LUMOS_OBJECTS@|lumos_core.o lumos_func.o lumos_tape.o lumos_um.o lumos_special.o lumos_sobol.o|" \
     -e "s|@LUMOS_CPPFLAGS@|${CPPFLAGS}|" \
+    -e "s|@LUMOS_CXXFLAGS@|${AUTO_CXXFLAGS} ${LUMOS_CXXFLAGS}|" \
     -e "s|@LUMOS_LIBS@|${LIBS}|" src/Makevars.in > src/Makevars
 exit 0

@@ -1,3 +1,19 @@
+# lumos (development version)
+
+- Installation: when the installed torch has no `build-version` file (seen on macOS), `configure` no longer falls back to
+  the build without the function transforms; it reads the libtorch version from `torch/version.h`, and so does the check
+  at run time.
+- Installation with Apple clang 21: `configure` adds `-Wno-invalid-specialization` when a libtorch header does not
+  compile without it, and the two C++ files without libtorch no longer let R's `length()` macro reach the standard
+  headers.
+- lumos' own C++ is compiled with `-ffp-contract=off` when the compiler takes it, so the Halton points are the same bit
+  for bit on arm64 (no fused multiply-add). libtorch is not affected.
+- `lumos_local_threads()` does not register a restore when the thread count could not be set (libtorch on macOS lets it
+  be set only once). Three tests no longer fail on macOS for reasons of platform: the comparison with stored results uses
+  a tolerance of 1e-10 off Linux x86-64, the thread test is skipped, the R-hat bound of the 8-schools check is 1.05.
+- Installation: the environment variable `LUMOS_CXXFLAGS` adds compiler flags, for a compiler that needs some to compile
+  the libtorch headers. `LUMOS_TORCH_HOME` points `configure` to another torch installation.
+
 # lumos 0.8.8
 
 - In R torch a number on the left of a 0-dim double tensor gives a float32 result (`0.5 * x$sum()`), and a number on the left of

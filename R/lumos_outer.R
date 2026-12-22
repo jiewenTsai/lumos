@@ -408,6 +408,8 @@ lumos_local_threads <- function(n, envir = parent.frame()) {
   old <- torch::torch_get_num_threads()
   if (old == n) return(invisible(NULL))
   torch::torch_set_num_threads(n)
+  # 有些 libtorch（macOS 的 native 平行後端）在平行工作開始後不能再改執行緒數：沒設進去就不登記還原
+  if (torch::torch_get_num_threads() != n) return(invisible(NULL))
   do.call(on.exit, list(as.call(list(quote(torch::torch_set_num_threads), old)), add = TRUE), envir = envir)
   invisible(NULL)
 }

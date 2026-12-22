@@ -13,6 +13,10 @@ new_impl <- list(
 
 test_that("outer helpers reproduce the pre-move results exactly", {
   skip_if_no_torch()
+  # bit for bit where the stored results were made (Linux x86-64); elsewhere R's nlminb and the BLAS differ in the
+  # last digits (seen: 1e-16 to 1e-15 on arm64 macOS)
+  same <- if (identical(Sys.info()[["sysname"]], "Linux") && identical(R.version$arch, "x86_64")) expect_identical else
+    function(object, expected, ...) expect_equal(object, expected, tolerance = 1e-10, ...)
   old <- readRDS(test_path("fixtures", "outer_old.rds"))
   # nlminb 在 NaN 的問題上會警告「NA/NaN function evaluation」，新舊都一樣
   new <- suppressWarnings(outer_run_all(new_impl))
@@ -21,9 +25,9 @@ test_that("outer helpers reproduce the pre-move results exactly", {
   qn_keys <- c("bfgs", "auto", "qn", "qn_b0")
   for (nm in names(new)) {
     if (is.list(new[[nm]]) && all(qn_keys %in% names(new[[nm]]))) {
-      for (k in setdiff(names(new[[nm]]), qn_keys)) expect_identical(new[[nm]][[k]], old[[nm]][[k]], label = paste(nm, k))
+      for (k in setdiff(names(new[[nm]]), qn_keys)) same(new[[nm]][[k]], old[[nm]][[k]], label = paste(nm, k))
     } else {
-      expect_identical(new[[nm]], old[[nm]], label = nm)
+      same(new[[nm]], old[[nm]], label = nm)
     }
   }
   expect_identical(lumos_mem_budget(123456789), old$mem_override)
@@ -115,6 +119,8 @@ test_that("exact Hessian matches a known Hessian and refuses a broken one", {
 
 test_that("local threads are set for the caller and restored on exit", {
   skip_if_no_torch()
+  # the libtorch of R torch on macOS lets the thread count be set only once (native parallel backend)
+  testthat::skip_on_os("mac")
   old <- torch::torch_get_num_threads()
   target <- if (old == 1L) 2L else 1L
   inner <- NA_integer_

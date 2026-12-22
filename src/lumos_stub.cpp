@@ -1,6 +1,9 @@
 // Stub build of lumos (no libtorch found at install time, or LUMOS_NO_AD=1):
 // registers the same entry points; lumos_torch_build() returns "" so that
 // lumos_ad_available() is FALSE and the transforms stop with an explanation.
+#ifndef R_NO_REMAP
+#define R_NO_REMAP
+#endif
 #include <R.h>
 #include <Rinternals.h>
 #include <R_ext/Rdynload.h>
