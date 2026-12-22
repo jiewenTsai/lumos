@@ -36,14 +36,14 @@ lumos_draws <- function(fit, sampler = c("chees_hmc", "mala"), n_chains = 16L, n
   # 取出模式與資料，並重建與 fit 相同節點設定的獨立每鏈引擎
   if (um_is_fun_model(spec$module)) {
     lj <- spec$module$lj
-    prior <- spec$module$prior
+    prior <- um_prior_f64(spec$module$prior)
     data <- fit$data %||% spec$module$data   # the data the fit used (lumos_fit(spec, data = ) may differ from the module's)
     lo <- spec$module$lower
     hi <- spec$module$upper
   } else {
     m <- fit$module
     lj <- um_functional(m)
-    prior <- um_functional_prior(m)
+    prior <- um_prior_f64(um_functional_prior(m))
     data <- fit$data
     lo <- NULL
     hi <- NULL
@@ -140,7 +140,7 @@ lumos_draws <- function(fit, sampler = c("chees_hmc", "mala"), n_chains = 16L, n
       s0_t <- vec_fn(fit$par[psi])$detach()
       lapply(seq_len(n_chains), \(c) s0_t)
     }
-    p_fixed_t <- if (D < n_full) torch_tensor(x0_full, dtype = dt64()) else NULL
+    p_fixed_t <- if (D < n_full) torch_tensor(x0_full, dtype = dt64())$clone() else NULL
     # values and gradients of all chains in two conversions to R instead of two per chain (TE344)
     take_fg <- function(res_b, n_min) {
       ok <- vapply(res_b, \(rk) !is.null(rk) && length(rk) >= n_min, logical(1))
@@ -166,7 +166,7 @@ lumos_draws <- function(fit, sampler = c("chees_hmc", "mala"), n_chains = 16L, n
       if (length(idx) == 0L) return(list(lp = lp, grad = gr))
 
       if (is.null(p_fixed_t)) {
-        z_t <- torch_tensor(if (length(idx) == C) z_mat else z_mat[idx, , drop = FALSE], dtype = dt64())
+        z_t <- torch_tensor(if (length(idx) == C) z_mat else z_mat[idx, , drop = FALSE], dtype = dt64())$clone()   # 1 chain or 1 parameter: an n x 1 matrix is borrowed, not copied
         p_list <- torch::torch_unbind(z_t, 1L)
       } else {
         p_list <- lapply(idx, \(c) torch_tensor(full_x(z_mat[c, ]), dtype = dt64())$clone())

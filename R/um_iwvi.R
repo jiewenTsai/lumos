@@ -39,16 +39,16 @@ um_iwvi <- function(lj, par, data, d, K = 16L, batch = 500L, steps = 1000L, lr =
     g_ph <- torch_cat(autograd_grad(-(wt$pow(2) * lw)$sum(), list(mb, lsb)), dim = 2L)
     with_no_grad({
       for (i in seq_along(th)) {
-        st[[i]]$m <- 0.9 * st[[i]]$m + 0.1 * g_th[[i]]
-        st[[i]]$v <- 0.999 * st[[i]]$v + 0.001 * g_th[[i]]$pow(2)
-        th[[i]] <- th[[i]] - lr_t * (st[[i]]$m / (1 - 0.9^it)) / ((st[[i]]$v / (1 - 0.999^it))$sqrt() + 1e-8)
+        st[[i]]$m <- st[[i]]$m * 0.9 + g_th[[i]] * 0.1
+        st[[i]]$v <- st[[i]]$v * 0.999 + g_th[[i]]$pow(2) * 0.001
+        th[[i]] <- th[[i]] - (st[[i]]$m / (1 - 0.9^it)) / ((st[[i]]$v / (1 - 0.999^it))$sqrt() + 1e-8) * lr_t
         if (!is.null(lo_t)) th[[i]] <- torch_maximum(th[[i]], lo_t[[i]])
         if (!is.null(hi_t)) th[[i]] <- torch_minimum(th[[i]], hi_t[[i]])
       }
       cn <- pm$cnt$index_select(1L, ix) + 1
-      mm <- 0.9 * pm$m$index_select(1L, ix) + 0.1 * g_ph
-      vv <- 0.999 * pm$v$index_select(1L, ix) + 0.001 * g_ph$pow(2)
-      up <- 2 * lr_t * (mm / (1 - (cn * log(0.9))$exp())) / ((vv / (1 - (cn * log(0.999))$exp()))$sqrt() + 1e-8)
+      mm <- pm$m$index_select(1L, ix) * 0.9 + g_ph * 0.1
+      vv <- pm$v$index_select(1L, ix) * 0.999 + g_ph$pow(2) * 0.001
+      up <- (mm / (1 - (cn * log(0.9))$exp())) / ((vv / (1 - (cn * log(0.999))$exp()))$sqrt() + 1e-8) * (2 * lr_t)
       pm$cnt$index_copy_(1L, ix, cn)
       pm$m$index_copy_(1L, ix, mm)
       pm$v$index_copy_(1L, ix, vv)

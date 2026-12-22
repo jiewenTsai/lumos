@@ -1,3 +1,17 @@
+# lumos (development version)
+
+- In R torch a number on the left of a 0-dim double tensor gives a float32 result (`0.5 * x$sum()`), and a number on the left of
+  any double tensor is rounded to float32 first (`0.1 * x`). The engine, the importance-weighted optimizer and the samplers
+  now write the tensor first. Fits do not change beyond rounding.
+- A `prior` or `log_prior()` that returns a float32 tensor is converted to double, with a warning that says how to write
+  it. Before, it made the reported objective float32 (gradients were still double).
+- Tensors made from R matrices with one row or one column are copied in the remaining places (`torch_tensor()` borrows
+  the memory of such a matrix, and the values change when R frees it): sampling with one chain or one parameter.
+- Two guards for the code of the package (`R/aaa_tensor.R`): every tensor made from R data goes through one function that
+  copies it and makes doubles float64, and `+ - * / ^` give an R number or vector the dtype of the tensor it meets. Code
+  outside the package is not changed. A test fails when a function calls `torch::torch_tensor()` directly. Both can go
+  when R torch fixes the two traps (mlverse/torch pull requests 1471 and 1496).
+
 # lumos 0.8.7
 
 - `lumos_save()` / `lumos_load()`: write a fit to a file and read it back in another session. Tensors, dtypes and devices

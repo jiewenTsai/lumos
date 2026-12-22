@@ -126,6 +126,25 @@ lumos_callback_quad_check <- function(extra = 2L, warn_se = 0.5, warn_f = 0.05, 
   })
 }
 
+# `0.5 * x$sum()`: R torch turns a number on the left into float32, and a 0-dim double then becomes float32 too. Added to
+# the objective, such a prior would make the whole objective float32. Convert it, and say once how to write it
+um_prior_f64 <- function(f) {
+  if (!is.function(f)) return(f)
+  told <- FALSE
+  function(...) {
+    out <- f(...)
+    if (inherits(out, "torch_tensor") && out$dtype != dt64()) {
+      if (!told) {
+        told <<- TRUE
+        warning("the prior returned a ", out$dtype$.type(), " tensor (about 7 digits). It is converted to double, but its value is ",
+          "already rounded. Write the tensor first: `x$sum() * 0.5`, not `0.5 * x$sum()`", call. = FALSE)
+      }
+      out <- out$to(dtype = dt64())
+    }
+    out
+  }
+}
+
 # 把模組的 log_prior() 變成 prior(par)：回傳要加到目標上的量（負的對數密度）
 um_functional_prior <- function(m) {
   f <- m$log_prior
@@ -205,7 +224,7 @@ lumos_fit <- function(spec, data, chunk = 1000L, maxit = 500L, callbacks = list(
   if (um_is_fun_model(spec$module)) {
     m <- NULL
     lj <- spec$module$lj
-    prior <- spec$module$prior
+    prior <- um_prior_f64(spec$module$prior)
     par <- lapply(spec$module$par, \(t) t$detach()$to(dtype = dt64())$clone())
     lo_th <- spec$module$lower
     hi_th <- spec$module$upper
@@ -213,7 +232,7 @@ lumos_fit <- function(spec, data, chunk = 1000L, maxit = 500L, callbacks = list(
   } else {
     m <- do.call(spec$module, spec$hparams)
     lj <- um_functional(m)
-    prior <- um_functional_prior(m)
+    prior <- um_prior_f64(um_functional_prior(m))
     par <- lapply(m$parameters, \(t) t$detach()$to(dtype = dt64())$clone())
     lo_th <- NULL
     hi_th <- NULL
@@ -244,7 +263,7 @@ lumos_fit <- function(spec, data, chunk = 1000L, maxit = 500L, callbacks = list(
         free[at + which(set)] <- FALSE
         cur <- as.numeric(par[[nm]]$reshape(-1L))
         cur[set] <- v[set]
-        par[[nm]] <- torch_tensor(cur, dtype = dt64())$reshape(par[[nm]]$shape)
+        par[[nm]] <- torch_tensor(cur, dtype = dt64())$clone()$reshape(par[[nm]]$shape)
       }
       at <- at + k
     }

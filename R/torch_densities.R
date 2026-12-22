@@ -35,9 +35,9 @@ td_as_f64 <- function(x, device = NULL) {
       storage.mode(x) <- "double"
     }
     if (is.null(device)) {
-      torch::torch_tensor(x, dtype = dt)$clone()
+      torch_tensor(x, dtype = dt)$clone()
     } else {
-      torch::torch_tensor(x, dtype = dt, device = device)$clone()
+      torch_tensor(x, dtype = dt, device = device)$clone()
     }
   }
 }
@@ -54,9 +54,9 @@ td_as_long <- function(x, device = NULL) {
     }
   } else {
     if (is.null(device)) {
-      torch::torch_tensor(as.integer(x), dtype = dt)$clone()
+      torch_tensor(as.integer(x), dtype = dt)$clone()
     } else {
-      torch::torch_tensor(as.integer(x), dtype = dt, device = device)$clone()
+      torch_tensor(as.integer(x), dtype = dt, device = device)$clone()
     }
   }
 }

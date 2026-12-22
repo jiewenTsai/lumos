@@ -112,7 +112,7 @@ um_psi <- function(eng, psi, hess = c("exact", "fixed")) {
     a <- eng$pass(par, function(y, p, cx) {
       ps <- unname(p[psi])
       Hc <- if (hess == "exact" || is.null(cx)) rows(flat(um_grad(y, ps, graph = TRUE)), ps, TRUE) else fixed_h(p, cx, cx$x(), TRUE)
-      ht <- 0.5 * (W * Hc)$sum()
+      ht <- (W * Hc)$sum() * 0.5
       # one backward pass over the Hessian graph for both blocks (the psi block of y is subtracted: its gradient is 0
       # at the inner optimum only up to the solve tolerance)
       gy <- um_grad(y, ps)

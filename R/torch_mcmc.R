@@ -11,8 +11,8 @@ mcmc_eval_val_grad <- function(log_prob_fn, z, val_grad_fn = NULL) {
     z_m <- as.matrix(z$detach()$to(device = "cpu"))
     rg <- val_grad_fn(z_m)
     dev <- z$device
-    lp_t <- torch::torch_tensor(as.numeric(rg$lp), dtype = torch::torch_float64(), device = dev)$clone()
-    gr_t <- torch::torch_tensor(as.matrix(rg$grad), dtype = torch::torch_float64(), device = dev)$clone()
+    lp_t <- torch_tensor(as.numeric(rg$lp), dtype = torch::torch_float64(), device = dev)$clone()
+    gr_t <- torch_tensor(as.matrix(rg$grad), dtype = torch::torch_float64(), device = dev)$clone()
     return(list(lp = lp_t, grad = gr_t))
   }
   z_req <- z$detach()$requires_grad_(TRUE)
@@ -37,11 +37,11 @@ mcmc_init_whitened <- function(init, n_chains, init_sd, pc, to_w, dev) {
     return(to_w(z0))
   }
   if (is.matrix(init)) {
-    return(to_w(torch::torch_tensor(init, dtype = torch::torch_float64(), device = dev)$clone()))
+    return(to_w(torch_tensor(init, dtype = torch::torch_float64(), device = dev)$clone()))
   }
   v <- as.numeric(init)
   d <- length(v)
-  z0 <- torch::torch_tensor(v, dtype = torch::torch_float64(), device = dev)$clone()$unsqueeze(1L)
+  z0 <- torch_tensor(v, dtype = torch::torch_float64(), device = dev)$clone()$unsqueeze(1L)
   w0 <- to_w(z0)$expand(c(n_chains, d))$clone()
   w0 + torch::torch_randn(c(n_chains, d), dtype = torch::torch_float64(), device = dev) * init_sd
 }
@@ -56,7 +56,7 @@ mcmc_sanitize_init <- function(w, cur, init, init_sd, to_w, eval_w, dev) {
       z0 <- if (inherits(init, "torch_tensor")) {
         init$to(dtype = torch::torch_float64(), device = dev)$unsqueeze(1L)
       } else {
-        torch::torch_tensor(as.numeric(init), dtype = torch::torch_float64(), device = dev)$clone()$unsqueeze(1L)
+        torch_tensor(as.numeric(init), dtype = torch::torch_float64(), device = dev)$clone()$unsqueeze(1L)
       }
       w_base <- to_w(z0)$expand(c(C, D))$clone()
       for (r in seq_len(6L)) {
@@ -92,7 +92,7 @@ mcmc_make_precond <- function(d, precond, dev) {
     cov_t <- if (inherits(precond, "torch_tensor")) {
       precond$to(dtype = torch::torch_float64(), device = dev)$clone()
     } else {
-      torch::torch_tensor(precond, dtype = torch::torch_float64(), device = dev)$clone()
+      torch_tensor(precond, dtype = torch::torch_float64(), device = dev)$clone()
     }
     ch <- torch::linalg_cholesky_ex(cov_t)
     L <- ch[[1L]]
@@ -106,7 +106,7 @@ mcmc_make_precond <- function(d, precond, dev) {
   sd_t <- if (inherits(precond, "torch_tensor")) {
     precond$to(dtype = torch::torch_float64(), device = dev)$clone()
   } else {
-    torch::torch_tensor(as.numeric(precond), dtype = torch::torch_float64(), device = dev)$clone()
+    torch_tensor(as.numeric(precond), dtype = torch::torch_float64(), device = dev)$clone()
   }
   list(mode = "diag", scale = torch::torch_clamp(sd_t, min = 1e-4))
 }
@@ -279,12 +279,12 @@ lumos_batched_mala <- function(log_prob_fn = NULL, init, n_chains = 32L, n_warmu
 
     # MALA proposal: w' = w + 0.5 * eps^2 * grad(w) + eps * xi
     xi <- torch::torch_randn(c(C, D), dtype = torch::torch_float64(), device = dev)
-    mean_fwd <- w + half_eps2 * cur$grad
-    w_prop <- mean_fwd + eps * xi
+    mean_fwd <- w + cur$grad * half_eps2
+    w_prop <- mean_fwd + xi * eps
     prop <- eval_w(w_prop)
 
     # Reverse proposal log density ratio
-    mean_rev <- w_prop + half_eps2 * prop$grad
+    mean_rev <- w_prop + prop$grad * half_eps2
     lq_rev <- -0.5 * torch::torch_sum(((w - mean_rev) / eps)^2, dim = 2L)
     lq_fwd <- -0.5 * torch::torch_sum(xi^2, dim = 2L)
     log_alpha <- (prop$lp - cur$lp) + (lq_rev - lq_fwd)
@@ -461,16 +461,16 @@ lumos_chees_hmc <- function(log_prob_fn = NULL, init, n_chains = 32L, n_warmup =
     # Draw standard normal momentum [C, D]
     r0 <- torch::torch_randn(c(C, D), dtype = torch::torch_float64(), device = dev)
     w_p <- w$clone()
-    r_p <- r0 + 0.5 * eps * cur$grad
+    r_p <- r0 + cur$grad * (0.5 * eps)
     prop_g <- cur$grad
     for (lf in seq_len(L_it)) {
-      w_p <- w_p + eps * r_p
+      w_p <- w_p + r_p * eps
       ev <- eval_w(w_p)
       prop_g <- ev$grad
       if (lf < L_it) {
-        r_p <- r_p + eps * prop_g
+        r_p <- r_p + prop_g * eps
       } else {
-        r_p <- r_p + 0.5 * eps * prop_g
+        r_p <- r_p + prop_g * (0.5 * eps)
       }
     }
     prop_lp <- ev$lp

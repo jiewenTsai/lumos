@@ -199,7 +199,7 @@ um_solve <- function(lj, par, u0, dat, k = 2L, tol = 1e-8, max_iter = 50L, tol_g
   s_end <- gh(u)
   g_u <- s_end$g$detach()$abs()$max(dim = 2L)[[1L]]
   h_u <- s_end$H$detach()$abs()$amax(dim = c(2L, 3L))
-  bad_g <- (!torch_isfinite(g_u)) | (g_u > tol_g * (1 + h_u))
+  bad_g <- (!torch_isfinite(g_u)) | (g_u > (h_u + 1) * tol_g)
   if (as.logical(bad_g$any()$item())) {
     g_max <- as.numeric(g_u$max()$item())
     stop(sprintf("lumos: the mode search did not converge for some units (max |gradient| %.2e)", g_max), call. = FALSE)
@@ -749,7 +749,7 @@ um_engine_d0 <- function(lj = NULL, data = list(), prior = NULL, n_unit = 0L) {
       # 再用隨機向量的 Hessian 乘積檢查：目前的點與擾動點都要相符。不符就把目前的點的非零元素也併進型樣，再檢查一次
       um_dbg_mem("plan: before")
       q <- ps_v$numel()
-      jit <- function(v, s) if (v$numel()) v + s * torch_sin(12.9898 * torch_arange(1, v$numel(), dtype = v$dtype, device = v$device) + 78.233) else v
+      jit <- function(v, s) if (v$numel()) v + torch_sin(torch_arange(1, v$numel(), dtype = v$dtype, device = v$device) * 12.9898 + 78.233) * s else v
       th_j <- jit(th_v, 0.05)
       ps_j <- jit(ps_v, 0.3)
       good <- function(pl) {
@@ -840,7 +840,7 @@ um_engine_d0 <- function(lj = NULL, data = list(), prior = NULL, n_unit = 0L) {
     Wc <- um_t(Wc)$to(device = g$device)
     # nc 個 Hessian 乘向量一次批次反傳（帶圖），取代 nc 次各自帶圖的反傳
     HV <- lumos_batched_grad(g, ps_r, plan$S$t()$contiguous(), retain_graph = TRUE, create_graph = TRUE)   # [nc, q]
-    0.5 * (HV * Wc$t())$sum()
+    (HV * Wc$t())$sum() * 0.5
   }
 
   # 稠密的 ψ Hessian，分塊求：每塊 block 個方向一次批次反傳。記憶體和 block 成正比，不隨 q 成長
@@ -916,7 +916,7 @@ um_engine_d0 <- function(lj = NULL, data = list(), prior = NULL, n_unit = 0L) {
         R <- probe(ps_v$numel(), 2L)
         Rt <- um_t(t(R))$to(device = ps_v$device)
         Wr <- um_t(tcrossprod(R))$to(device = ps_v$device)
-        direct <- function(g, ps_r) 0.5 * (lumos_batched_grad(g, ps_r, Rt, retain_graph = TRUE, create_graph = TRUE) * Rt)$sum()
+        direct <- function(g, ps_r) (lumos_batched_grad(g, ps_r, Rt, retain_graph = TRUE, create_graph = TRUE) * Rt)$sum() * 0.5
         same <- function(th, ps) {
           a <- laplace_grad_colour(by_plan(Wr), tp, th, ps, Wr)
           b <- laplace_grad_colour(direct, tp, th, ps, Wr)
@@ -949,7 +949,7 @@ um_engine_d0 <- function(lj = NULL, data = list(), prior = NULL, n_unit = 0L) {
       E <- torch_eye(q, dtype = ps_v$dtype, device = ps_v$device)
       for (ix in split(seq_len(q), ceiling(seq_len(q) / block))) {
         Hb <- lumos_batched_grad(g, ps_r, E[ix, , drop = FALSE], retain_graph = TRUE, create_graph = TRUE)
-        gb <- um_grad(0.5 * (Wd[ix, , drop = FALSE] * Hb)$sum(), list(th_r, ps_r))
+        gb <- um_grad((Wd[ix, , drop = FALSE] * Hb)$sum() * 0.5, list(th_r, ps_r))
         acc[[1L]] <- acc[[1L]] + gb[[1L]]
         acc[[2L]] <- acc[[2L]] + gb[[2L]]
         # R torch 的張量要等 R 回收才放掉：不收的話每塊的圖會一直累積（CCREM 1000 x 30 多 760 MB）

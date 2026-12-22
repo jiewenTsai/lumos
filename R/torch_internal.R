@@ -72,7 +72,7 @@ t_entr <- function(x) {
 
 # 不完全 gamma／beta：lumos 自己註冊的 libtorch 運算子（src/lumos_special.cpp），對每個引數都有梯度。
 # libtorch 沒有 betainc，它的 gammainc 對形狀 a 沒有梯度。對 a、b 的二階導數沒有實作（會報錯，不會回傳 0）
-lumos_as_tensor <- function(x) if (inherits(x, "torch_tensor")) x else torch::torch_tensor(x, dtype = torch::torch_float64())
+lumos_as_tensor <- function(x) if (inherits(x, "torch_tensor")) x else torch_tensor(x, dtype = torch::torch_float64())
 
 t_gammainc <- function(a, x) {
   .Call(C_lumos_gammainc, lumos_as_tensor(a), lumos_as_tensor(x), FALSE)
@@ -119,7 +119,7 @@ lumos_gather <- function(x, dim, index) {
 lumos_as_long <- function(i) {
   if (inherits(i, "torch_tensor")) return(i)
   storage.mode(i) <- "integer"  # keeps the dimensions of a matrix or array
-  torch::torch_tensor(i, dtype = torch::torch_long())
+  torch_tensor(i, dtype = torch::torch_long())
 }
 
 # ---- 線性代數分解封裝 ----
@@ -292,10 +292,10 @@ torch_internal_check <- function(test_inherit = TRUE) {
         )
       )
 
-      loc <- torch::torch_tensor(matrix(c(-1, 1, 0, 2), nrow = 2L, ncol = 2L), dtype = dt)$clone()
-      sc <- torch::torch_tensor(matrix(c(0.5, 1.0, 1.0, 0.5), nrow = 2L, ncol = 2L), dtype = dt)$clone()
-      pr <- torch::torch_tensor(matrix(c(0.4, 0.6, 0.3, 0.7), nrow = 2L, ncol = 2L, byrow = TRUE), dtype = dt)$clone()
-      x0 <- torch::torch_tensor(c(0, 0.5), dtype = dt)$clone()
+      loc <- torch_tensor(matrix(c(-1, 1, 0, 2), nrow = 2L, ncol = 2L), dtype = dt)$clone()
+      sc <- torch_tensor(matrix(c(0.5, 1.0, 1.0, 0.5), nrow = 2L, ncol = 2L), dtype = dt)$clone()
+      pr <- torch_tensor(matrix(c(0.4, 0.6, 0.3, 0.7), nrow = 2L, ncol = 2L, byrow = TRUE), dtype = dt)$clone()
+      x0 <- torch_tensor(c(0, 0.5), dtype = dt)$clone()
 
       sd_obj <- sub_dist_cls$new(loc, sc)
       comp_msf <- torch::distr_mixture_same_family(

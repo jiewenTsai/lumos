@@ -233,9 +233,9 @@ lumos_exact_hessian <- function(eval_fn, gr, par, tol = 1e-4, label = "lumos_exa
   dev <- if (is.null(device)) NULL else lumos_device(device)
   H <- tryCatch({
     p_t <- if (is.null(dev)) {
-      torch::torch_tensor(unname(as.numeric(par)), dtype = torch::torch_float64())$clone()$requires_grad_(TRUE)
+      torch_tensor(unname(as.numeric(par)), dtype = torch::torch_float64())$clone()$requires_grad_(TRUE)
     } else {
-      torch::torch_tensor(unname(as.numeric(par)), dtype = torch::torch_float64(), device = dev)$clone()$requires_grad_(TRUE)
+      torch_tensor(unname(as.numeric(par)), dtype = torch::torch_float64(), device = dev)$clone()$requires_grad_(TRUE)
     }
     val <- eval_fn(p_t)
     if (lumos_ad_available()) {
@@ -333,7 +333,7 @@ lumos_cuda_f64_available <- function() {
   ok <- tryCatch({
     if (!torch::torch_is_installed() || !torch::cuda_is_available()) return(FALSE)
     .lumos_ensure_cuda_path()
-    x <- torch::torch_tensor(1.0, dtype = torch::torch_float64(), device = torch::torch_device("cuda"))
+    x <- torch_tensor(1.0, dtype = torch::torch_float64(), device = torch::torch_device("cuda"))
     y <- (x + x)$to(device = "cpu")
     isTRUE(x$device$type == "cuda" && x$dtype == torch::torch_float64() && as.numeric(y) == 2.0)
   }, error = function(e) FALSE)

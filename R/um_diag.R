@@ -149,7 +149,7 @@ lumos_profile <- function(fit, par, index = 1L, grid = NULL, n_points = 7L, span
       cur <- fit$par
       v <- as.numeric(cur[[par]]$reshape(-1L))
       v[index] <- u_val
-      cur[[par]] <- torch::torch_tensor(v, dtype = dt64())$reshape(cur[[par]]$shape)
+      cur[[par]] <- torch_tensor(v, dtype = dt64())$clone()$reshape(cur[[par]]$shape)
       r <- fit$engine$eval(cur, grad = FALSE)
       return(list(par = r$par %||% cur, value = r$f, conv = if (is.finite(r$f)) 0L else 1L, nat = to_nat(cur, u_val)))
     }
