@@ -40,6 +40,8 @@ SEXP lumos_gather(SEXP, SEXP, SEXP) { return lumos_unavailable(); }
 SEXP lumos_betainc(SEXP, SEXP, SEXP) { return lumos_unavailable(); }
 SEXP lumos_gammainc(SEXP, SEXP, SEXP) { return lumos_unavailable(); }
 
+SEXP lumos_ptr_live(SEXP) { return Rf_ScalarLogical(0); }
+SEXP lumos_ptr_key(SEXP) { return Rf_mkString(""); }
 SEXP lumos_um_new(SEXP, SEXP, SEXP, SEXP, SEXP) { return lumos_unavailable(); }
 SEXP lumos_um_eval(SEXP, SEXP, SEXP, SEXP, SEXP, SEXP) { return lumos_unavailable(); }
 SEXP lumos_um_eval_batch(SEXP, SEXP, SEXP, SEXP, SEXP, SEXP) { return lumos_unavailable(); }
@@ -48,6 +50,8 @@ SEXP lumos_um_learned(SEXP, SEXP, SEXP, SEXP, SEXP, SEXP) { return lumos_unavail
 SEXP lumos_um_clone(SEXP) { return lumos_unavailable(); }
 
 static const R_CallMethodDef call_methods[] = {
+    {"lumos_ptr_live", (DL_FUNC)&lumos_ptr_live, 1},
+    {"lumos_ptr_key", (DL_FUNC)&lumos_ptr_key, 1},
     {"lumos_um_new", (DL_FUNC)&lumos_um_new, 5},
     {"lumos_um_eval", (DL_FUNC)&lumos_um_eval, 6},
     {"lumos_um_eval_batch", (DL_FUNC)&lumos_um_eval_batch, 6},

@@ -623,6 +623,7 @@ lumos_fit <- function(spec, data, chunk = 1000L, maxit = 500L, callbacks = list(
 # 外層參數（未受限尺度）→ 自然尺度的函數與它的標示。點估計只要這個函數，不需要 vcov（coef()、summary() 在 se = FALSE 時也用它）
 # 模式可以帶 natural(par)：回傳具名的張量 list（外層參數在自然尺度的值，加上算出來的量）。沒有就照參數本身報告
 um_nat_core <- function(fit) {
+  need_tensors(fit$par)
   md <- fit$spec$module
   psi <- fit$spec$psi
   th <- setdiff(names(fit$par), psi)

@@ -745,60 +745,91 @@ um_engine_d0 <- function(lj = NULL, data = list(), prior = NULL, n_unit = 0L) {
     if (exists(key, envir = colour_cache, inherits = FALSE)) return(get(key, envir = colour_cache, inherits = FALSE))
     plan <- NULL
     if (!nzchar(Sys.getenv("LUMOS_NO_COLOUR"))) {
-      # 型樣取兩點的聯集：目前的點與一個固定擾動的點。起始值（ψ 全為 0 等）常有恰好為 0 的元素，只看一點會漏掉
+      # 型樣取一個固定擾動的點（起始值 ψ 全為 0 等常有恰好為 0 的元素），只求一次稠密的 H。
+      # 再用隨機向量的 Hessian 乘積檢查：目前的點與擾動點都要相符。不符就把目前的點的非零元素也併進型樣，再檢查一次
       um_dbg_mem("plan: before")
-      Hm <- as.matrix(hess_dense_chunked(tp, th_v, ps_v)$cpu())
-      um_dbg_mem("plan: dense H")
-      q <- nrow(Hm)
+      q <- ps_v$numel()
       jit <- function(v, s) if (v$numel()) v + s * torch_sin(12.9898 * torch_arange(1, v$numel(), dtype = v$dtype, device = v$device) + 78.233) else v
       th_j <- jit(th_v, 0.05)
       ps_j <- jit(ps_v, 0.3)
+      good <- function(pl) {
+        ok <- !is.null(pl) && colour_ok(pl, tp, th_v, ps_v) && colour_ok(pl, tp, th_j, ps_j)
+        if (ok) pl$check <- list(th = th_j, ps = ps_j)
+        if (ok) pl
+      }
       Hj <- tryCatch(as.matrix(hess_dense_chunked(tp, th_j, ps_j)$cpu()), error = \(e) NULL)
-      if (is.null(Hj) || !all(is.finite(Hj))) {
-        assign(key, NULL, envir = colour_cache)
-        return(NULL)
+      um_dbg_mem("plan: dense H")
+      if (!is.null(Hj) && all(is.finite(Hj))) {
+        first <- colour_make(Hj != 0, ps_v$device)
+        plan <- good(first)
+        # 型樣變大只會需要更多顏色：第一個型樣就太密時不必再試
+        if (is.null(plan) && !is.null(first)) {
+          Hm <- as.matrix(hess_dense_chunked(tp, th_v, ps_v)$cpu())
+          plan <- good(colour_make(Hm != 0 | Hj != 0, ps_v$device))
+        }
       }
-      nz <- Hm != 0 | Hj != 0
-      D <- which(colSums(nz) > max(8, 0.1 * q))
-      nzc <- nz
-      nzc[D, ] <- FALSE
-      nzc[, D] <- FALSE
-      diag(nzc) <- TRUE
-      col <- integer(q)
-      used <- list()
-      for (j in setdiff(seq_len(q), D)) {
-        r <- which(nzc[, j])
-        k <- 1L
-        while (k <= length(used) && any(used[[k]][r])) k <- k + 1L
-        if (k > length(used)) used[[k]] <- logical(q)
-        used[[k]][r] <- TRUE
-        col[j] <- k
-      }
-      col[D] <- length(used) + seq_along(D)
-      nc <- max(col, 0L)
-      if (nc > 0L && nc <= q / 2) {
-        take <- nzc
-        take[, D] <- TRUE
-        J <- matrix(0L, q, nc)
-        for (j in seq_len(q)) J[take[, j], col[j]] <- j
-        wt <- matrix(0, q, nc)
-        wt[J > 0] <- 1
-        if (length(D)) wt[-D, col[D]] <- 2 * wt[-D, col[D]]
-        S <- vapply(seq_len(nc), \(k) as.numeric(col == k), numeric(q))
-        # um_t()：張量要有自己的記憶體（2026-12-21 又遇到一次：S 在求值之間變成 0，結果每次不同）
-        plan <- list(nc = nc, J = J, wt = wt, S = um_t(matrix(S, q, nc))$to(device = ps_v$device))
-        plan$check <- list(th = th_j, ps = ps_j, H = Hj)
-        # H 本身由各色的 Hessian 乘向量組回：第 k 色的乘積在列 i 的值是欄 J[i, k] 的元素；稠密欄的列（D）在其他欄
-        # 沒有取到，由對稱性從稠密欄補
-        ii <- which(J > 0L)
-        rc <- cbind(row(J)[ii], J[ii])
-        filled <- matrix(FALSE, q, q)
-        filled[rc] <- TRUE
-        plan$h_idx <- list(rc = rc, kr = cbind(col(J)[ii], row(J)[ii]), fill_t = which(!filled))
-      }
+      um_dbg_mem("plan: checked")
     }
     assign(key, plan, envir = colour_cache)
     plan
+  }
+  # 由非零型樣 nz 著色。顏色數超過 q / 2 時回傳 NULL
+  colour_make <- function(nz, device) {
+    q <- nrow(nz)
+    D <- which(colSums(nz) > max(8, 0.1 * q))
+    nzc <- nz
+    nzc[D, ] <- FALSE
+    nzc[, D] <- FALSE
+    diag(nzc) <- TRUE
+    col <- integer(q)
+    used <- list()
+    for (j in setdiff(seq_len(q), D)) {
+      r <- which(nzc[, j])
+      k <- 1L
+      while (k <= length(used) && any(used[[k]][r])) k <- k + 1L
+      if (k > length(used)) used[[k]] <- logical(q)
+      used[[k]][r] <- TRUE
+      col[j] <- k
+    }
+    col[D] <- length(used) + seq_along(D)
+    nc <- max(col, 0L)
+    if (nc == 0L || nc > q / 2) return(NULL)
+    take <- nzc
+    take[, D] <- TRUE
+    J <- matrix(0L, q, nc)
+    for (j in seq_len(q)) J[take[, j], col[j]] <- j
+    wt <- matrix(0, q, nc)
+    wt[J > 0] <- 1
+    if (length(D)) wt[-D, col[D]] <- 2 * wt[-D, col[D]]
+    S <- vapply(seq_len(nc), \(k) as.numeric(col == k), numeric(q))
+    # H 本身由各色的 Hessian 乘向量組回：第 k 色的乘積在列 i 的值是欄 J[i, k] 的元素；稠密欄的列（D）在其他欄
+    # 沒有取到，由對稱性從稠密欄補
+    ii <- which(J > 0L)
+    rc <- cbind(row(J)[ii], J[ii])
+    filled <- matrix(FALSE, q, q)
+    filled[rc] <- TRUE
+    # um_t()：張量要有自己的記憶體（2026-12-21 又遇到一次：S 在求值之間變成 0，結果每次不同）
+    list(nc = nc, J = J, wt = wt, S = um_t(matrix(S, q, nc))$to(device = device),
+      h_idx = list(rc = rc, kr = cbind(col(J)[ii], row(J)[ii]), fill_t = which(!filled)))
+  }
+  # 檢查用的固定向量 [q, k]：元素大小 0.5 到 1.5、正負不定，和參數的排列無關
+  probe <- function(q, k = 3L) {
+    f <- (sin(outer(seq_len(q) * 12.9898, seq_len(k) * 78.233, `+`)) * 43758.5453) %% 1
+    (0.5 + f) * ifelse(floor(f * 1024) %% 2 == 0, 1, -1)
+  }
+  # 著色組回的 H 對不對：和自動微分的 H v 比，v 是上面的向量。漏掉或放錯的元素都會讓乘積不同，
+  # 只要 3 次 Hessian 乘向量，不必求稠密的 H（q 次）
+  colour_ok <- function(plan, tp, th_v, ps_v) {
+    V <- probe(ps_v$numel())
+    H <- as.matrix(hess_colour(plan, tp, th_v, ps_v)$cpu())
+    ps_r <- ps_v$clone()$requires_grad_(TRUE)
+    HV <- with_enable_grad({
+      g <- um_grad(tp(th_v, ps_r), list(ps_r), graph = TRUE)[[1L]]
+      if (!g$requires_grad) return(all(H == 0))
+      lumos_batched_grad(g, ps_r, um_t(t(V))$to(device = ps_v$device), retain_graph = TRUE)$detach()
+    })
+    d <- max(abs(H %*% V - t(as.matrix(HV$cpu()))))
+    is.finite(d) && d <= 1e-8 * (1 + max(abs(H)))
   }
   # 著色後的 ½ tr(W H)，留在圖上
   half_tr_colour <- function(plan, Wd, g, ps_r) {
@@ -840,40 +871,22 @@ um_engine_d0 <- function(lj = NULL, data = list(), prior = NULL, n_unit = 0L) {
     Hm[plan$h_idx$fill_t] <- t(Hm)[plan$h_idx$fill_t]
     um_t(0.5 * (Hm + t(Hm)))$to(device = ps_v$device)
   }
-  # fgh_psi 的 H：有著色計畫就用它，第一次在目前的點與擾動點都和稠密的比對，不一致就整個計畫不用
-  h_checked <- new.env(parent = emptyenv())
+  # fgh_psi 的 H：有著色計畫（建立時已檢查過）就用它，沒有就求稠密的
   hess_psi <- function(tp, th_v, ps_v, key) {
     plan <- colour_plan(tp, th_v, ps_v, key)
-    if (!is.null(plan) && !is.null(plan$h_idx)) {
-      H <- hess_colour(plan, tp, th_v, ps_v)
-      if (exists(key, envir = h_checked, inherits = FALSE)) return(H)
-      um_dbg_mem("H check: coloured")
-      ref <- hess_dense_chunked(tp, th_v, ps_v)
-      um_dbg_mem("H check: dense")
-      ok <- max(abs(as.matrix((H - 0.5 * (ref + ref$t()))$cpu()))) <= 1e-8 * (1 + max(abs(as.matrix(ref$cpu()))))
-      if (ok) {
-        Hj <- as.matrix(hess_colour(plan, tp, plan$check$th, plan$check$ps)$cpu())
-        Hr <- 0.5 * (plan$check$H + t(plan$check$H))
-        ok <- all(is.finite(Hj)) && max(abs(Hj - Hr)) <= 1e-8 * (1 + max(abs(Hr)))
-      }
-      if (ok) {
-        assign(key, TRUE, envir = h_checked)
-        return(H)
-      }
-      assign(key, NULL, envir = colour_cache)
-      return((0.5 * (ref + ref$t()))$detach())
-    }
+    if (!is.null(plan)) return(hess_colour(plan, tp, th_v, ps_v))
     H <- hess_dense_chunked(tp, th_v, ps_v)
     (0.5 * (H + H$t()))$detach()
   }
 
-  laplace_grad_colour <- function(plan, tp, th_v, ps_v, Wd) {
+  # half_tr(g, ps_r)：½ tr(W H)，留在圖上。著色的版本是 half_tr_colour()
+  laplace_grad_colour <- function(half_tr, tp, th_v, ps_v, Wd) {
     th_r <- th_v$clone()$requires_grad_(TRUE)
     ps_r <- ps_v$clone()$requires_grad_(TRUE)
     with_enable_grad({
       y <- tp(th_r, ps_r)
       g <- um_grad(y, list(ps_r), graph = TRUE)[[1L]]
-      ht <- half_tr_colour(plan, Wd, g, ps_r)
+      ht <- half_tr(g, ps_r)
       # one backward pass over the third-order graph gives both: d(y + ht)/dpsi minus the known g = dy/dpsi
       a2 <- um_grad(y + ht, list(th_r, ps_r))
       a_th <- a2[[1L]]
@@ -896,27 +909,27 @@ um_engine_d0 <- function(lj = NULL, data = list(), prior = NULL, n_unit = 0L) {
     plan <- colour_plan(tp, th_v, ps_v, key)
     fresh <- !exists(key, envir = lg_checked, inherits = FALSE)
     if (!is.null(plan)) {
-      out <- laplace_grad_colour(plan, tp, th_v, ps_v, Wd)
-      if (!fresh) return(out)
-      # 第一次：在目前的點與擾動的點都和稠密算法比對（擾動點用它自己的 H⁻¹ 當 W）
-      um_dbg_mem("grad check: coloured")
-      ref <- laplace_grad_dense(tp, th_v, ps_v, Wd)
-      um_dbg_mem("grad check: dense")
-      ok <- !is.null(ref) && max(abs(out - ref)) <= 1e-8 * (1 + max(abs(ref)))
-      if (ok) {
-        Hs <- 0.5 * (plan$check$H + t(plan$check$H))
-        Wj <- tryCatch(um_t(solve(Hs))$to(device = Wd$device), error = \(e) NULL)
-        if (is.null(Wj)) Wj <- um_t(diag(nrow(Hs)))$to(device = Wd$device)
-        a <- laplace_grad_colour(plan, tp, plan$check$th, plan$check$ps, Wj)
-        b <- laplace_grad_dense(tp, plan$check$th, plan$check$ps, Wj)
-        ok <- !is.null(b) && all(is.finite(a)) && max(abs(a - b)) <= 1e-8 * (1 + max(abs(b)))
-      }
-      if (ok) {
+      by_plan <- function(W) \(g, ps_r) half_tr_colour(plan, W, g, ps_r)
+      if (fresh) {
+        # 第一次：把 W 換成 R Rᵀ（每個元素都不為 0），著色的梯度要等於直接由 ½ Σ rᵀ H r 微分的梯度。目前的點與擾動點都查。
+        # 只要 2 次帶圖的 Hessian 乘向量，不必帶圖求稠密的 H（q 次）
+        R <- probe(ps_v$numel(), 2L)
+        Rt <- um_t(t(R))$to(device = ps_v$device)
+        Wr <- um_t(tcrossprod(R))$to(device = ps_v$device)
+        direct <- function(g, ps_r) 0.5 * (lumos_batched_grad(g, ps_r, Rt, retain_graph = TRUE, create_graph = TRUE) * Rt)$sum()
+        same <- function(th, ps) {
+          a <- laplace_grad_colour(by_plan(Wr), tp, th, ps, Wr)
+          b <- laplace_grad_colour(direct, tp, th, ps, Wr)
+          all(is.finite(b)) && all(is.finite(a)) && max(abs(a - b)) <= 1e-8 * (1 + max(abs(b)))
+        }
+        if (!same(th_v, ps_v) || !same(plan$check$th, plan$check$ps)) {
+          assign(key, NULL, envir = colour_cache)
+          return(laplace_grad_dense(tp, th_v, ps_v, Wd))
+        }
+        um_dbg_mem("grad check: probes")
         assign(key, TRUE, envir = lg_checked)
-        return(out)
       }
-      assign(key, NULL, envir = colour_cache)
-      return(ref)
+      return(laplace_grad_colour(by_plan(Wd), tp, th_v, ps_v, Wd))
     }
     laplace_grad_dense(tp, th_v, ps_v, Wd)
   }

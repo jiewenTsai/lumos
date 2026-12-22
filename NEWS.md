@@ -1,3 +1,18 @@
+# lumos 0.8.7
+
+- `lumos_save()` / `lumos_load()`: write a fit to a file and read it back in another session. Tensors, dtypes and devices
+  are written beside the object (through the `refhook` of `serialize()`); tapes and C++ handles are recorded again at
+  their first use, so summaries, evaluations, profiles and sampling work on the loaded fit. After `saveRDS()` /
+  `readRDS()`, which cannot write torch tensors, `summary()` and evaluations now say to use these functions.
+- The checks of the sparse psi Hessians take Hessian-vector products with 3 fixed pseudo-random vectors instead of the
+  dense Hessian (one pass per element of psi). In the d = 0 engine the first evaluation needed 3 dense Hessians and 2
+  dense third-order passes, and needs 1 dense Hessian now (at a moved point, where no element is 0 by chance; if the
+  check at the current point fails, its non-zeros are added to the pattern). The first gradient is checked the same way,
+  with W = R R'. Crossed random effects, 1000 persons x 30 items: first evaluation 4.5 s to 1.2 s, whole fit 7.9 s to
+  4.4 s, same objective.
+- Unit marginal: the first psi Hessian of a chunk is computed once, not twice; which operators of a tape are cut for the
+  row-by-row Hessian is worked out once per tape; the last backward pass of a dense Hessian frees the graph.
+
 # lumos 0.8.6
 
 The rest of the external review (each reproduced first, a regression test for each in test-review-1222b.R):

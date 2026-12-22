@@ -205,8 +205,18 @@ static void tape_finalizer(SEXP x) {
 // handle of a unit marginal: NULL after saveRDS / readRDS (an error instead of a crash)
 static void* um_ptr(SEXP x) {
   if (TYPEOF(x) != EXTPTRSXP || !R_ExternalPtrAddr(x))
-    Rf_error("lumos: the unit marginal is not live (a fit saved and read back cannot evaluate; refit it)");
+    Rf_error("lumos: the unit marginal is not live (saved with saveRDS()? use lumos_save() and lumos_load())");
   return R_ExternalPtrAddr(x);
+}
+// 0 for an external pointer that was written to a file and read back (or anything that is not one)
+SEXP lumos_ptr_live(SEXP x) {
+  return Rf_ScalarLogical(TYPEOF(x) == EXTPTRSXP && R_ExternalPtrAddr(x) != nullptr);
+}
+// the address as text: the same R object gives the same key while it is alive
+SEXP lumos_ptr_key(SEXP x) {
+  char buf[40];
+  std::snprintf(buf, sizeof(buf), "%p", TYPEOF(x) == EXTPTRSXP ? R_ExternalPtrAddr(x) : nullptr);
+  return Rf_mkString(buf);
 }
 static void* tape_ptr(SEXP x) {
   if (TYPEOF(x) != EXTPTRSXP || !R_ExternalPtrAddr(x)) Rf_error("lumos: not a live tape");
@@ -435,6 +445,8 @@ SEXP lumos_um_eval_batch(SEXP handles, SEXP mode, SEXP p_list, SEXP psi_list, SE
 }
 
 static const R_CallMethodDef call_methods[] = {
+    {"lumos_ptr_live", (DL_FUNC)&lumos_ptr_live, 1},
+    {"lumos_ptr_key", (DL_FUNC)&lumos_ptr_key, 1},
     {"lumos_um_new", (DL_FUNC)&lumos_um_new, 5},
     {"lumos_um_eval", (DL_FUNC)&lumos_um_eval, 6},
     {"lumos_um_eval_batch", (DL_FUNC)&lumos_um_eval_batch, 6},

@@ -358,7 +358,8 @@ GH grad_hess(const Comp& c, const Tensor& p, const Tensor& psi, const Tensor& u,
   r.lp = tape_replay(c.one, in3(c, p, psi, u.unsqueeze(0)))[0].squeeze(1);
   r.g = grad(r.lp.sum(), {u}, true, true)[0];
   Vec cols;
-  for (int64_t j = 0; j < u.size(1); ++j) cols.push_back(grad(r.g.select(1, j).sum(), {u}, graph, true)[0]);
+  // the last pass frees the graph unless the caller keeps it
+  for (int64_t j = 0; j < u.size(1); ++j) cols.push_back(grad(r.g.select(1, j).sum(), {u}, graph, graph || j + 1 < u.size(1))[0]);
   r.H = at::stack(cols, 2);
   return r;
 }
@@ -945,8 +946,26 @@ Tensor fixed_hess(const Comp& c, const Tensor& x, const Tensor& logw, const Tens
   Tensor y = -at::logsumexp(tape_replay(c.all, ip == 0 ? in3(c, psi, psi0.detach(), x) : in3(c, p.detach(), psi, x))[0] + logw, {1}).sum();
   Tensor g = grad(y, {psi}, true, true)[0], H = at::zeros({psi.size(0), psi.size(0)}, psi.options());
   if (g.requires_grad())
-    for (int64_t j = 0; j < psi.size(0); ++j) H.select(0, j).copy_(grad(g.select(0, j), {psi}, false, true)[0]);
+    for (int64_t j = 0; j < psi.size(0); ++j) H.select(0, j).copy_(grad(g.select(0, j), {psi}, false, j + 1 < psi.size(0))[0]);
   return H;
+}
+// The same Hessian times the columns of V [K, k], one backward pass per column. Two symmetric matrices that agree on
+// vectors with no special structure agree (a wrong element shows in the product), so this checks a Hessian at the cost of
+// k passes instead of K.
+Tensor fixed_hess_times(const Comp& c, const Tensor& x, const Tensor& logw, const Tensor& p, const Tensor& psi0, const Tensor& V) {
+  Tensor psi = psi0.detach().clone().requires_grad_(true);
+  Tensor y = -at::logsumexp(tape_replay(c.all, in3(c, p.detach(), psi, x))[0] + logw, {1}).sum();
+  Tensor g = grad(y, {psi}, true, true)[0], HV = at::zeros_like(V);
+  if (g.requires_grad())
+    for (int64_t j = 0; j < V.size(1); ++j) HV.select(1, j).copy_(grad((g * V.select(1, j)).sum(), {psi}, false, j + 1 < V.size(1))[0]);
+  return HV;
+}
+// Fixed vectors for such a check: elements of size O(1) that follow no pattern of the parameters
+Tensor probe_vectors(int64_t K, int64_t k, const at::TensorOptions& o) {
+  Tensor i = at::arange(1, K + 1, o).unsqueeze(1), j = at::arange(1, k + 1, o).unsqueeze(0);
+  Tensor f = at::sin(i * 12.9898 + j * 78.233) * 43758.5453;
+  f = f - f.floor();  // in [0, 1)
+  return (0.5 + f) * at::where((f * 1024).floor().remainder(2).eq(0), at::ones_like(f), -at::ones_like(f));
 }
 // modes 2 and 3 for one chunk, or an empty vector when the chunk cannot be done this way
 Vec derive_rows(Chunk& ch, int mode, const Tensor& p0, const Tensor& psi0, const Tensor& M) {
@@ -968,8 +987,17 @@ Vec derive_rows(Chunk& ch, int mode, const Tensor& p0, const Tensor& psi0, const
         // the two Hessians are taken with the nodes held fixed, so they must agree at any nodes: keep x (a new mode at the
         // moved point could fail)
         Tensor psi = psi_c.clone().requires_grad_(true);
-        Tensor Hs = rows_hess(c, x, ch.logw, p0.detach(), psi, false).detach(), Hr = fixed_hess(c, x, ch.logw, p0, psi_c);
-        double d = (Hs - Hr).abs().max().item<double>(), sc = 1 + Hr.abs().max().item<double>();
+        Tensor Hs = rows_hess(c, x, ch.logw, p0.detach(), psi, false).detach();
+        double d, sc;
+        if (Hs.size(0) <= 4) {
+          Tensor Hr = fixed_hess(c, x, ch.logw, p0, psi_c);
+          d = (Hs - Hr).abs().max().item<double>(), sc = 1 + Hr.abs().max().item<double>();
+        } else {
+          Tensor V = probe_vectors(Hs.size(0), 3, Hs.options());
+          Tensor HV = fixed_hess_times(c, x, ch.logw, p0, psi_c, V);
+          d = std::max((Hs.matmul(V) - HV).abs().max().item<double>(), (Hs - Hs.mT()).abs().max().item<double>());
+          sc = 1 + Hs.abs().max().item<double>();
+        }
         if (!(d <= 1e-8 * sc)) {
           ok = false;
           c.rows_why = "the row by row Hessian differs from the one taken element by element (" + std::to_string(d / sc) +
@@ -1085,7 +1113,7 @@ Vec derive(F f, int mode, const Tensor& p0, const Tensor& psi0, const Tensor& M)
   if (mode == 6) {
     Tensor g = grad(y, {p}, true, true)[0], H = at::zeros({p.size(0), p.size(0)}, p.options());
     if (g.requires_grad())
-      for (int64_t j = 0; j < p.size(0); ++j) H.select(0, j).copy_(grad(g.select(0, j), {p}, false, true)[0]);
+      for (int64_t j = 0; j < p.size(0); ++j) H.select(0, j).copy_(grad(g.select(0, j), {p}, false, j + 1 < p.size(0))[0]);
     return {H};
   }
   if (mode == 1) return {y.detach(), grad(y, {psi}, false, false)[0]};
@@ -1095,7 +1123,7 @@ Vec derive(F f, int mode, const Tensor& p0, const Tensor& psi0, const Tensor& M)
   if (mode == 2) {
     Tensor H = at::zeros({K, K}, psi.options());
     if (g.requires_grad())
-      for (int64_t j = 0; j < K; ++j) H.select(0, j).copy_(grad(g.select(0, j), {psi}, false, true)[0]);
+      for (int64_t j = 0; j < K; ++j) H.select(0, j).copy_(grad(g.select(0, j), {psi}, false, j + 1 < K)[0]);
     return {y.detach(), g.detach(), H};
   }
   Tensor s = y;
@@ -1309,7 +1337,8 @@ static Vec um_eval_vec(Marginal* m, int mode_raw, const Tensor& p, const Tensor&
             if (c.comps.size() == 1 && q0.rows_state >= 0 && q0.rows_state < 2) {
               Vec a = derive_rows(c, 2, p, psi, M);
               if (!a.empty()) {
-                Tensor Hg = general(2)[2];
+                Vec full = general(2);
+                const Tensor& Hg = full[2];
                 double d = (a[2] - Hg).abs().max().item<double>(), sc = 1 + Hg.abs().max().item<double>();
                 q0.rows_state = d <= 1e-3 * sc ? 2 : -1;
                 if (q0.rows_state < 0) q0.rows_why = "with the nodes held fixed the Hessian is off by " + std::to_string(d / sc);
@@ -1319,9 +1348,10 @@ static Vec um_eval_vec(Marginal* m, int mode_raw, const Tensor& p, const Tensor&
                                 q0.rows_state > 0 ? "accurate" : q0.rows_why.c_str(), d / sc);
                   um_log(buf);
                 }
+                if (mode == 2) res[i] = q0.rows_state > 0 ? a : full;  // this mode is done: keep what was computed
               }
             }
-            res[i] = derive_rows(c, mode, p, psi, M);
+            if (res[i].empty()) res[i] = derive_rows(c, mode, p, psi, M);
           }
           bool used = false;
           if (fixed_p) {

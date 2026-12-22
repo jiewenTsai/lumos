@@ -117,5 +117,5 @@ test_that("lumos_optimize dispatches on the embedding; R psi engines work; a rel
   f <- tempfile(fileext = ".rds")
   saveRDS(es, f)
   es2 <- readRDS(f)
-  expect_error(es2$eval(par), "not live")
+  expect_error(es2$eval(par), "lumos_save")
 })

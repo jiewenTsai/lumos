@@ -33,7 +33,9 @@
 
 #include <R_ext/Print.h>
 #include <cstdlib>
+#include <map>
 #include <memory>
+#include <mutex>
 #include <stdexcept>
 #include <string>
 #include <unordered_map>
@@ -73,7 +75,15 @@ struct Op {
   explicit Op(c10::OperatorHandle h) : handle(std::move(h)) {}
 };
 
+// Which argument of each operator is cut (see TapeCut), worked out once per (parameter input, latent input)
+struct CutPlan {
+  std::vector<int> arg;  // per operator: index of the argument to expand, or -1
+  std::string why;       // non-empty: the tape cannot be cut there (arg is then all -1)
+};
+
 struct Tape {
+  std::mutex cut_mu;  // guards cut_plans (several threads replay one tape)
+  std::map<std::pair<int, int>, std::shared_ptr<const CutPlan>> cut_plans;
   int n_inputs = 0;
   int n_slots = 0;
   // constants: static slots that replayed operators read, or static outputs (folded values)
@@ -363,15 +373,56 @@ std::vector<at::Tensor> tape_replay_cut(void* h, const std::vector<at::Tensor>& 
 std::vector<at::Tensor> tape_replay(void* h, const std::vector<at::Tensor>& inputs) {
   return tape_replay_cut(h, inputs, nullptr);
 }
+static std::shared_ptr<const CutPlan> cut_plan(Tape* t, int i_par, int i_lat) {
+  std::lock_guard<std::mutex> lk(t->cut_mu);
+  auto& at_key = t->cut_plans[{i_par, i_lat}];
+  if (at_key) return at_key;
+  auto pl = std::make_shared<CutPlan>();
+  pl->arg.assign(t->ops.size(), -1);
+  std::vector<int> dep(t->n_slots, 0);
+  for (int i = 0; i < t->n_inputs && i < 30; ++i) dep[i] = 1 << i;
+  const int P = 1 << i_par, U = 1 << i_lat;
+  for (size_t k = 0; k < t->ops.size() && pl->why.empty(); ++k) {
+    const Op& op = t->ops[k];
+    int all = 0, n_site = 0, cut_arg = -1;
+    for (const Arg& a : op.args)
+      for (int sl : a.slots)
+        if (sl >= 0) all |= dep[sl];
+    if (all & U)
+      for (size_t j = 0; j < op.args.size(); ++j)
+        for (int sl : op.args[j].slots)
+          if (sl >= 0 && (dep[sl] & P) && !(dep[sl] & U)) {
+            ++n_site;
+            cut_arg = (int)j;
+          }
+    if (n_site > 0) {
+      std::string nm = c10::toString(op.handle.operator_name());
+      bool ok = n_site == 1 && cut_arg < 2 && op.args.size() >= 2 && op.args[0].kind == A_TENSOR &&
+                op.args[1].kind == A_TENSOR && !op.args[0].written && !op.args[1].written &&
+                (nm == "aten::sub.Tensor" || nm == "aten::add.Tensor" || nm == "aten::mul.Tensor" || nm == "aten::div.Tensor");
+      if (!ok) pl->why = "operator " + nm + " is not an elementwise operator of two tensors";
+    }
+    pl->arg[k] = cut_arg;
+    for (const Arg& a : op.args)
+      if (a.written)
+        for (int sl : a.slots)
+          if (sl >= 0) dep[sl] |= all;
+    for (const Out& o : op.outs)
+      for (int sl : o.slots) dep[sl] |= all;
+  }
+  if (!pl->why.empty()) pl->arg.assign(t->ops.size(), -1);
+  at_key = pl;
+  return pl;
+}
 std::vector<at::Tensor> tape_replay_cut(void* h, const std::vector<at::Tensor>& inputs, TapeCut* cut) {
   auto* t = static_cast<Tape*>(h);
-  std::vector<int> dep;
-  if (cut) {
-    dep.assign(t->n_slots, 0);
-    for (int i = 0; i < t->n_inputs && i < 30; ++i) dep[i] = 1 << i;
-  }
   if (!t->error.empty()) throw std::runtime_error("tape cannot be replayed: " + t->error);
   if ((int)inputs.size() != t->n_inputs) throw std::runtime_error("tape: wrong number of inputs");
+  std::shared_ptr<const CutPlan> plan;
+  if (cut) {
+    plan = cut_plan(t, cut->i_par, cut->i_lat);
+    cut->why = plan->why;
+  }
   std::vector<at::Tensor> slots(t->n_slots);
   for (int i = 0; i < t->n_inputs; ++i) slots[i] = inputs[i];
   for (size_t k = 0; k < t->consts.size(); ++k) {
@@ -383,34 +434,7 @@ std::vector<at::Tensor> tape_replay_cut(void* h, const std::vector<at::Tensor>& 
   for (const Op& op : t->ops) {
     stack.clear();
     stack.reserve(op.args.size());
-    int cut_arg = -1;
-    if (cut) {
-      int all = 0, P = 1 << cut->i_par, U = 1 << cut->i_lat, n_site = 0;
-      for (const Arg& a : op.args)
-        for (int sl : a.slots)
-          if (sl >= 0) all |= dep[sl];
-      if (all & U)
-        for (size_t j = 0; j < op.args.size(); ++j)
-          for (int sl : op.args[j].slots)
-            if (sl >= 0 && (dep[sl] & P) && !(dep[sl] & U)) {
-              ++n_site;
-              cut_arg = (int)j;
-            }
-      if (n_site > 0 && cut->why.empty()) {
-        std::string nm = c10::toString(op.handle.operator_name());
-        bool ok = n_site == 1 && cut_arg < 2 && op.args.size() >= 2 && op.args[0].kind == A_TENSOR &&
-                  op.args[1].kind == A_TENSOR && !op.args[0].written && !op.args[1].written &&
-                  (nm == "aten::sub.Tensor" || nm == "aten::add.Tensor" || nm == "aten::mul.Tensor" || nm == "aten::div.Tensor");
-        if (!ok) cut->why = "operator " + nm + " is not an elementwise operator of two tensors";
-      }
-      if (!cut->why.empty()) cut_arg = -1;
-      for (const Arg& a : op.args)
-        if (a.written)
-          for (int sl : a.slots)
-            if (sl >= 0) dep[sl] |= all;
-      for (const Out& o : op.outs)
-        for (int sl : o.slots) dep[sl] |= all;
-    }
+    const int cut_arg = plan ? plan->arg[&op - t->ops.data()] : -1;
     for (const Arg& a : op.args) stack.push_back(build_arg(a, slots));
     if (cut_arg >= 0) {
       const at::Tensor& a0 = slots[op.args[cut_arg].slots[0]];
@@ -444,10 +468,6 @@ std::vector<at::Tensor> tape_replay_cut(void* h, const std::vector<at::Tensor>& 
         for (size_t j = 0; j < o.slots.size() && j < l.size(); ++j) slots[o.slots[j]] = l.get(j);
       }
     }
-  }
-  if (cut && !cut->why.empty()) {
-    cut->pre.clear();
-    cut->wide.clear();
   }
   std::vector<at::Tensor> res;
   for (int s : t->out_slots) res.push_back(slots[s]);
