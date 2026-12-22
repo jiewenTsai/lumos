@@ -1,4 +1,4 @@
-# lumos (development version)
+# lumos 0.8.9
 
 - Installation: when the installed torch has no `build-version` file (seen on macOS), `configure` no longer falls back to
   the build without the function transforms; it reads the libtorch version from `torch/version.h`, and so does the check
