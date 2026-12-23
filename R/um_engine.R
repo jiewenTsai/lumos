@@ -609,7 +609,7 @@ um_dbg_mem <- function(tag) {
   message(sprintf("[mem] %-26s rss %6.0f MB  peak %6.0f MB", tag, g("^VmRSS"), g("^VmHWM")))
 }
 
-um_engine_d0 <- function(lj = NULL, data = list(), prior = NULL, n_unit = 0L) {
+um_engine_d0 <- function(lj = NULL, data = list(), prior = NULL, n_unit = 0L, nz_pattern = NULL) {
   ljs <- if (is.null(lj)) NULL else if (is.function(lj)) list(lj) else lj
   has_cls <- !is.null(ljs) && length(ljs) > 0L
   if (has_cls) {
@@ -741,12 +741,43 @@ um_engine_d0 <- function(lj = NULL, data = list(), prior = NULL, n_unit = 0L) {
   # 該處元素由對稱性從稠密欄取得（權重加倍）。第一次使用時和稠密算法比對，不一致或顏色數超過 q / 2 就不用
   colour_cache <- new.env(parent = emptyenv())
   lg_checked <- new.env(parent = emptyenv())
+  n_dense_probe <- 0L
+  resolve_nz_pattern <- function(pat, q) {
+    if (is.null(pat) || q < 1L) return(NULL)
+    if (is.matrix(pat) && nrow(pat) == q && ncol(pat) == q) {
+      nz <- (pat != 0)
+      nz[is.na(nz)] <- FALSE
+      nz <- nz | t(nz)
+      diag(nz) <- TRUE
+      return(nz)
+    }
+    if (inherits(pat, "sparseMatrix") && nrow(pat) == q && ncol(pat) == q) {
+      nz <- as.matrix(pat != 0)
+      nz[is.na(nz)] <- FALSE
+      nz <- nz | t(nz)
+      diag(nz) <- TRUE
+      return(nz)
+    }
+    if (is.list(pat) && identical(as.integer(pat$q %||% -1L), as.integer(q)) && !is.null(pat$i) && !is.null(pat$j)) {
+      ii <- as.integer(pat$i)
+      jj <- as.integer(pat$j)
+      ok <- !is.na(ii) & !is.na(jj) & ii >= 1L & ii <= q & jj >= 1L & jj <= q
+      nz <- matrix(FALSE, q, q)
+      if (any(ok)) {
+        nz[cbind(ii[ok], jj[ok])] <- TRUE
+        nz[cbind(jj[ok], ii[ok])] <- TRUE
+      }
+      diag(nz) <- TRUE
+      return(nz)
+    }
+    NULL
+  }
   colour_plan <- function(tp, th_v, ps_v, key) {
     if (exists(key, envir = colour_cache, inherits = FALSE)) return(get(key, envir = colour_cache, inherits = FALSE))
     plan <- NULL
     if (!nzchar(Sys.getenv("LUMOS_NO_COLOUR"))) {
-      # 型樣取一個固定擾動的點（起始值 ψ 全為 0 等常有恰好為 0 的元素），只求一次稠密的 H。
-      # 再用隨機向量的 Hessian 乘積檢查：目前的點與擾動點都要相符。不符就把目前的點的非零元素也併進型樣，再檢查一次
+      # 若上層已提供靜態稀疏型樣 nz_pattern，先直接著色並用 3 個擬隨機向量 HVP 驗收（略過昂貴的擾動點稠密 H）。
+      # 未提供、驗收不通過或太密時，自動退回擾動點求一次稠密 H 探測。
       um_dbg_mem("plan: before")
       q <- ps_v$numel()
       jit <- function(v, s) if (v$numel()) v + torch_sin(torch_arange(1, v$numel(), dtype = v$dtype, device = v$device) * 12.9898 + 78.233) * s else v
@@ -757,21 +788,45 @@ um_engine_d0 <- function(lj = NULL, data = list(), prior = NULL, n_unit = 0L) {
         if (ok) pl$check <- list(th = th_j, ps = ps_j)
         if (ok) pl
       }
-      Hj <- tryCatch(as.matrix(hess_dense_chunked(tp, th_j, ps_j)$cpu()), error = \(e) NULL)
-      um_dbg_mem("plan: dense H")
-      if (!is.null(Hj) && all(is.finite(Hj))) {
-        first <- colour_make(Hj != 0, ps_v$device)
-        plan <- good(first)
-        # 型樣變大只會需要更多顏色：第一個型樣就太密時不必再試
-        if (is.null(plan) && !is.null(first)) {
-          Hm <- as.matrix(hess_dense_chunked(tp, th_v, ps_v)$cpu())
-          plan <- good(colour_make(Hm != 0 | Hj != 0, ps_v$device))
+      nz_hint <- resolve_nz_pattern(nz_pattern, q)
+      if (!is.null(nz_hint)) {
+        cand <- colour_make(nz_hint, ps_v$device)
+        plan <- good(cand)
+        if (!is.null(plan)) {
+          plan$source <- "hint"
+          um_dbg_mem("plan: hint ok")
+        }
+      }
+      if (is.null(plan)) {
+        n_dense_probe <<- n_dense_probe + 1L
+        Hj <- tryCatch(as.matrix(hess_dense_chunked(tp, th_j, ps_j)$cpu()), error = \(e) NULL)
+        um_dbg_mem("plan: dense H")
+        if (!is.null(Hj) && all(is.finite(Hj))) {
+          first <- colour_make(Hj != 0, ps_v$device)
+          plan <- good(first)
+          if (!is.null(plan)) plan$source <- "dense"
+          # 型樣變大只會需要更多顏色：第一個型樣就太密時不必再試
+          if (is.null(plan) && !is.null(first)) {
+            n_dense_probe <<- n_dense_probe + 1L
+            Hm <- as.matrix(hess_dense_chunked(tp, th_v, ps_v)$cpu())
+            plan <- good(colour_make(Hm != 0 | Hj != 0, ps_v$device))
+            if (!is.null(plan)) plan$source <- "dense"
+          }
         }
       }
       um_dbg_mem("plan: checked")
     }
     assign(key, plan, envir = colour_cache)
     plan
+  }
+  colour_info <- function() {
+    ks <- ls(envir = colour_cache, all.names = TRUE)
+    if (length(ks) == 0L) return(NULL)
+    pl <- get(ks[1L], envir = colour_cache, inherits = FALSE)
+    if (is.null(pl)) {
+      return(list(used = FALSE, source = "none", nc = NA_integer_, n_dense_probe = n_dense_probe))
+    }
+    list(used = TRUE, source = pl$source %||% "dense", nc = as.integer(pl$nc), n_dense_probe = n_dense_probe)
   }
   # 由非零型樣 nz 著色。顏色數超過 q / 2 時回傳 NULL
   colour_make <- function(nz, device) {
@@ -970,6 +1025,7 @@ um_engine_d0 <- function(lj = NULL, data = list(), prior = NULL, n_unit = 0L) {
   }
 
   list(eval = eval, eval_t = eval_t, pass = pass, hess = hess, fgh_psi = fgh_psi, laplace_grad = laplace_grad,
+       colour_info = colour_info,
        d = 0L, n_unit = as.integer(n_unit), embed = "solved", objective = "mml",
        nodes = list(M = 1L, K = 1L, d = 0L), backend = "r")
 }
@@ -1072,6 +1128,7 @@ lumos_um_engine <- function(lj, data, d, nodes, par, psi = character(), chunk = 
         r[[1L]]
       }
       out$hess_used <- function() used
+      out$hess_why <- function() lumos_unit_marginal_rows_why(f, 0L)
       out$um_fn <- f
       out$vec <- vec
       out$like_p <- like_p
@@ -1093,6 +1150,7 @@ lumos_um_engine <- function(lj, data, d, nodes, par, psi = character(), chunk = 
       }
     }
     out$um_fn <- f
+    out$rows_why <- function() lumos_unit_marginal_rows_why(f, 1L)
     out$vec <- vec
     out$like_p <- like_p
     out$like_s <- like_s

@@ -128,7 +128,7 @@ um_psi <- function(eng, psi, hess = c("exact", "fixed")) {
     out$g <- as.numeric(a$th - b$th)
     out
   }
-  list(eval = eval, inner = inner, gh = gh, psi = psi, hess = hess)
+  list(eval = eval, inner = inner, gh = gh, psi = psi, hess = hess, colour_info = eng$colour_info)
 }
 
 

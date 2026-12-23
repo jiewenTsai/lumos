@@ -16,7 +16,7 @@ lumos_setup <- function(module, embedding = c("solved", "learned"), objective = 
                        d = NULL, points = NULL, K = NULL, M = 1L, seed = 1L, psi = NULL, backend = c("auto", "r", "cpp"),
                        nodes = c("auto", "grid", "halton"), k_tol = 0.05, k_max = 4096L, k_units = 4096L,
                        refine = c("one_step", "none"), iwvi = list(), hessian = c("auto", "fixed", "exact"),
-                       node_scale = 1.3) {
+                       node_scale = 1.3, nz_pattern = NULL) {
   if (inherits(module, "um_refused")) stop("lumos: the model could not be turned into a function: ", attr(module, "why"), call. = FALSE)
   fm <- um_is_fun_model(module)
   if (!fm && !inherits(module, "nn_module_generator")) stop("lumos: `module` must be an nn_module generator or a list with lj, par and data", call. = FALSE)
@@ -35,6 +35,7 @@ lumos_setup <- function(module, embedding = c("solved", "learned"), objective = 
     # hessian = "auto"（預設）：節點數足夠時（格點 >= 7 點或 Halton K >= 256）採節點固定逐列算法（TE316 格點真值確認高維 Halton 下更準且快 2-3 倍），
     # 節點數少、有 ψ 層或非 C++ 後端時自動用 "exact"。"fixed" 與 "exact" 可顯式指定
     hessian = match.arg(hessian), node_scale = as.numeric(node_scale),
+    nz_pattern = nz_pattern %||% (if (fm) module$psi_nz_pattern),
     psi = psi %||% (if (fm) module$psi) %||% character(), backend = match.arg(backend), hparams = list()), class = "um_spec")
 }
 um_is_fun_model <- function(x) {
@@ -311,7 +312,7 @@ lumos_fit <- function(spec, data, chunk = 1000L, maxit = 500L, callbacks = list(
   # 統一的介面：eval(par, grad) 回傳 f、g（外層參數，向量）、par（ψ 已更新）、H（ψ 的 Hessian）。hess(par) 只在沒有 ψ 時有
   make <- function(points = NULL, obj = spec$objective, be = backend, nd = NULL) {
     if (spec$d == 0L) {
-      eng <- um_engine_d0(lj = lj, data = data, prior = prior, n_unit = n)
+      eng <- um_engine_d0(lj = lj, data = data, prior = prior, n_unit = n, nz_pattern = spec$nz_pattern)
       if (length(psi)) return(c(um_psi(eng, psi, hess = "exact"), list(th = th, backend = "r")))
       return(list(th = th, psi = psi, backend = "r", hess = function(par) eng$hess(par),
         eval = function(par, grad = TRUE) {
@@ -351,6 +352,10 @@ lumos_fit <- function(spec, data, chunk = 1000L, maxit = 500L, callbacks = list(
         # lumos 是一塊一塊決定的：全部的塊都用上才記 "fixed"，一塊都沒用上記 "exact"，其餘記 "mixed"
         u <- if (is.function(eng$hess_used)) eng$hess_used()
         ctx$records$hessian <- if (is.null(u) || u[1L] == u[2L]) "fixed" else if (u[1L] == 0) "exact" else "mixed"
+        if (!identical(ctx$records$hessian, "fixed") && is.function(eng$hess_why)) {
+          wh <- eng$hess_why()
+          if (length(wh)) ctx$records$hessian_why <- wh
+        }
         return(H)
       }
     }
@@ -620,6 +625,14 @@ lumos_fit <- function(spec, data, chunk = 1000L, maxit = 500L, callbacks = list(
     }
   }
   ctx$engine <- eng
+  if (!is.null(eng) && is.function(eng$colour_info)) {
+    ci <- eng$colour_info()
+    if (!is.null(ci)) ctx$records$psi_colour <- ci
+  }
+  if (!is.null(eng) && is.function(eng$rows_why)) {
+    rw <- eng$rows_why()
+    if (length(rw)) ctx$records$psi_rows_why <- rw
+  }
   call_cb("on_fit_end")
   # 把估計值寫回模組，之後可以照平常的 nn_module 使用
   if (!is.null(m)) with_no_grad(for (nm in names(fit$par)) m$parameters[[nm]]$copy_(fit$par[[nm]]))

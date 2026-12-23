@@ -77,8 +77,9 @@ struct Op {
 
 // Which argument of each operator is cut (see TapeCut), worked out once per (parameter input, latent input)
 struct CutPlan {
-  std::vector<int> arg;  // per operator: index of the argument to expand, or -1
-  std::string why;       // non-empty: the tape cannot be cut there (arg is then all -1)
+  std::vector<int> arg;   // per operator: index of the argument to expand/cut, or -1
+  std::vector<int> kind;  // per operator: 0 = none, 1 = elementwise, 2 = matmul/mm/bmm
+  std::string why;        // non-empty: the tape cannot be cut there (arg is then all -1)
 };
 
 struct Tape {
@@ -379,6 +380,7 @@ static std::shared_ptr<const CutPlan> cut_plan(Tape* t, int i_par, int i_lat) {
   if (at_key) return at_key;
   auto pl = std::make_shared<CutPlan>();
   pl->arg.assign(t->ops.size(), -1);
+  pl->kind.assign(t->ops.size(), 0);
   std::vector<int> dep(t->n_slots, 0);
   for (int i = 0; i < t->n_inputs && i < 30; ++i) dep[i] = 1 << i;
   const int P = 1 << i_par, U = 1 << i_lat;
@@ -397,12 +399,19 @@ static std::shared_ptr<const CutPlan> cut_plan(Tape* t, int i_par, int i_lat) {
           }
     if (n_site > 0) {
       std::string nm = c10::toString(op.handle.operator_name());
-      bool ok = n_site == 1 && cut_arg < 2 && op.args.size() >= 2 && op.args[0].kind == A_TENSOR &&
-                op.args[1].kind == A_TENSOR && !op.args[0].written && !op.args[1].written &&
-                (nm == "aten::sub.Tensor" || nm == "aten::add.Tensor" || nm == "aten::mul.Tensor" || nm == "aten::div.Tensor");
-      if (!ok) pl->why = "operator " + nm + " is not an elementwise operator of two tensors";
+      bool base_ok = n_site == 1 && cut_arg < 2 && op.args.size() >= 2 && op.args[0].kind == A_TENSOR &&
+                     op.args[1].kind == A_TENSOR && !op.args[0].written && !op.args[1].written;
+      bool is_ew = base_ok &&
+                   (nm == "aten::sub.Tensor" || nm == "aten::add.Tensor" || nm == "aten::mul.Tensor" || nm == "aten::div.Tensor");
+      bool is_mm = base_ok && op.args.size() == 2 && op.outs.size() == 1 && op.outs[0].kind == A_TENSOR &&
+                   (nm == "aten::matmul" || nm == "aten::mm" || nm == "aten::bmm");
+      if (!is_ew && !is_mm) {
+        pl->why = "operator " + nm + " is not an elementwise or matmul operator of two tensors";
+      } else {
+        pl->arg[k] = cut_arg;
+        pl->kind[k] = is_ew ? 1 : 2;
+      }
     }
-    pl->arg[k] = cut_arg;
     for (const Arg& a : op.args)
       if (a.written)
         for (int sl : a.slots)
@@ -410,7 +419,10 @@ static std::shared_ptr<const CutPlan> cut_plan(Tape* t, int i_par, int i_lat) {
     for (const Out& o : op.outs)
       for (int sl : o.slots) dep[sl] |= all;
   }
-  if (!pl->why.empty()) pl->arg.assign(t->ops.size(), -1);
+  if (!pl->why.empty()) {
+    pl->arg.assign(t->ops.size(), -1);
+    pl->kind.assign(t->ops.size(), 0);
+  }
   at_key = pl;
   return pl;
 }
@@ -434,7 +446,87 @@ std::vector<at::Tensor> tape_replay_cut(void* h, const std::vector<at::Tensor>& 
   for (const Op& op : t->ops) {
     stack.clear();
     stack.reserve(op.args.size());
-    const int cut_arg = plan ? plan->arg[&op - t->ops.data()] : -1;
+    const size_t op_idx = (size_t)(&op - t->ops.data());
+    const int cut_arg = plan ? plan->arg[op_idx] : -1;
+    const int cut_kind = plan ? plan->kind[op_idx] : 0;
+    if (cut_arg >= 0 && cut_kind == 2) {
+      // Matrix product cut (aten::matmul / aten::mm / aten::bmm): expand the P-only factor per (unit, node, ...)
+      // while keeping pre broadcast-compatible with wide so rows_setup can map wide back to pre.
+      const at::Tensor& a0 = slots[op.args[cut_arg].slots[0]];
+      const at::Tensor& b0 = slots[op.args[1 - cut_arg].slots[0]];
+      auto run_mm_cut = [&]() -> at::Tensor {
+        at::Tensor pre_v, w, out;
+        if (cut_arg == 1) {
+          // b0 @ a0
+          if (b0.dim() >= 2 && a0.dim() >= 2) {
+            auto b_batch = b0.sizes().slice(0, b0.dim() - 2);
+            auto a_batch = a0.sizes().slice(0, a0.dim() - 2);
+            auto out_batch = at::infer_size(a_batch, b_batch);
+            std::vector<int64_t> wide_sz(out_batch.begin(), out_batch.end());
+            wide_sz.push_back(b0.size(-2));
+            wide_sz.push_back(b0.size(-1));
+            wide_sz.push_back(a0.size(-1));
+            pre_v = a0.unsqueeze(-3);
+            w = pre_v.expand(wide_sz);
+            out = at::matmul(b0.unsqueeze(-2), w).squeeze(-2);
+          } else if (b0.dim() >= 1 && a0.dim() == 1) {
+            pre_v = a0;
+            w = pre_v.expand(b0.sizes());
+            out = (b0 * w).sum(-1);
+          } else {
+            // b0.dim() == 1 && a0.dim() >= 2
+            pre_v = a0;
+            w = pre_v.expand(a0.sizes());
+            out = at::matmul(b0, w);
+          }
+        } else {
+          // cut_arg == 0: a0 @ b0
+          if (a0.dim() >= 2 && b0.dim() >= 2) {
+            auto a_batch = a0.sizes().slice(0, a0.dim() - 2);
+            auto b_batch = b0.sizes().slice(0, b0.dim() - 2);
+            auto out_batch = at::infer_size(a_batch, b_batch);
+            std::vector<int64_t> wide_sz(out_batch.begin(), out_batch.end());
+            wide_sz.push_back(b0.size(-1));
+            wide_sz.push_back(a0.size(-2));
+            wide_sz.push_back(a0.size(-1));
+            pre_v = a0.unsqueeze(-3);
+            w = pre_v.expand(wide_sz);
+            out = at::matmul(w, b0.transpose(-2, -1).unsqueeze(-1)).squeeze(-1).transpose(-2, -1);
+          } else if (a0.dim() == 1 && b0.dim() >= 2) {
+            pre_v = a0.unsqueeze(-1);
+            w = pre_v.expand(b0.sizes());
+            out = (w * b0).sum(-2);
+          } else if (a0.dim() >= 2 && b0.dim() == 1) {
+            pre_v = a0;
+            w = pre_v.expand(a0.sizes());
+            out = at::matmul(w, b0);
+          } else {
+            // 1D @ 1D
+            pre_v = a0;
+            w = pre_v.expand(b0.sizes());
+            out = (w * b0).sum(-1);
+          }
+        }
+        cut->pre.push_back(pre_v);
+        cut->wide.push_back(w);
+        return out;
+      };
+      try {
+        if (op.no_grad) {
+          c10::NoGradGuard ng;
+          slots[op.outs[0].slots[0]] = run_mm_cut();
+        } else {
+          slots[op.outs[0].slots[0]] = run_mm_cut();
+        }
+      } catch (const std::exception& e) {
+        std::string msg = e.what();
+        size_t pos = msg.find("\nException raised");
+        if (pos != std::string::npos) msg.resize(pos);
+        throw std::runtime_error(msg + " [tape operator " + std::to_string(op_idx + 1) + ": " +
+                                 c10::toString(op.handle.operator_name()) + "]");
+      }
+      continue;
+    }
     for (const Arg& a : op.args) stack.push_back(build_arg(a, slots));
     if (cut_arg >= 0) {
       const at::Tensor& a0 = slots[op.args[cut_arg].slots[0]];

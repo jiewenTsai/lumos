@@ -94,11 +94,16 @@ lumos_unit_marginal <- function(chunks, p, psi = NULL, extra = NULL, threads = 1
     lapply(chunks, `[[`, "nodes"), lapply(chunks, `[[`, "logw")))
   live <- um_live(make(), make, p)
   modes <- c(f = 0L, fg = 1L, fgh = 2L, outer = 3L, cross = 4L, gp = 5L, hess = 6L, hess_fixed = 7L, fgp = 8L, laplace_psi = 9L, laplace_psi_f = 10L, unit_post = 11L, unit_sir = 12L)
-  function(mode, p, psi = NULL, M = NULL) {
+  out_fn <- function(mode, p, psi = NULL, M = NULL) {
     stopifnot(mode %in% names(modes))
     if (mode %in% c("outer", "cross") && is.null(M)) stop("lumos_unit_marginal: mode \"", mode, "\" needs `M`", call. = FALSE)
     .Call(C_lumos_um_eval, live(), modes[[mode]] + if (isTRUE(rows)) 16L else 0L, p, psi %||% none, M, as.integer(threads))
   }
+  attr(out_fn, "um_live") <- live
+  attr(out_fn, "um_rows") <- isTRUE(rows)
+  attr(out_fn, "um_none") <- none
+  attr(out_fn, "um_threads") <- as.integer(threads)
+  out_fn
 }
 
 # One tape for every chunk, with the data as inputs (exp-advb, 2026-12-18; not exported).
@@ -210,6 +215,13 @@ um_out_fn <- function(live, threads, rows, none) {
   attr(out_fn, "um_none") <- none
   attr(out_fn, "um_threads") <- as.integer(threads)
   out_fn
+}
+
+# Diagnostic reasons why row-by-row Hessian fell back on any chunk (ip = 0 for outer p, ip = 1 for psi).
+lumos_unit_marginal_rows_why <- function(fn, ip = 0L) {
+  live <- attr(fn, "um_live", exact = TRUE)
+  if (is.null(live)) return(character())
+  .Call(C_lumos_um_rows_why, live(), as.integer(ip))
 }
 
 # A second unit marginal over the same recording and data, with its own mode cache (not exported).

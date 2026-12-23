@@ -47,6 +47,7 @@ std::vector<void*> core_um_eval(void* h, int mode, void* p, void* psi, void* m, 
 std::vector<std::vector<void*>> core_um_eval_batch(const std::vector<void*>& hs, int mode,
                                                    const std::vector<void*>& ps, const std::vector<void*>& psis,
                                                    const std::vector<void*>& ms, int threads);
+std::vector<std::string> core_um_rows_why(void* h, int ip);
 std::vector<std::string> core_um_take_msgs();
 
 // C++ exceptions become R errors after the C++ frames have unwound.
@@ -444,6 +445,18 @@ SEXP lumos_um_eval_batch(SEXP handles, SEXP mode, SEXP p_list, SEXP psi_list, SE
   return out;
 }
 
+SEXP lumos_um_rows_why(SEXP h, SEXP ip) {
+  void* hp = um_ptr(h);
+  std::vector<std::string> res;
+  LUMOS_BEGIN
+  res = core_um_rows_why(hp, Rf_asInteger(ip));
+  LUMOS_END
+  SEXP out = PROTECT(Rf_allocVector(STRSXP, res.size()));
+  for (size_t j = 0; j < res.size(); ++j) SET_STRING_ELT(out, j, Rf_mkChar(res[j].c_str()));
+  UNPROTECT(1);
+  return out;
+}
+
 static const R_CallMethodDef call_methods[] = {
     {"lumos_ptr_live", (DL_FUNC)&lumos_ptr_live, 1},
     {"lumos_ptr_key", (DL_FUNC)&lumos_ptr_key, 1},
@@ -453,6 +466,7 @@ static const R_CallMethodDef call_methods[] = {
     {"lumos_um_new_data", (DL_FUNC)&lumos_um_new_data, 10},
     {"lumos_um_clone", (DL_FUNC)&lumos_um_clone, 1},
     {"lumos_um_learned", (DL_FUNC)&lumos_um_learned, 6},
+    {"lumos_um_rows_why", (DL_FUNC)&lumos_um_rows_why, 2},
     {"lumos_fwad_enter", (DL_FUNC)&lumos_fwad_enter, 0},
     {"lumos_fwad_exit", (DL_FUNC)&lumos_fwad_exit, 1},
     {"lumos_fwd_grad_enabled", (DL_FUNC)&lumos_fwd_grad_enabled, 0},

@@ -104,6 +104,7 @@ using Vec = std::vector<Tensor>;
 struct RowsPool {
   std::mutex mu;
   std::atomic<int> outer{0};  // row by row Hessian in p: 0 not tried, 1 usable, -1 not usable
+  std::string outer_why;      // first recorded reason why outer rows_hess fell back (guarded by mu)
   std::atomic<int> couple[2] = {{-1}, {-1}};  // per input (p, psi): elements of one cell couple (-1 not known, 0 no, 1 yes)
   std::vector<std::vector<Vec>> sets;
 };
@@ -115,6 +116,7 @@ struct Comp {
   // derivatives in psi row by row (rows_hess)
   int rows_state = 0;  // 0 not tried, 1 usable, -1 not usable
   std::string rows_why;
+  std::string outer_why;
   std::shared_ptr<RowsPool> pool;  // shared by the chunks of a marginal made with the data as inputs, or null
   // per cut tensor, before it is spread over the nodes: the place of every element [E], column of psi [R, m], d/dpsi [R, m]
   Vec rows_ridx, rows_pcol, rows_pjac;
@@ -598,14 +600,18 @@ bool rows_setup(Comp& c, const Tensor& x, const Tensor& logw, const Tensor& p0, 
     return false;
   }
   int64_t n = lj.size(0), Q = lj.size(1), K = par.size(0);
-  // the main shape: the one with the most elements. Tensors of another shape are odd (p only)
+  // the main shape: the one with the most elements. Tensors laid out [unit, node, ...] share the cell structure even
+  // when their trailing slot counts differ (e.g. MIRT loadings [n, Q, D, J] beside intercepts [n, Q, J]); other shapes
+  // are odd (p only).
   size_t main = 0;
   for (size_t b = 1; b < cut.wide.size(); ++b)
     if (cut.wide[b].numel() > cut.wide[main].numel()) main = b;
+  auto is_nq = [&](const Tensor& t) { return t.dim() >= 2 && t.size(0) == n && t.size(1) == Q; };
+  bool main_nq = is_nq(cut.wide[main]);
   c.rows_odd.assign(cut.wide.size(), 0);
   c.rows_pJ.assign(cut.wide.size(), Tensor());
   for (size_t b = 0; b < cut.wide.size(); ++b)
-    if (cut.wide[b].sizes() != cut.wide[main].sizes()) {
+    if (cut.wide[b].sizes() != cut.wide[main].sizes() && !(main_nq && is_nq(cut.wide[b]))) {
       if (ip == 1) {
         c.rows_why = "the tensors that carry psi have different shapes";
         return false;
@@ -819,7 +825,8 @@ Tensor rows_hess(const Comp& c, const Tensor& x, const Tensor& logw, const Tenso
     Tensor pie = pif.index_select(0, c.rows_cell[b]);
     for (int64_t d = 0; d < B && need_hs; ++d) {
       if (odd(d)) continue;
-      Tensor wbd = hs[d].flatten() * pie;
+      if (!c.rows_red && (slots(b) > 1 || slots(d) > 1)) continue;  // done below, per position in the cell
+      Tensor wbd = hs[d].flatten() * (d == b ? pie : pif.index_select(0, c.rows_cell[d]));
       if (c.rows_red) {
         // the columns and the derivatives in psi do not change over the nodes: sum the weights over the nodes first
         Tensor wr = at::zeros({c.rows_pcol[b].size(0)}, lj.options()).index_add(0, c.rows_ridx[b], wbd);
@@ -829,7 +836,6 @@ Tensor rows_hess(const Comp& c, const Tensor& x, const Tensor& logw, const Tenso
                                     wr * pjac[b].select(1, j) * pjac[d].select(1, j2));
         continue;
       }
-      if (slots(b) > 1 || slots(d) > 1) continue;  // done below, per position in the cell
       for (int64_t j = 0; j < c.rows_col[b].size(1); ++j)
         for (int64_t j2 = 0; j2 < c.rows_col[d].size(1); ++j2)
           flat2 = flat2.index_add(0, c.rows_col[b].select(1, j) * K1 + c.rows_col[d].select(1, j2),
@@ -1044,13 +1050,33 @@ Vec derive_rows(Chunk& ch, int mode, const Tensor& p0, const Tensor& psi0, const
 // (one more Newton step from the mode found, as fixed_nodes does). Empty when the chunk cannot be done this way.
 // The first chunk to come here compares the result with one pass per element of p, on a few units.
 Tensor hess_p_rows(Chunk& ch, const Tensor& p0, const Tensor& psi0) {
-  if (ch.comps.size() != 1 || ch.z.size(2) < 2 || ch.wm.defined()) return {};
-  const Comp& c0 = ch.comps[0];
+  auto note_why = [&](Comp& c0, const std::string& w) {
+    if (w.empty()) return;
+    c0.outer_why = w;
+    if (c0.pool) {
+      std::lock_guard<std::mutex> lk(c0.pool->mu);
+      if (c0.pool->outer_why.empty()) c0.pool->outer_why = w;
+    }
+  };
+  if (ch.comps.size() != 1) {
+    if (!ch.comps.empty()) note_why(ch.comps[0], "several latent-class components require the general Hessian");
+    return {};
+  }
+  Comp& c0 = ch.comps[0];
+  if (ch.z.size(2) < 2) {
+    note_why(c0, "fewer than 2 quadrature nodes require the general Hessian");
+    return {};
+  }
+  if (ch.wm.defined()) {
+    note_why(c0, "several node sets require the general Hessian");
+    return {};
+  }
   if (!c0.all || !c0.pool || c0.pool->outer.load() < 0 || p0.size(0) == 0) return {};
   at::AutoGradMode on(true);
   Tensor x = fixed_nodes(c0, ch.z, p0.detach(), psi0.detach(), false);
   Comp c = c0;  // the index is made for this call only: it holds at p0
   if (!rows_setup(c, x, ch.logw, p0, psi0, 0)) {
+    note_why(c0, c.rows_why);
     if (std::getenv("LUMOS_UM_ROWS_INFO")) um_log("unit marginal rows in p: " + c.rows_why + "\n");
     return {};
   }
@@ -1064,6 +1090,8 @@ Tensor hess_p_rows(Chunk& ch, const Tensor& p0, const Tensor& psi0) {
       Tensor xs = x.narrow(1, 0, m), lw = ch.logw.size(0) > 1 ? ch.logw.narrow(0, 0, m) : ch.logw;
       if (!rows_setup(s, xs, lw, p0, psi0, 0)) {
         // Sub-chunk setup failed (e.g. first 4 units all in flat tail): fall back for this chunk only without poisoning pool->outer
+        c0.outer_why = "4-unit check skipped (" + s.rows_why + ")";
+        if (c0.pool->outer_why.empty()) c0.pool->outer_why = c0.outer_why;
         if (std::getenv("LUMOS_UM_ROWS_INFO"))
           um_log("unit marginal rows in p: 4-unit check skipped (" + s.rows_why + ")\n");
         return {};
@@ -1081,6 +1109,8 @@ Tensor hess_p_rows(Chunk& ch, const Tensor& p0, const Tensor& psi0) {
       }
       if (!ok) {
         c0.pool->outer = -1;
+        c0.outer_why = "the row by row Hessian in p differs from the element by element Hessian (" + std::to_string(d / sc) + ")";
+        if (c0.pool->outer_why.empty()) c0.pool->outer_why = c0.outer_why;
         return {};
       }
       c0.pool->outer = 1;
@@ -1626,6 +1656,29 @@ std::vector<std::vector<void*>> core_um_eval_batch(const std::vector<void*>& hs,
     }
   };
   run_threads(n_thr, work);
+  return out;
+}
+
+std::vector<std::string> core_um_rows_why(void* h, int ip) {
+  auto* m = static_cast<Marginal*>(h);
+  std::vector<std::string> out;
+  auto push_unique = [&](const std::string& s) {
+    if (s.empty()) return;
+    if (std::find(out.begin(), out.end(), s) == out.end()) out.push_back(s);
+  };
+  for (const Chunk& ch : m->chunks) {
+    for (const Comp& c : ch.comps) {
+      if (ip == 0) {
+        if (c.pool) {
+          std::lock_guard<std::mutex> lk(c.pool->mu);
+          push_unique(c.pool->outer_why);
+        }
+        push_unique(c.outer_why);
+      } else {
+        push_unique(c.rows_why);
+      }
+    }
+  }
   return out;
 }
 
