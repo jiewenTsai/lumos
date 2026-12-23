@@ -107,3 +107,88 @@ lumos_tape_scope_info <- function(tape, hoist_mask = 3L) {
   v <- as.integer(.Call(C_lumos_tape_scope_info, tp, as.integer(hoist_mask)))
   stats::setNames(v, c("n_pre", "n_suf", "n_bridge"))
 }
+
+# Parse lumos_tape `ops` string lines into structured op nodes and slot edges for graph export
+tape_parse_ops <- function(ops) {
+  ops <- as.character(ops %||% character())
+  nodes <- list()
+  edges <- list()
+  slot_producer <- new.env(parent = emptyenv())
+  for (i in seq_along(ops)) {
+    ln <- trimws(ops[i])
+    if (!nzchar(ln)) next
+    # Typical format from core_tape_ops: "aten::add(t0, t1) -> t2" or "op: name [in] -> [out]"
+    parts <- strsplit(ln, "->", fixed = TRUE)[[1L]]
+    lhs <- trimws(parts[1L])
+    rhs <- if (length(parts) >= 2L) trimws(parts[2L]) else ""
+    op_nm <- sub("\\(.*", "", sub("^[0-9]+[: ]+", "", lhs))
+    in_slots <- regmatches(lhs, gregexpr("\\b[a-zA-Z][0-9]+\\b", lhs))[[1L]]
+    out_slots <- regmatches(rhs, gregexpr("\\b[a-zA-Z][0-9]+\\b", rhs))[[1L]]
+    nid <- sprintf("op_%d", i)
+    nodes[[length(nodes) + 1L]] <- data.frame(id = nid, label = sprintf("%d: %s", i, op_nm),
+      kind = "op", stringsAsFactors = FALSE)
+    for (sl in unique(in_slots)) {
+      src <- if (exists(sl, envir = slot_producer, inherits = FALSE)) get(sl, envir = slot_producer, inherits = FALSE) else paste0("in_", sl)
+      if (!exists(sl, envir = slot_producer, inherits = FALSE)) {
+        nodes[[length(nodes) + 1L]] <- data.frame(id = src, label = sl, kind = "input", stringsAsFactors = FALSE)
+        assign(sl, src, envir = slot_producer)
+      }
+      edges[[length(edges) + 1L]] <- data.frame(from = src, to = nid, label = sl, stringsAsFactors = FALSE)
+    }
+    for (sl in unique(out_slots)) assign(sl, nid, envir = slot_producer)
+  }
+  ndf <- if (length(nodes) > 0L) do.call(rbind, nodes) else data.frame(id = character(), label = character(), kind = character(), stringsAsFactors = FALSE)
+  ndf <- ndf[!duplicated(ndf$id), , drop = FALSE]
+  edf <- if (length(edges) > 0L) do.call(rbind, edges) else data.frame(from = character(), to = character(), label = character(), stringsAsFactors = FALSE)
+  list(nodes = ndf, edges = edf)
+}
+
+#' Export a recorded `lumos_tape` computation graph as Mermaid or Graphviz DOT
+#'
+#' @param tape A `lumos_tape` object returned by [lumos_tape()].
+#' @param direction Flowchart orientation: `"TD"` (default) or `"LR"`.
+#' @return A character scalar with Mermaid (`lumos_tape_mermaid`) or DOT (`lumos_tape_dot`) syntax.
+#' @export
+lumos_tape_mermaid <- function(tape, direction = c("TD", "LR")) {
+  direction <- match.arg(direction)
+  if (!inherits(tape, "lumos_tape")) stop("lumos_tape_mermaid: `tape` must come from lumos_tape()", call. = FALSE)
+  g <- tape_parse_ops(attr(tape, "ops", exact = TRUE))
+  lines <- sprintf("flowchart %s", direction)
+  for (i in seq_len(nrow(g$nodes))) {
+    lbl <- gsub("\"", "'", g$nodes$label[i], fixed = TRUE)
+    if (g$nodes$kind[i] == "input") {
+      lines <- c(lines, sprintf("  %s([\"%s\"]):::inp", g$nodes$id[i], lbl))
+    } else {
+      lines <- c(lines, sprintf("  %s[\"%s\"]:::op", g$nodes$id[i], lbl))
+    }
+  }
+  for (i in seq_len(nrow(g$edges))) {
+    lines <- c(lines, sprintf("  %s -->|%s| %s", g$edges$from[i], g$edges$label[i], g$edges$to[i]))
+  }
+  lines <- c(lines,
+    "  classDef inp fill:#E8F1FA,stroke:#2B6CB0,color:#1A365D",
+    "  classDef op fill:#F7FAFC,stroke:#4A5568,color:#1A202C")
+  paste(lines, collapse = "\n")
+}
+
+#' @rdname lumos_tape_mermaid
+#' @export
+lumos_tape_dot <- function(tape, direction = c("TB", "LR")) {
+  direction <- match.arg(direction)
+  if (!inherits(tape, "lumos_tape")) stop("lumos_tape_dot: `tape` must come from lumos_tape()", call. = FALSE)
+  g <- tape_parse_ops(attr(tape, "ops", exact = TRUE))
+  lines <- c("digraph lumos_tape {", sprintf("  rankdir=%s;", direction),
+    "  node [fontname=\"Helvetica\", fontsize=10, style=\"filled\"];")
+  for (i in seq_len(nrow(g$nodes))) {
+    lbl <- gsub("\"", "\\\"", g$nodes$label[i], fixed = TRUE)
+    if (g$nodes$kind[i] == "input") {
+      lines <- c(lines, sprintf("  %s [label=\"%s\", shape=ellipse, fillcolor=\"#E8F1FA\"];", g$nodes$id[i], lbl))
+    } else {
+      lines <- c(lines, sprintf("  %s [label=\"%s\", shape=box, fillcolor=\"#F7FAFC\"];", g$nodes$id[i], lbl))
+    }
+  }
+  for (i in seq_len(nrow(g$edges))) {
+    lines <- c(lines, sprintf("  %s -> %s [label=\"%s\"];", g$edges$from[i], g$edges$to[i], g$edges$label[i]))
+  }
+  paste(c(lines, "}"), collapse = "\n")
+}

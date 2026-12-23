@@ -53,6 +53,7 @@ SEXP lumos_um_new_data(SEXP, SEXP, SEXP, SEXP, SEXP, SEXP, SEXP, SEXP, SEXP, SEX
 SEXP lumos_um_learned(SEXP, SEXP, SEXP, SEXP, SEXP, SEXP) { return lumos_unavailable(); }
 SEXP lumos_um_clone(SEXP) { return lumos_unavailable(); }
 SEXP lumos_um_rows_why(SEXP, SEXP) { return lumos_unavailable(); }
+SEXP lumos_um_sparse_hess(SEXP, SEXP, SEXP, SEXP, SEXP, SEXP, SEXP, SEXP) { return lumos_unavailable(); }
 SEXP lumos_cvi_tri_fwd(SEXP, SEXP, SEXP, SEXP) { return lumos_unavailable(); }
 SEXP lumos_cvi_tri_bwd(SEXP, SEXP, SEXP, SEXP, SEXP) { return lumos_unavailable(); }
 SEXP lumos_cvi_batch(SEXP, SEXP, SEXP, SEXP, SEXP, SEXP, SEXP, SEXP, SEXP, SEXP, SEXP, SEXP, SEXP, SEXP) { return lumos_unavailable(); }
@@ -67,6 +68,7 @@ static const R_CallMethodDef call_methods[] = {
     {"lumos_um_clone", (DL_FUNC)&lumos_um_clone, 1},
     {"lumos_um_learned", (DL_FUNC)&lumos_um_learned, 6},
     {"lumos_um_rows_why", (DL_FUNC)&lumos_um_rows_why, 2},
+    {"lumos_um_sparse_hess", (DL_FUNC)&lumos_um_sparse_hess, 8},
     {"lumos_cvi_tri_fwd", (DL_FUNC)&lumos_cvi_tri_fwd, 4},
     {"lumos_cvi_tri_bwd", (DL_FUNC)&lumos_cvi_tri_bwd, 5},
     {"lumos_cvi_batch", (DL_FUNC)&lumos_cvi_batch, 14},

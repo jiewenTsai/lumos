@@ -61,6 +61,16 @@ struct CviBatchOut {
   std::vector<double> H_mean;
   int n_ok = 0;
 };
+struct UmSparseHessOut {
+  double f = 0.0;
+  std::vector<double> g_psi;
+  std::vector<double> H_nz;
+  int n_colors = 0;
+  int verified = 0;
+  int used_cpr = 0;
+};
+UmSparseHessOut core_um_sparse_hess(void* h, void* p_, void* psi_, const int* sparse_i, const int* sparse_j,
+                                    int M_nz, int fixed, int verify, int threads);
 CviBatchOut core_cvi_batch(const std::vector<void*>& hs, const double* p_data, int P,
                            const double* mu_perm, const int* col_ptr, const int* row_idx, const double* L_val,
                            const int* perm, const int* inv_perm, const double* Z, int q, int S,
@@ -570,6 +580,33 @@ SEXP lumos_cvi_batch(SEXP handles, SEXP p_sexp, SEXP mu_perm_sexp, SEXP col_ptr,
   }
 }
 
+SEXP lumos_um_sparse_hess(SEXP handle, SEXP p_sexp, SEXP psi_sexp, SEXP sparse_i_sexp, SEXP sparse_j_sexp,
+                          SEXP fixed_sexp, SEXP verify_sexp, SEXP threads_sexp) {
+  void* h = um_ptr(handle);
+  int M_nz = Rf_length(sparse_i_sexp);
+  if (Rf_length(sparse_j_sexp) != M_nz) Rf_error("lumos: sparse_i and sparse_j must have equal length");
+  UmSparseHessOut res;
+  LUMOS_BEGIN
+  std::vector<XPtrTorchTensor> k;
+  res = core_um_sparse_hess(h, raw(p_sexp, k), raw(psi_sexp, k), INTEGER(sparse_i_sexp), INTEGER(sparse_j_sexp),
+                            M_nz, Rf_asInteger(fixed_sexp), Rf_asInteger(verify_sexp), Rf_asInteger(threads_sexp));
+  LUMOS_END
+  for (const auto& msg : core_um_take_msgs()) REprintf("%s", msg.c_str());
+  SEXP out = PROTECT(Rf_allocVector(VECSXP, 6));
+  SET_VECTOR_ELT(out, 0, Rf_ScalarReal(res.f));
+  SEXP g = PROTECT(Rf_allocVector(REALSXP, (R_xlen_t)res.g_psi.size()));
+  std::copy(res.g_psi.begin(), res.g_psi.end(), REAL(g));
+  SET_VECTOR_ELT(out, 1, g);
+  SEXP hnz = PROTECT(Rf_allocVector(REALSXP, (R_xlen_t)res.H_nz.size()));
+  std::copy(res.H_nz.begin(), res.H_nz.end(), REAL(hnz));
+  SET_VECTOR_ELT(out, 2, hnz);
+  SET_VECTOR_ELT(out, 3, Rf_ScalarInteger(res.n_colors));
+  SET_VECTOR_ELT(out, 4, Rf_ScalarLogical(res.verified != 0));
+  SET_VECTOR_ELT(out, 5, Rf_ScalarLogical(res.used_cpr != 0));
+  UNPROTECT(3);
+  return out;
+}
+
 static const R_CallMethodDef call_methods[] = {
     {"lumos_ptr_live", (DL_FUNC)&lumos_ptr_live, 1},
     {"lumos_ptr_key", (DL_FUNC)&lumos_ptr_key, 1},
@@ -580,6 +617,7 @@ static const R_CallMethodDef call_methods[] = {
     {"lumos_um_clone", (DL_FUNC)&lumos_um_clone, 1},
     {"lumos_um_learned", (DL_FUNC)&lumos_um_learned, 6},
     {"lumos_um_rows_why", (DL_FUNC)&lumos_um_rows_why, 2},
+    {"lumos_um_sparse_hess", (DL_FUNC)&lumos_um_sparse_hess, 8},
     {"lumos_cvi_tri_fwd", (DL_FUNC)&lumos_cvi_tri_fwd, 4},
     {"lumos_cvi_tri_bwd", (DL_FUNC)&lumos_cvi_tri_bwd, 5},
     {"lumos_cvi_batch", (DL_FUNC)&lumos_cvi_batch, 14},

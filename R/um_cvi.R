@@ -2,10 +2,61 @@
 #   - Every unit's continuous latent theta_i is eliminated by adaptive quadrature (SEAD) inside C++ lumos_um.
 #   - Shared latent block psi gets a graph-following sparse-precision Gaussian q(psi) = N(mu, (L L^T)^{-1})
 #     parameterized in AMD fill-reducing order (P Q P^T = L L^T).
-#   - Outer loop uses damped Opper-Archambeau fixed-point precision updates Q = E_q[nabla^2_psi f_um(phi, psi)]
-#     (immune to the S/2 < q fixed-RQMC nullspace singularity) paired with inner C++ multi-threaded `fg_both`
-#     L-BFGS-B optimization over (phi, mu).
-#   - Standard errors use the exact Profiled / Linear-Response Hessian H_prof = -nabla^2_phi max_{mu,Q} L(phi, mu, Q).
+#   - Outer loop uses Profiled Projected BFGS on the OA-CVI score equation g_prof(phi) = 0; at each candidate phi,
+#     inner (mu, L) equilibrates via L-BFGS-B on mu interleaved with (optionally damped) Opper-Archambeau precision
+#     fixed-point updates Q = E_q[nabla^2_psi f_um(phi, psi)] (immune to the S/2 < q fixed-RQMC nullspace singularity).
+#   - Standard errors use the exact Profiled / Linear-Response Hessian H_prof = -nabla^2_phi max_{mu,Q} L(phi, mu, Q)
+#     for outer parameters, plus marginal posterior SDs of psi directly from (L L^T)^{-1}.
+
+cvi_defaults <- function() {
+  list(S = 16L, max_rounds = 20L, inner_maxit = 25L, damp = 1.0,
+       tol_p = 5e-4, tol_L = 5e-4, warm_start = "auto",
+       se_eps = 1e-4, se_side = "forward")
+}
+
+# Prepare cloned C++ worker handles and integer indexing buffers shared by um_cvi_solve() and lumos_callback_psi_check().
+cvi_prepare_workers <- function(eng, cp, S, seed) {
+  q <- as.integer(cp$q)
+  S <- as.integer(S)
+  Z <- cvi_antithetic_Z(q, S, seed = seed)
+  workers <- lapply(seq_len(S), \(.) lumos_unit_marginal_clone(eng$um_fn, threads = 1L))
+  handles <- lapply(workers, \(fn) attr(fn, "um_live", exact = TRUE)())
+  list(
+    Z = Z,
+    workers = workers,
+    handles = handles,
+    perm0 = as.integer(cp$perm - 1L),
+    inv_perm0 = as.integer(cp$inv_perm - 1L),
+    row_idx0 = as.integer(cp$li - 1L),
+    col_ptr = as.integer(cp$col_ptr),
+    diag_pos = as.integer(cp$diag_pos),
+    rflag = as.integer(attr(eng$um_fn, "um_rows_flag", exact = TRUE) %||% 16L)
+  )
+}
+
+# Marginal posterior SDs of psi in original (unpermuted) order from sparse Cholesky factor L (P Q P^T = L L^T).
+cvi_psi_marginal_sd <- function(L_val, cp) {
+  q <- as.integer(cp$q)
+  if (cp$nnz == q) {
+    sd_perm <- 1 / pmax(as.numeric(L_val), 1e-12)
+    return(sd_perm[cp$inv_perm])
+  }
+  if (requireNamespace("Matrix", quietly = TRUE)) {
+    Lm <- Matrix::sparseMatrix(i = cp$li, j = cp$lj, x = as.numeric(L_val), dims = c(q, q), triangular = TRUE)
+    if (q <= 1000L) {
+      Linv <- tryCatch(as.matrix(Matrix::solve(Lm)), error = \(e) NULL)
+      if (!is.null(Linv)) {
+        sd_perm <- sqrt(pmax(colSums(Linv^2), 0))
+        return(sd_perm[cp$inv_perm])
+      }
+    }
+    # Large q > 1000 fallback: fast lower-bound diagonal precision approximation
+    sd_perm <- 1 / pmax(as.numeric(L_val[cp$diag_pos]), 1e-12)
+    return(sd_perm[cp$inv_perm])
+  }
+  sd_perm <- 1 / pmax(as.numeric(L_val[cp$diag_pos]), 1e-12)
+  sd_perm[cp$inv_perm]
+}
 
 # Thin wrappers around C++ CSC sparse triangular solve (L^T delta = Z) and VJP backward (L u = G, g_L).
 cvi_tri_fwd <- function(col_ptr, row_idx0, L_val, Z) {
@@ -120,7 +171,15 @@ cvi_resolve_chol_pattern <- function(chol_pattern, nz_pattern, q, max_dense_q = 
       ))
     }
   }
-  if (q <= max_dense_q) make_dense(q) else make_diag(q)
+  if (q <= max_dense_q) {
+    make_dense(q)
+  } else {
+    warning(sprintf("lumos: CVI has q = %d shared latent variables without a sparse graph pattern (or Matrix package); falling back to diagonal q(psi)", q),
+      call. = FALSE)
+    out <- make_diag(q)
+    out$fallback <- "diagonal_no_pattern"
+    out
+  }
 }
 
 # Build 1-based sparse extraction pairs (diagonal + moral-graph upper triangle) for C++ sparse H averaging.
@@ -167,14 +226,17 @@ cvi_factor_precision <- function(H_in, cp, nz_pairs = NULL) {
       if (!is.null(ch)) break
     }
     if (is.null(ch)) {
+      warning("lumos: CVI precision matrix was not positive definite even after diagonal jitter; falling back to diagonal precision", call. = FALSE)
       d <- pmax(as.numeric(H_in[seq_len(q)])[cp$perm], 1e-4)
       L_val <- numeric(cp$nnz)
       L_val[cp$diag_pos] <- sqrt(d)
+      attr(L_val, "fallback") <- "diagonal_non_pd"
       return(L_val)
     }
     Lm <- Matrix::expand1(ch, "L")
     L_val <- as.numeric(Lm[cbind(cp$li, cp$lj)])
     L_val[cp$diag_pos] <- pmax(L_val[cp$diag_pos], 1e-6)
+    if (jit > 0) attr(L_val, "jitter") <- jit
     return(L_val)
   }
   # Dense matrix path
@@ -187,22 +249,31 @@ cvi_factor_precision <- function(H_in, cp, nz_pairs = NULL) {
     if (!is.null(L_d)) break
   }
   if (is.null(L_d)) {
+    warning("lumos: CVI precision matrix was not positive definite even after diagonal jitter; falling back to diagonal precision", call. = FALSE)
     L_d <- diag(sqrt(pmax(diag(Hp), 1e-4)), q)
+    L_val <- as.numeric(L_d[cbind(cp$li, cp$lj)])
+    attr(L_val, "fallback") <- "diagonal_non_pd"
+    return(L_val)
   }
   L_val <- as.numeric(L_d[cbind(cp$li, cp$lj)])
   L_val[cp$diag_pos] <- pmax(L_val[cp$diag_pos], 1e-6)
+  if (jit > 0) attr(L_val, "jitter") <- jit
   L_val
 }
 
 # Core Opper-Archambeau CVI solver on a C++ lumos_um_engine with psi layer.
 um_cvi_solve <- function(eng, par, th, psi, chol_pattern = NULL, nz_pattern = NULL,
-                         S = 16L, max_rounds = 15L, inner_maxit = 25L, damp = 0.85,
-                         tol_p = 5e-4, tol_L = 5e-3, warm_start = c("auto", "laplace", "cold"),
+                         S = 16L, max_rounds = 20L, inner_maxit = 25L, damp = 1.0,
+                         tol_p = 5e-4, tol_L = 5e-4, warm_start = c("auto", "laplace", "cold"),
                          se = TRUE, se_eps = 1e-4, se_side = c("forward", "central"),
                          lower = -Inf, upper = Inf, free = NULL, threads = 1L, seed = 1L,
                          on_eval = NULL) {
   warm_start <- match.arg(warm_start)
   se_side <- match.arg(se_side)
+  damp <- max(0.05, min(1.0, as.numeric(damp)))
+  inner_maxit <- max(1L, as.integer(inner_maxit))
+  max_rounds <- max(0L, as.integer(max_rounds))
+  tol_L <- max(1e-7, as.numeric(tol_L))
   if (is.null(eng$um_fn)) stop("lumos: CVI currently requires the C++ unit-marginal backend (d >= 1)", call. = FALSE)
   p0_full <- as.numeric(lumos_pack(par[th]))
   psi0_full <- as.numeric(lumos_pack(par[psi]))
@@ -221,21 +292,14 @@ um_cvi_solve <- function(eng, par, th, psi, chol_pattern = NULL, nz_pattern = NU
   nz_pairs <- cvi_sparse_pairs(nz_pattern, cp)
   si0 <- if (!is.null(nz_pairs)) as.integer(nz_pairs$i - 1L)
   sj0 <- if (!is.null(nz_pairs)) as.integer(nz_pairs$j - 1L)
-  perm0 <- as.integer(cp$perm - 1L)
-  inv_perm0 <- as.integer(cp$inv_perm - 1L)
-  row_idx0 <- as.integer(cp$li - 1L)
-  col_ptr <- as.integer(cp$col_ptr)
-  diag_pos <- as.integer(cp$diag_pos)
-  rflag <- as.integer(attr(eng$um_fn, "um_rows_flag", exact = TRUE) %||% 16L)
-
   S <- as.integer(S)
   threads <- as.integer(max(1L, threads %||% 1L))
-  Z <- cvi_antithetic_Z(q, S, seed = seed)
   const_ent <- 0.5 * q * log(2 * pi * exp(1))
 
-  # Clone S lightweight C++ worker handles sharing the single recorded tape and data
-  workers <- lapply(seq_len(S), \(.) lumos_unit_marginal_clone(eng$um_fn, threads = 1L))
-  handles <- lapply(workers, \(fn) attr(fn, "um_live", exact = TRUE)())
+  wk <- cvi_prepare_workers(eng, cp, S, seed = seed)
+  perm0 <- wk$perm0; inv_perm0 <- wk$inv_perm0; row_idx0 <- wk$row_idx0
+  col_ptr <- wk$col_ptr; diag_pos <- wk$diag_pos; rflag <- wk$rflag
+  Z <- wk$Z; workers <- wk$workers; handles <- wk$handles
 
   call_batch <- function(p_vec, mu_p, L_v, want_H = 0L) {
     .Call(C_lumos_cvi_batch, handles, as.numeric(p_vec), as.numeric(mu_p),
@@ -341,7 +405,11 @@ um_cvi_solve <- function(eng, par, th, psi, chol_pattern = NULL, nz_pattern = NU
       rh <- call_batch(pv, sc$mu, Lu, want_H = 1L)
       if (count) n_fgh <<- n_fgh + 1L
       if (length(rh) < 2L) break
-      Hu <- rh[[2L]]
+      Hu <- if (!is.null(Hu) && damp < 1.0 && identical(dim(Hu), dim(rh[[2L]])) && length(Hu) == length(rh[[2L]])) {
+        damp * rh[[2L]] + (1.0 - damp) * Hu
+      } else {
+        rh[[2L]]
+      }
       Ln <- cvi_factor_precision(Hu, cp, nz_pairs)
       dL_k <- max(abs(log(pmax(Ln[diag_pos], 1e-12)) - log(pmax(Lu[diag_pos], 1e-12))))
       Lu <- Ln
@@ -354,7 +422,7 @@ um_cvi_solve <- function(eng, par, th, psi, chol_pattern = NULL, nz_pattern = NU
   }
 
   r_cur <- equilibrate_q(p_cur, mu_cur, L_cur, H_cur, n_lr = if (use_lap) 3L else 4L,
-                         maxit_mu = if (use_lap) 15L else 25L, tol_L_in = 1e-4)
+                         maxit_mu = min(inner_maxit, if (use_lap) 15L else inner_maxit), tol_L_in = min(1e-4, tol_L))
   mu_cur <- r_cur$mu
   L_cur <- r_cur$L
   if (!is.null(r_cur$H)) H_cur <- r_cur$H
@@ -368,7 +436,7 @@ um_cvi_solve <- function(eng, par, th, psi, chol_pattern = NULL, nz_pattern = NU
     tol_g <- max(5e-4, tol_p)
     has_B <- !is.null(B_inv_init)
     B_inv <- if (has_B) B_inv_init else diag(min(0.25, 0.3 / max(1, max(abs(g_cur)))), P_free)
-    n_outer <- max(as.integer(max_rounds), 15L)
+    n_outer <- max_rounds
 
     for (it in seq_len(n_outer)) {
       gn_inf <- max(abs(g_cur))
@@ -394,7 +462,7 @@ um_cvi_solve <- function(eng, par, th, psi, chol_pattern = NULL, nz_pattern = NU
         pf_try <- pmin(pmax(p_cur[i_free] + alpha * step, lo_free), hi_free)
         if (max(abs(pf_try - p_cur[i_free])) < 1e-12) next
         pv_try <- expand_p(pf_try)
-        r_try <- equilibrate_q(pv_try, mu_cur, L_cur, H_cur, n_lr = 3L, maxit_mu = 12L, tol_L_in = 1e-4)
+        r_try <- equilibrate_q(pv_try, mu_cur, L_cur, H_cur, n_lr = 3L, maxit_mu = min(12L, inner_maxit), tol_L_in = min(1e-4, tol_L))
         if (!isTRUE(r_try$ok)) next
         g_try <- proj_grad(pf_try, r_try$gp[i_free])
         gn2_try <- sqrt(sum(g_try^2))
@@ -485,7 +553,9 @@ um_cvi_solve <- function(eng, par, th, psi, chol_pattern = NULL, nz_pattern = NU
   # Unpack final parameters back to torch tensor list
   par_out <- par
   par_out[th] <- lumos_unpack(p_cur, eng$like_p)
-  par_out[psi] <- lumos_unpack(mu_cur[cp$inv_perm], eng$like_s)
+  psi_mean_orig <- mu_cur[cp$inv_perm]
+  psi_sd_orig <- cvi_psi_marginal_sd(L_cur, cp)
+  par_out[psi] <- lumos_unpack(psi_mean_orig, eng$like_s)
 
   list(
     par = par_out,
@@ -503,18 +573,22 @@ um_cvi_solve <- function(eng, par, th, psi, chol_pattern = NULL, nz_pattern = NU
       elbo_hist = elbo_hist,
       warm_start = if (use_lap) "laplace" else "cold",
       laplace_time = lap_time,
+      psi_mean = psi_mean_orig,
+      psi_sd = psi_sd_orig,
       mu_perm = mu_cur,
       L_val = L_cur,
       H_psi = H_cur,
       pattern = cp,
       nz_pairs = nz_pairs,
+      fallback = attr(L_cur, "fallback") %||% cp$fallback %||% NULL,
+      jitter = attr(L_cur, "jitter") %||% 0,
       se_kind = if (!is.null(vcov_out)) "CVI profiled linear response"
     )
   )
 }
 
 # Convenience top-level entry point: fits a model with Collapsed Variational Inference (CVI).
-lumos_cvi <- function(spec, data = NULL, S = 16L, max_rounds = 20L, inner_maxit = 30L, damp = 0.85,
+lumos_cvi <- function(spec, data = NULL, S = 16L, max_rounds = 20L, inner_maxit = 25L, damp = 1.0,
                       warm_start = c("auto", "laplace", "cold"), se = TRUE, se_eps = 1e-4,
                       se_side = c("forward", "central"), chunk = 1000L, threads = NULL,
                       fixed = NULL, callbacks = list(), seed = NULL) {
@@ -578,17 +652,12 @@ lumos_callback_psi_check <- function(S_mult = 2L, S = 16L, warn_se = 0.5, warn_f
       seed_new <- as.integer((sp$seed %||% 1L) + 997L)
     }
 
-    perm0 <- as.integer(cp$perm - 1L)
-    inv_perm0 <- as.integer(cp$inv_perm - 1L)
-    row_idx0 <- as.integer(cp$li - 1L)
-    col_ptr <- as.integer(cp$col_ptr)
-    diag_pos <- as.integer(cp$diag_pos)
+    wk_new <- cvi_prepare_workers(eng, cp, S_new, seed = seed_new)
+    perm0 <- wk_new$perm0; inv_perm0 <- wk_new$inv_perm0; row_idx0 <- wk_new$row_idx0
+    col_ptr <- wk_new$col_ptr; diag_pos <- wk_new$diag_pos
     logdet_L <- sum(log(pmax(L_v[diag_pos], 1e-12)))
     const_ent <- 0.5 * q * log(2 * pi * exp(1))
-
-    Z_new <- cvi_antithetic_Z(q, S_new, seed = seed_new)
-    workers <- lapply(seq_len(S_new), \(.) lumos_unit_marginal_clone(eng$um_fn, threads = 1L))
-    handles <- lapply(workers, \(fn) attr(fn, "um_live", exact = TRUE)())
+    Z_new <- wk_new$Z; workers <- wk_new$workers; handles <- wk_new$handles
     ev_mu <- function(mp) {
       .Call(C_lumos_cvi_batch, handles, p_hat, mp, col_ptr, row_idx0, L_v,
             perm0, inv_perm0, Z_new, 0L, rflag, NULL, NULL, threads)

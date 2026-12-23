@@ -1889,6 +1889,255 @@ struct CviBatchOut {
   int n_ok = 0;
 };
 
+struct UmSparseHessOut {
+  double f = 0.0;
+  std::vector<double> g_psi;
+  std::vector<double> H_nz;
+  int n_colors = 0;
+  int verified = 0;
+  int used_cpr = 0;
+};
+
+// Distance-2 Curtis-Powell-Reid greedy column coloring on a symmetric sparsity graph (0-based sparse_i, sparse_j).
+// Two distinct vertices j and k cannot share a color if they are adjacent OR share a common neighbor (so direct
+// recovery H[i, j] = (H * V_c)[i] with c = color[j] has zero collision).
+static void cpr_color_graph(int q, const int* sparse_i, const int* sparse_j, int M_nz,
+                            std::vector<int>& color, int& n_colors) {
+  std::vector<std::vector<int>> adj(q);
+  for (int k = 0; k < M_nz; ++k) {
+    int a = sparse_i[k], b = sparse_j[k];
+    if (a < 0 || a >= q || b < 0 || b >= q || a == b) continue;
+    adj[a].push_back(b);
+    adj[b].push_back(a);
+  }
+  for (int i = 0; i < q; ++i) {
+    auto& nb = adj[i];
+    std::sort(nb.begin(), nb.end());
+    nb.erase(std::unique(nb.begin(), nb.end()), nb.end());
+  }
+  // Order vertices by descending degree (largest-first heuristic gives near-optimal coloring on rings/grids/stars)
+  std::vector<int> ord(q);
+  for (int i = 0; i < q; ++i) ord[i] = i;
+  std::stable_sort(ord.begin(), ord.end(), [&](int a, int b) { return adj[a].size() > adj[b].size(); });
+
+  color.assign(q, -1);
+  std::vector<int> mark(q + 1, -1);
+  n_colors = 0;
+  for (int idx = 0; idx < q; ++idx) {
+    int u = ord[idx];
+    for (int v : adj[u]) {
+      if (color[v] >= 0) mark[color[v]] = idx;
+      for (int w : adj[v]) {
+        if (w != u && color[w] >= 0) mark[color[w]] = idx;
+      }
+    }
+    int c = 0;
+    while (c < q && mark[c] == idx) ++c;
+    color[u] = c;
+    if (c + 1 > n_colors) n_colors = c + 1;
+  }
+}
+
+// Evaluate sparse psi Hessian of a d >= 1 Marginal handle using distance-2 CPR column-colored HVPs.
+// Supports both fixed-node Hessian (fixed = true, matching derive_rows/fixed_hess) and exact moving-node Hessian
+// (fixed = false, matching general(2)). When verify = true, checks 3 deterministic probe_vectors HVPs on the same
+// forward graph and returns false if any entry outside (sparse_i, sparse_j) is non-zero.
+static bool um_eval_sparse_hess_cpr(Marginal* m, bool fixed, const Tensor& p_in, const Tensor& psi_in,
+                                    const int* sparse_i, const int* sparse_j, int M_nz,
+                                    const std::vector<int>& color, int n_colors, bool verify, bool need_g, int threads,
+                                    double& f_out, std::vector<double>& g_out, std::vector<double>& H_nz_out) {
+  int64_t q = psi_in.size(0);
+  if (q <= 0 || M_nz <= 0 || n_colors <= 0) return false;
+  auto opts = psi_in.options();
+  // Build color seed matrix V [n_colors, q] on target device
+  std::vector<double> v_host((size_t)n_colors * q, 0.0);
+  for (int j = 0; j < (int)q; ++j) v_host[(size_t)color[j] * q + j] = 1.0;
+  Tensor V_mat = at::from_blob(v_host.data(), {n_colors, q}, at::kDouble).clone().to(opts.device());
+  Tensor P_probe;
+  int n_probe = verify ? 3 : 0;
+  if (verify) P_probe = probe_vectors(q, n_probe, opts);  // [q, 3]
+
+  int off = m->extra ? 1 : 0;
+  int n_parts = (int)m->chunks.size() + off;
+
+  // Hoist outer-invariant prefix ops for solve_mode() across chunks
+  void* shared_tape = nullptr;
+  if (um_hoist_on() && !m->chunks.empty() && m->chunks[0].comps.size() == 1) {
+    shared_tape = m->chunks[0].comps[0].one;
+    for (const Chunk& ch : m->chunks)
+      if (ch.comps.size() != 1 || ch.comps[0].one != shared_tape) { shared_tape = nullptr; break; }
+  }
+  TapeHoist shared_ng;
+  const TapeHoist* shared_ng_ptr = nullptr;
+  if (shared_tape) {
+    at::NoGradGuard ng;
+    shared_ng = tape_eval_pre(shared_tape, 3, {p_in.detach(), psi_in.detach()});
+    shared_ng_ptr = &shared_ng;
+  }
+
+  std::vector<double> f_part(n_parts, 0.0);
+  std::vector<Tensor> g_part(n_parts), hv_part(n_parts), pr_part(n_parts);
+  std::atomic<int> next{0};
+  std::string err;
+  std::mutex mu;
+
+  auto work = [&]() {
+    for (int i; (i = next++) < n_parts;) {
+      try {
+        at::AutoGradMode on(true);
+        Tensor p = p_in.detach().clone();
+        Tensor psi = psi_in.detach().clone().requires_grad_(true);
+        Tensor y_h, g_h;
+        if (i < off) {
+          y_h = tape_replay(m->extra, {p, psi})[0].sum();
+          f_part[i] = y_h.item<double>();
+          g_h = grad(y_h, {psi}, true, true)[0];
+          if (need_g) g_part[i] = g_h.detach();
+        } else {
+          Chunk& c = m->chunks[i - off];
+          ChunkNodes nodes_now(c);
+          for (Comp& cmp : c.comps) solve_mode(cmp, p, psi_in.detach(), 1e-6, shared_ng_ptr);
+          if (fixed && c.comps.size() == 1 && c.comps[0].n_class == 1 && c.z.size(2) > 0 && c.comps[0].all) {
+            Comp& cmp = c.comps[0];
+            // Exact scalar objective (including log|L|) and exact moving-node gradient when requested
+            Tensor y_val = marginal(c, p, psi, need_g ? 1 : 0);
+            f_part[i] = y_val.item<double>();
+            if (need_g) g_part[i] = grad(y_val, {psi}, false, false)[0].detach();
+            // Fixed-node Hessian graph (nodes x detached, matching derive_rows / fixed_hess)
+            Tensor x = fixed_nodes(cmp, c.z, p, psi_in.detach(), false);
+            Tensor S_lj = tape_replay(cmp.all, in3(cmp, p, psi, x))[0] + c.logw;
+            y_h = wm_objective(S_lj, c.wm);
+            g_h = grad(y_h, {psi}, true, true)[0];
+          } else {
+            y_h = marginal(c, p, psi, 2);
+            f_part[i] = y_h.item<double>();
+            g_h = grad(y_h, {psi}, true, true)[0];
+            if (need_g) g_part[i] = g_h.detach();
+          }
+        }
+        Tensor HV = at::zeros({n_colors, q}, opts);
+        if (g_h.requires_grad()) {
+          for (int col = 0; col < n_colors; ++col) {
+            bool keep = (col + 1 < n_colors) || (n_probe > 0);
+            Tensor hv = grad((g_h * V_mat.select(0, col)).sum(), {psi}, false, keep)[0];
+            HV.select(0, col).copy_(hv.detach());
+          }
+        }
+        hv_part[i] = HV;
+        if (n_probe > 0) {
+          Tensor PR = at::zeros({q, n_probe}, opts);
+          if (g_h.requires_grad()) {
+            for (int k = 0; k < n_probe; ++k) {
+              Tensor hv = grad((g_h * P_probe.select(1, k)).sum(), {psi}, false, k + 1 < n_probe)[0];
+              PR.select(1, k).copy_(hv.detach());
+            }
+          }
+          pr_part[i] = PR;
+        }
+      } catch (const std::exception& e) {
+        std::lock_guard<std::mutex> lk(mu);
+        if (err.empty()) err = e.what();
+        next = n_parts;
+      } catch (...) {
+        std::lock_guard<std::mutex> lk(mu);
+        if (err.empty()) err = "unit marginal sparse hess: unknown C++ exception";
+        next = n_parts;
+      }
+    }
+  };
+  int n_thr = std::min(std::max(threads, 1), std::max(n_parts, 1));
+  run_threads(n_thr, work);
+  if (!err.empty()) throw std::runtime_error(err);
+
+  at::NoGradGuard ng;
+  f_out = 0.0;
+  Tensor g_tot = need_g ? g_part[0] : Tensor();
+  Tensor hv_tot = hv_part[0];
+  Tensor pr_tot = n_probe > 0 ? pr_part[0] : Tensor();
+  for (int i = 0; i < n_parts; ++i) f_out += f_part[i];
+  for (int i = 1; i < n_parts; ++i) {
+    if (need_g) g_tot = g_tot + g_part[i];
+    hv_tot = hv_tot + hv_part[i];
+    if (n_probe > 0) pr_tot = pr_tot + pr_part[i];
+  }
+  if (need_g) {
+    Tensor g_cpu = g_tot.to(at::kCPU).contiguous();
+    g_out.assign(g_cpu.data_ptr<double>(), g_cpu.data_ptr<double>() + q);
+  }
+  Tensor hv_cpu = hv_tot.to(at::kCPU).contiguous();
+
+  const double* hvp = hv_cpu.data_ptr<double>();
+  H_nz_out.assign(M_nz, 0.0);
+  for (int k = 0; k < M_nz; ++k) {
+    int a = sparse_i[k], b = sparse_j[k];
+    double v_ab = hvp[(size_t)color[b] * q + a];
+    double v_ba = hvp[(size_t)color[a] * q + b];
+    H_nz_out[k] = 0.5 * (v_ab + v_ba);
+  }
+
+  if (verify) {
+    Tensor P_cpu = P_probe.to(at::kCPU).contiguous();
+    Tensor PR_cpu = pr_tot.to(at::kCPU).contiguous();
+    const double* pp = P_cpu.data_ptr<double>();
+    const double* prp = PR_cpu.data_ptr<double>();
+    std::vector<double> sp_prod((size_t)q * n_probe, 0.0);
+    for (int k = 0; k < M_nz; ++k) {
+      int a = sparse_i[k], b = sparse_j[k];
+      double val = H_nz_out[k];
+      for (int c = 0; c < n_probe; ++c) {
+        sp_prod[(size_t)a * n_probe + c] += val * pp[(size_t)b * n_probe + c];
+        if (a != b) sp_prod[(size_t)b * n_probe + c] += val * pp[(size_t)a * n_probe + c];
+      }
+    }
+    double max_diff = 0.0, max_ref = 0.0;
+    for (size_t idx = 0; idx < (size_t)q * n_probe; ++idx) {
+      max_diff = std::max(max_diff, std::abs(sp_prod[idx] - prp[idx]));
+      max_ref = std::max(max_ref, std::abs(prp[idx]));
+    }
+    if (!std::isfinite(max_diff) || max_diff > 1e-6 * (1.0 + max_ref)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+UmSparseHessOut core_um_sparse_hess(void* h, void* p_, void* psi_, const int* sparse_i, const int* sparse_j,
+                                    int M_nz, int fixed, int verify, int threads) {
+  auto* m = static_cast<Marginal*>(h);
+  Tensor p = from_raw::Tensor(p_).detach();
+  Tensor psi = from_raw::Tensor(psi_).detach();
+  int q = (int)psi.numel();
+  UmSparseHessOut out;
+  if (q <= 0 || M_nz <= 0) return out;
+  std::vector<int> color;
+  int n_colors = 0;
+  cpr_color_graph(q, sparse_i, sparse_j, M_nz, color, n_colors);
+  out.n_colors = n_colors;
+  bool ok = um_eval_sparse_hess_cpr(m, fixed != 0, p, psi, sparse_i, sparse_j, M_nz, color, n_colors,
+                                    verify != 0, /*need_g=*/true, threads, out.f, out.g_psi, out.H_nz);
+  if (ok) {
+    out.verified = 1;
+    out.used_cpr = 1;
+    return out;
+  }
+  // Safe fallback to full dense Hessian when sparsity pattern missed an interaction
+  Tensor none;
+  Vec r = um_eval_vec(m, 2 | (fixed ? 16 : 0), p, psi, none, threads);
+  out.f = r[0].item<double>();
+  Tensor g_c = r[1].to(at::kCPU).contiguous();
+  Tensor H_c = r[2].to(at::kCPU).contiguous();
+  out.g_psi.assign(g_c.data_ptr<double>(), g_c.data_ptr<double>() + q);
+  out.H_nz.assign(M_nz, 0.0);
+  const double* hp = H_c.data_ptr<double>();
+  for (int k = 0; k < M_nz; ++k) {
+    int a = sparse_i[k], b = sparse_j[k];
+    out.H_nz[k] = 0.5 * (hp[(size_t)a * q + b] + hp[(size_t)b * q + a]);
+  }
+  out.verified = 0;
+  out.used_cpr = 0;
+  return out;
+}
+
 CviBatchOut core_cvi_batch(const std::vector<void*>& hs, const double* p_data, int P,
                            const double* mu_perm, const int* col_ptr, const int* row_idx, const double* L_val,
                            const int* perm, const int* inv_perm, const double* Z, int q, int S,
@@ -1923,8 +2172,35 @@ CviBatchOut core_cvi_batch(const std::vector<void*>& hs, const double* p_data, i
     H_slot.assign(S, std::vector<double>(hlen, 0.0));
   }
 
-  int n_thr = std::min(std::max(threads, 1), S);
-  std::atomic<int> next{0};
+  // Decide whether distance-2 CPR column-colored sparse HVP should be used for want_H != 0.
+  // Verify on s = 0 with 3 deterministic probe vectors before fanning out across S workers.
+  std::vector<int> cpr_color;
+  int cpr_n_colors = 0;
+  bool use_cpr = false;
+  int s_start = 0;
+  if (want_H != 0 && M_nz > 0 && q >= 8) {
+    cpr_color_graph(q, sparse_i, sparse_j, M_nz, cpr_color, cpr_n_colors);
+    if (cpr_n_colors > 0 && cpr_n_colors <= std::min(q / 2, 24)) {
+      try {
+        auto* m_first = static_cast<Marginal*>(hs[0]);
+        Tensor psi0 = at::from_blob(psi_draws[0].data(), {q}, at::kDouble).clone().to(dev);
+        std::vector<double> g_tmp;
+        bool ok0 = um_eval_sparse_hess_cpr(m_first, (rflag & 48) != 0, p_base, psi0,
+                                           sparse_i, sparse_j, M_nz, cpr_color, cpr_n_colors,
+                                           /*verify=*/true, /*need_g=*/false, 1, f_slot[0], g_tmp, H_slot[0]);
+        if (ok0) {
+          ok_slot[0] = 1;
+          use_cpr = true;
+          s_start = 1;
+        }
+      } catch (...) {
+        use_cpr = false;
+      }
+    }
+  }
+
+  int n_thr = std::min(std::max(threads, 1), std::max(S - s_start, 1));
+  std::atomic<int> next{s_start};
   Tensor M_empty;
   auto work = [&]() {
     for (int s; (s = next++) < S;) {
@@ -1938,6 +2214,12 @@ CviBatchOut core_cvi_batch(const std::vector<void*>& hs, const double* p_data, i
           Tensor gu_c = r[2].to(at::kCPU).contiguous();
           if (P > 0) std::copy_n(gp_c.data_ptr<double>(), P, gp_slot[s].data());
           std::copy_n(gu_c.data_ptr<double>(), q, gpsi_slot[s].data());
+        } else if (use_cpr) {
+          std::vector<double> g_tmp;
+          bool ok = um_eval_sparse_hess_cpr(m, (rflag & 48) != 0, p_base, psi_t,
+                                            sparse_i, sparse_j, M_nz, cpr_color, cpr_n_colors,
+                                            /*verify=*/false, /*need_g=*/false, 1, f_slot[s], g_tmp, H_slot[s]);
+          if (!ok) { ok_slot[s] = 0; continue; }
         } else {
           Vec r = um_eval_vec(m, 2 | rflag, p_base, psi_t, M_empty, 1);
           f_slot[s] = r[0].item<double>();
@@ -1960,7 +2242,7 @@ CviBatchOut core_cvi_batch(const std::vector<void*>& hs, const double* p_data, i
       }
     }
   };
-  run_threads(n_thr, work);
+  if (s_start < S) run_threads(n_thr, work);
 
   // Deterministic index-order reduction across S draws
   int n_ok = 0;

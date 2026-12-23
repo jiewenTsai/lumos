@@ -415,16 +415,18 @@ lumos_fit <- function(spec, data, chunk = 1000L, maxit = 500L, callbacks = list(
   if (spec$embedding == "solved") {
     eng <- make()
     if (length(psi) && identical(spec$psi_method, "cvi")) {
-      cp_cfg <- spec$cvi %||% list()
+      defs <- cvi_defaults()
+      cp_cfg <- utils::modifyList(defs, spec$cvi %||% list())
+      max_r <- if (!is.null(spec$cvi$max_rounds)) cp_cfg$max_rounds else if (!missing(maxit) && !is.null(maxit) && is.finite(maxit) && maxit < 200L) as.integer(maxit) else cp_cfg$max_rounds
       cr <- um_cvi_solve(
         eng, par, th, psi,
         chol_pattern = spec$chol_pattern, nz_pattern = spec$nz_pattern,
-        S = cp_cfg$S %||% 16L, max_rounds = cp_cfg$max_rounds %||% 20L,
-        inner_maxit = cp_cfg$inner_maxit %||% 30L, damp = cp_cfg$damp %||% 0.85,
-        tol_p = cp_cfg$tol_p %||% 5e-4, tol_L = cp_cfg$tol_L %||% 2e-3,
-        warm_start = cp_cfg$warm_start %||% "auto",
+        S = cp_cfg$S, max_rounds = max_r,
+        inner_maxit = cp_cfg$inner_maxit, damp = cp_cfg$damp,
+        tol_p = cp_cfg$tol_p, tol_L = cp_cfg$tol_L,
+        warm_start = cp_cfg$warm_start,
         se = isTRUE(se) || isTRUE(units),
-        se_eps = cp_cfg$se_eps %||% 1e-4, se_side = cp_cfg$se_side %||% "forward",
+        se_eps = cp_cfg$se_eps, se_side = cp_cfg$se_side,
         lower = lo_th, upper = hi_th, free = free,
         threads = threads, seed = spec$seed %||% 1L, on_eval = on_eval("main")
       )
@@ -530,7 +532,8 @@ lumos_fit <- function(spec, data, chunk = 1000L, maxit = 500L, callbacks = list(
       # 擬合的節點就是引擎的節點：用到它們的那幾趟（差分的 2P 趟；格點時連同基準那一趟）走 C++ 的 "unit_post"
       nd_fit <- nodes(spec$objective)
       nd_base <- if (halton_mml && spec$k_units > K_now) nodes(spec$objective, spec$k_units) else nd_fit
-      unit_out <- um_units_total(lj, fit$par, data, spec$d, nd_base, ctx$vcov, c(th, psi),
+      vcov_vars <- if (nrow(ctx$vcov) == n_th) th else c(th, psi)
+      unit_out <- um_units_total(lj, fit$par, data, spec$d, nd_base, ctx$vcov, vcov_vars,
         chunk = chunk, nodes_jac = nd_fit, lower = lo_th, upper = hi_th, eng = eng, eng_nodes = nd_fit)
     }
   } else {
@@ -842,14 +845,27 @@ lumos_report <- function(fit, level = 0.95) {
     sp <- sqrt(diag(fit$vcov))[k + seq_along(ep)]
     np <- unlist(lapply(psi, \(v) sprintf("%s[%d]", v, seq_len(fit$par[[v]]$numel()))))
     out <- rbind(out, data.frame(par = np, layer = "psi", estimate = ep, se = sp, lower = ep - z * sp, upper = ep + z * sp))
+  } else if (length(psi) && !is.null(fit$records$cvi$psi_sd)) {
+    ep <- lumos_pack(fit$par[psi])
+    sp <- as.numeric(fit$records$cvi$psi_sd)
+    np <- unlist(lapply(psi, \(v) sprintf("%s[%d]", v, seq_len(fit$par[[v]]$numel()))))
+    out <- rbind(out, data.frame(par = np, layer = "psi", estimate = ep, se = sp, lower = ep - z * sp, upper = ep + z * sp))
   }
   rownames(out) <- NULL
   out
 }
 
 print.lumos_fit <- function(x, digits = 4L, ...) {
-  cat(sprintf("lumos_fit (%s / %s, d = %d, backend = %s): obj = %.4f, conv = %d\n",
-    x$spec$embedding, x$spec$objective, x$spec$d, x$backend,
+  obj_lbl <- if (isTRUE(x$spec$module$bayes) && identical(x$spec$objective, "mml")) "map" else x$spec$objective
+  psi_lbl <- if (length(x$spec$psi %||% character()) > 0L) {
+    if (identical(x$spec$psi_method, "cvi")) {
+      sprintf(", psi = cvi(S = %d)", as.integer(x$records$cvi$S %||% x$spec$cvi$S %||% 16L))
+    } else {
+      ", psi = laplace"
+    }
+  } else ""
+  cat(sprintf("lumos_fit (%s / %s%s, d = %d, backend = %s): obj = %.4f, conv = %d\n",
+    x$spec$embedding, obj_lbl, psi_lbl, x$spec$d, x$backend,
     if (is.finite(x$value)) x$value else NA_real_, as.integer(x$convergence)))
   tab <- summary(x)
   print(utils::head(tab, 20L), digits = digits, row.names = FALSE)
@@ -902,8 +918,8 @@ logLik.lumos_fit <- function(object, ...) {
     return(structure(NA_real_, df = NA_integer_, nobs = nobs(object), class = "logLik"))
   }
   md <- object$spec$module
-  if (isTRUE(md$bayes) || !identical(object$spec$objective, "mml")) {
-    warning("logLik: fit is penalized (MAP) or variational bound, not pure marginal log-likelihood", call. = FALSE)
+  if (isTRUE(md$bayes) || !identical(object$spec$objective, "mml") || identical(object$spec$psi_method, "cvi")) {
+    warning("logLik: fit is penalized (MAP) or variational bound (ELBO/CVI), not pure marginal log-likelihood", call. = FALSE)
   }
   val <- -as.numeric(object$value)
   df <- length(lumos_pack(object$par[setdiff(names(object$par), object$spec$psi)])) - length(object$records$fixed)
