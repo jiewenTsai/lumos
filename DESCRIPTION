@@ -23,7 +23,7 @@ Suggests:
     Matrix,
     parallelly,
     testthat (>= 3.0.0)
-License: MIT + file LICENSE
+License: GPL (>= 3)
 SystemRequirements: GNU make, C++17
 Encoding: UTF-8
 Config/testthat/edition: 3

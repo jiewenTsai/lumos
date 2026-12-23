@@ -52,14 +52,22 @@ b$x    # exp(theta)
 b$jac  # sum(theta)
 ```
 
-## Ecosystem Architecture
+## Related packages
 
-```text
-Layer 1: jaba.ir     — Embedded DSL, Graph IR, Transforms, Static AST Lowering
-Layer 2: lumos    — Strict float64 R torch Primitives, Densities & Differentiable Posteriors
-Layer 3: jaba.torch  — Pure R torch Inference Engine (ELGM, Quadrature, Laplace/Schur, GVA, Cut/SMI)
-```
+lumos does not know the model language. jaba.torch compiles a model into lumos functions.
+
+| Package | What it does |
+|---|---|
+| jaba.ir | The model language `jaba_model()`, the graph intermediate representation, the transforms and the declaration-level graph plan. Every other package reads it |
+| jaba.rtmb | The RTMB engine: each unknown gets its own integration method (quadrature, grid, sum, Laplace); the outer layer is fitted by ML, ELGM or MCMC |
+| jaba.torch | The R torch engine. Writes a model as a lumos functional model: MML, MAP, Laplace, variational inference and sampling |
+| lumos | This package. Float64 torch primitives, bijectors, quadrature and batched engines under jaba.torch |
+| jaba | Conditional updates planned from the graph: Gibbs sampling and ECM, with a C++ core |
+| jaba.code | Writes a jaba model's sampler or ECM as plain R code; the message graph and the rules can be edited |
+| libjaba | Header-only C++ core (Polya-Gamma, truncated normal, ordinal responses, elementary symmetric functions) that jaba links to |
 
 ## License
 
-MIT (`LICENSE.md`)
+lumos is free software under the GNU General Public License, version 3 or later (GPL (>= 3)); see [LICENSE.md](LICENSE.md). Copyright (C) 2026 Jie-Wen Tsai.
+
+lumos calls, but does not include, torch and LibTorch.

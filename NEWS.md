@@ -1,5 +1,8 @@
 # lumos 0.9.0 (development)
 
+- The licence is GPL (>= 3), as for the other jaba packages. `DESCRIPTION` said MIT while `LICENSE.md` held the
+  text of the GPL, version 3.
+
 - Collapsed variational inference has a help page (`?lumos_cvi`). Its settings are now in one place and all of them
   act: `damp`, `inner_maxit` and `tol_L` were accepted and ignored, `max_rounds` below 15 had no effect, and three
   sets of defaults disagreed. `lumos_setup(cvi = )` stores only what was given and refuses an unknown name or a
