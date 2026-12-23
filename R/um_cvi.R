@@ -248,6 +248,7 @@ um_cvi_solve <- function(eng, par, th, psi, chol_pattern = NULL, nz_pattern = NU
   p_cur <- p0_full
   mu_cur <- psi0_full[cp$perm]
   H_cur <- NULL
+  B_inv_init <- NULL
   lap_time <- 0
   if (use_lap) {
     t_l0 <- proc.time()[3]
@@ -255,7 +256,6 @@ um_cvi_solve <- function(eng, par, th, psi, chol_pattern = NULL, nz_pattern = NU
       um_optim_cpp(eng, par, maxit = 200L, lower = lo, upper = hi, free = free, optimizer = "lbfgsb"),
       error = \(e) NULL
     )
-    lap_time <- proc.time()[3] - t_l0
     if (!is.null(f_lap) && is.finite(f_lap$value)) {
       p_cur <- as.numeric(lumos_pack(f_lap$par[th]))
       mu_cur <- as.numeric(lumos_pack(f_lap$par[psi]))[cp$perm]
@@ -265,7 +265,18 @@ um_cvi_solve <- function(eng, par, th, psi, chol_pattern = NULL, nz_pattern = NU
         H_d <- 0.5 * (H_d + t(H_d))
         H_cur <- if (!is.null(nz_pairs)) as.numeric(H_d[cbind(nz_pairs$i, nz_pairs$j)]) else H_d
       }
+      # For compact outer dimension (P_free <= 12), seed BFGS inverse Hessian directly from Laplace outer vcov
+      if (P_free > 0L && P_free <= 12L) {
+        s_lap <- tryCatch(um_psi_se(eng, f_lap$par, th, psi, side = "forward", free = free, threads = threads), error = \(e) NULL)
+        if (!is.null(s_lap) && !is.null(s_lap$vcov) && nrow(s_lap$vcov) >= P_free) {
+          V_l <- s_lap$vcov[seq_len(P_free), seq_len(P_free), drop = FALSE]
+          V_l <- 0.5 * (V_l + t(V_l))
+          ev_l <- tryCatch(eigen(V_l, symmetric = TRUE, only.values = TRUE)$values, error = \(e) NA_real_)
+          if (!anyNA(ev_l) && min(ev_l) > 1e-10 * max(abs(ev_l))) B_inv_init <- V_l
+        }
+      }
     }
+    lap_time <- proc.time()[3] - t_l0
   }
   if (is.null(H_cur)) {
     # Fast cold-start initial precision: single C++ fgh at (p_cur, mu_cur)
@@ -276,14 +287,13 @@ um_cvi_solve <- function(eng, par, th, psi, chol_pattern = NULL, nz_pattern = NU
   }
   L_cur <- cvi_factor_precision(H_cur, cp, nz_pairs)
 
-  # Stage 2: Damped Opper-Archambeau fixed-point outer loop (with safe Aitken acceleration on contracting p)
+  # Stage 2: Profiled Outer Quasi-Newton (Projected BFGS) on the OA-CVI score equation g_prof(phi) = 0.
+  # At fixed phi, inner (mu, L) equilibrates rapidly (contraction ~0.15, 2-3 OA steps), avoiding the
+  # slow joint EM contraction (rho ~0.98 on sparse crossed variance components).
   n_fg <- 0L
   n_fgh <- 0L
   elbo_hist <- numeric(0)
   converged <- FALSE
-  dp_prev <- NULL
-  lo_in <- c(lo_free, rep(-Inf, q))
-  hi_in <- c(hi_free, rep(Inf, q))
 
   expand_p <- function(pf) {
     pv <- p_cur
@@ -291,123 +301,24 @@ um_cvi_solve <- function(eng, par, th, psi, chol_pattern = NULL, nz_pattern = NU
     pv
   }
 
-  for (round in seq_len(max_rounds)) {
-    logdet_L <- sum(log(pmax(L_cur[diag_pos], 1e-12)))
-    cache <- new.env(parent = emptyenv())
-    ev_in <- function(x) {
-      if (!is.null(cache$x) && identical(x, cache$x)) return(cache$res)
-      pf <- if (P_free > 0L) x[seq_len(P_free)] else numeric(0)
-      mp <- x[P_free + seq_len(q)]
-      pv <- expand_p(pf)
-      r <- call_batch(pv, mp, L_cur, want_H = 0L)
-      n_fg <<- n_fg + 1L
-      if (length(r) < 3L || !is.finite(r[[1L]])) {
-        res <- list(f = 1e30, g = rep(0, P_free + q))
-      } else {
-        f_val <- r[[1L]] + logdet_L - const_ent
-        gp_f <- if (P_free > 0L) r[[2L]][i_free] else numeric(0)
-        res <- list(f = f_val, g = c(gp_f, r[[3L]]))
-        if (is.function(on_eval)) on_eval(f_val, n_fg)
-      }
-      cache$x <- x
-      cache$res <- res
-      res
-    }
-    x_init <- c(if (P_free > 0L) p_cur[i_free] else numeric(0), mu_cur)
-    it_cap <- if (round == 1L && !use_lap) max(as.integer(inner_maxit), 50L) else as.integer(inner_maxit)
-    opt_in <- stats::optim(
-      x_init,
-      fn = \(x) ev_in(x)$f,
-      gr = \(x) ev_in(x)$g,
-      method = "L-BFGS-B",
-      lower = lo_in, upper = hi_in,
-      control = list(maxit = it_cap, factr = 1e8, lmm = 10L)
-    )
-    p_new <- expand_p(if (P_free > 0L) opt_in$par[seq_len(P_free)] else numeric(0))
-    mu_new <- opt_in$par[P_free + seq_len(q)]
-    dp_vec <- if (P_free > 0L) p_new[i_free] - p_cur[i_free] else numeric(0)
-    dp <- if (P_free > 0L) max(abs(dp_vec)) else 0
-    dmu <- max(abs(mu_new - mu_cur))
-    # Safe Aitken extrapolation on p when consecutive rounds contract along the same direction (e.g., cold-start variance components)
-    if (P_free > 0L && !is.null(dp_prev) && dp >= tol_p) {
-      n1 <- sqrt(sum(dp_prev^2))
-      n2 <- sqrt(sum(dp_vec^2))
-      if (n1 > 1e-12 && n2 > 1e-12 && n2 < 0.99 * n1) {
-        cos_a <- sum(dp_vec * dp_prev) / (n1 * n2)
-        if (cos_a > 0.9) {
-          denom <- sqrt(sum((dp_vec - dp_prev)^2))
-          step_ext <- min(3.0, n2 / max(denom, 1e-12))
-          p_try <- pmin(pmax(p_new[i_free] + step_ext * dp_vec, lo_free), hi_free)
-          p_new[i_free] <- p_try
-          dp_prev <- NULL
-        } else {
-          dp_prev <- dp_vec
-        }
-      } else {
-        dp_prev <- dp_vec
-      }
-    } else if (P_free > 0L) {
-      dp_prev <- dp_vec
-    }
-    p_cur <- p_new
-    mu_cur <- mu_new
-    elbo_hist <- c(elbo_hist, -opt_in$value)
-
-    # Outer Opper-Archambeau precision update: Q = E_q[H(phi, psi)]
-    rh <- call_batch(p_cur, mu_cur, L_cur, want_H = 1L)
-    n_fgh <- n_fgh + 1L
-    if (length(rh) >= 2L) {
-      alpha <- if (round == 1L && !use_lap) 1.0 else as.numeric(damp)
-      H_cur <- alpha * rh[[2L]] + (1.0 - alpha) * H_cur
-      L_new <- cvi_factor_precision(H_cur, cp, nz_pairs)
-      dL <- max(abs(log(pmax(L_new[diag_pos], 1e-12)) - log(pmax(L_cur[diag_pos], 1e-12))))
-      L_cur <- L_new
-    } else {
-      dL <- 0
-    }
-    d_elbo <- if (length(elbo_hist) >= 2L) abs(elbo_hist[length(elbo_hist)] - elbo_hist[length(elbo_hist) - 1L]) else Inf
-    if (round >= 2L && dp < tol_p && dL < tol_L && (dmu < 2e-2 || d_elbo < 1e-3)) {
-      converged <- TRUE
-      break
-    }
+  proj_grad <- function(pf, gf) {
+    if (P_free == 0L) return(numeric(0))
+    gp <- gf
+    at_lo <- is.finite(lo_free) & (pf <= lo_free + 1e-12) & (gp > 0)
+    at_hi <- is.finite(hi_free) & (pf >= hi_free - 1e-12) & (gp < 0)
+    gp[at_lo | at_hi] <- 0
+    gp
   }
 
-  # Final tight polish at converged L_cur so outer & mu gradients are accurate for Profiled SE
-  logdet_L <- sum(log(pmax(L_cur[diag_pos], 1e-12)))
-  cache_f <- new.env(parent = emptyenv())
-  ev_polish <- function(x) {
-    if (!is.null(cache_f$x) && identical(x, cache_f$x)) return(cache_f$res)
-    pf <- if (P_free > 0L) x[seq_len(P_free)] else numeric(0)
-    mp <- x[P_free + seq_len(q)]
-    r <- call_batch(expand_p(pf), mp, L_cur, want_H = 0L)
-    n_fg <<- n_fg + 1L
-    if (length(r) < 3L || !is.finite(r[[1L]])) {
-      res <- list(f = 1e30, g = rep(0, P_free + q))
-    } else {
-      res <- list(f = r[[1L]] + logdet_L - const_ent,
-                  g = c(if (P_free > 0L) r[[2L]][i_free] else numeric(0), r[[3L]]))
-    }
-    cache_f$x <- x
-    cache_f$res <- res
-    res
-  }
-  opt_pol <- stats::optim(
-    c(if (P_free > 0L) p_cur[i_free] else numeric(0), mu_cur),
-    fn = \(x) ev_polish(x)$f, gr = \(x) ev_polish(x)$g,
-    method = "L-BFGS-B", lower = lo_in, upper = hi_in,
-    control = list(maxit = 40L, factr = 1e5, lmm = 10L)
-  )
-  p_cur <- expand_p(if (P_free > 0L) opt_pol$par[seq_len(P_free)] else numeric(0))
-  mu_cur <- opt_pol$par[P_free + seq_len(q)]
-  f_final <- opt_pol$value
-
-  # Helper: solve (mu, L) at perturbed outer parameter p_try (warm-started) and return profiled outer gradient
-  profile_grad <- function(p_try) {
-    solve_mu <- function(mu_start, L_use, maxit_mu = 20L) {
+  # Equilibrate (mu, L) at fixed outer parameter pv via inner L-BFGS-B on mu + up to n_lr OA precision updates
+  equilibrate_q <- function(pv, mu_start, L_start, H_start = NULL, n_lr = 3L,
+                            maxit_mu = 12L, factr_mu = 1e6, tol_L_in = 1e-4, count = TRUE) {
+    solve_mu <- function(ms, Lu, mit = maxit_mu) {
       c_mu <- new.env(parent = emptyenv())
       ev_mu <- function(mp) {
         if (!is.null(c_mu$x) && identical(mp, c_mu$x)) return(c_mu$res)
-        r <- call_batch(p_try, mp, L_use, want_H = 0L)
+        r <- call_batch(pv, mp, Lu, want_H = 0L)
+        if (count) n_fg <<- n_fg + 1L
         if (length(r) < 3L || !is.finite(r[[1L]])) {
           res <- list(f = 1e30, g = rep(0, q), gp = rep(NA_real_, P))
         } else {
@@ -417,31 +328,136 @@ um_cvi_solve <- function(eng, par, th, psi, chol_pattern = NULL, nz_pattern = NU
         c_mu$res <- res
         res
       }
-      om <- stats::optim(mu_start, fn = \(m) ev_mu(m)$f, gr = \(m) ev_mu(m)$g,
-                         method = "L-BFGS-B", control = list(maxit = maxit_mu, factr = 1e6, lmm = 8L))
-      list(mu = om$par, gp = ev_mu(om$par)$gp)
+      om <- stats::optim(ms, fn = \(m) ev_mu(m)$f, gr = \(m) ev_mu(m)$g,
+                         method = "L-BFGS-B", control = list(maxit = mit, factr = factr_mu, lmm = 8L))
+      r_end <- ev_mu(om$par)
+      list(mu = om$par, f_um = r_end$f, gp = r_end$gp)
     }
-    # Step 1: equilibrate mu at (p_try, L_cur)
-    s_cur <- solve_mu(mu_cur, L_cur, maxit_mu = 8L)
-    L_use <- L_cur
-    # Step 2: up to 2 OA precision updates to capture full Linear-Response coupling dQ/dphi (early-exit if already tight)
-    for (k_lr in seq_len(2L)) {
-      rh_k <- call_batch(p_try, s_cur$mu, L_use, want_H = 1L)
-      if (length(rh_k) < 2L) break
-      L_next <- cvi_factor_precision(rh_k[[2L]], cp, nz_pairs)
-      dL_k <- max(abs(log(pmax(L_next[diag_pos], 1e-12)) - log(pmax(L_use[diag_pos], 1e-12))))
-      L_use <- L_next
-      s_cur <- solve_mu(s_cur$mu, L_use, maxit_mu = 8L)
-      if (dL_k < 1e-4) break
+    Lu <- L_start
+    Hu <- H_start
+    sc <- solve_mu(mu_start, Lu)
+    if (!all(is.finite(sc$gp))) return(list(ok = FALSE, f = 1e30, gp = rep(NA_real_, P), mu = sc$mu, L = Lu, H = Hu))
+    for (k in seq_len(n_lr)) {
+      rh <- call_batch(pv, sc$mu, Lu, want_H = 1L)
+      if (count) n_fgh <<- n_fgh + 1L
+      if (length(rh) < 2L) break
+      Hu <- rh[[2L]]
+      Ln <- cvi_factor_precision(Hu, cp, nz_pairs)
+      dL_k <- max(abs(log(pmax(Ln[diag_pos], 1e-12)) - log(pmax(Lu[diag_pos], 1e-12))))
+      Lu <- Ln
+      sc <- solve_mu(sc$mu, Lu)
+      if (!all(is.finite(sc$gp))) return(list(ok = FALSE, f = 1e30, gp = rep(NA_real_, P), mu = sc$mu, L = Lu, H = Hu))
+      if (dL_k < tol_L_in) break
     }
-    s_cur$gp[i_free]
+    f_elbo <- sc$f_um + sum(log(pmax(Lu[diag_pos], 1e-12))) - const_ent
+    list(ok = TRUE, f = f_elbo, gp = sc$gp, mu = sc$mu, L = Lu, H = Hu)
+  }
+
+  r_cur <- equilibrate_q(p_cur, mu_cur, L_cur, H_cur, n_lr = if (use_lap) 3L else 4L,
+                         maxit_mu = if (use_lap) 15L else 25L, tol_L_in = 1e-4)
+  mu_cur <- r_cur$mu
+  L_cur <- r_cur$L
+  if (!is.null(r_cur$H)) H_cur <- r_cur$H
+  elbo_hist <- c(elbo_hist, -r_cur$f)
+  if (is.function(on_eval)) on_eval(r_cur$f, n_fg)
+
+  if (P_free == 0L) {
+    converged <- isTRUE(r_cur$ok)
+  } else {
+    g_cur <- proj_grad(p_cur[i_free], r_cur$gp[i_free])
+    tol_g <- max(5e-4, tol_p)
+    has_B <- !is.null(B_inv_init)
+    B_inv <- if (has_B) B_inv_init else diag(min(0.25, 0.3 / max(1, max(abs(g_cur)))), P_free)
+    n_outer <- max(as.integer(max_rounds), 15L)
+
+    for (it in seq_len(n_outer)) {
+      gn_inf <- max(abs(g_cur))
+      if (gn_inf < tol_g) {
+        converged <- TRUE
+        break
+      }
+      step <- -as.numeric(B_inv %*% g_cur)
+      # Ensure descent alignment with projected gradient
+      if (!all(is.finite(step)) || sum(step * g_cur) >= 0) {
+        sc0 <- min(0.2, 0.25 / max(1, gn_inf))
+        B_inv <- diag(sc0, P_free)
+        has_B <- FALSE
+        step <- -sc0 * g_cur
+      }
+      # Trust-region step cap
+      max_s <- max(abs(step))
+      if (max_s > 0.8) step <- step * (0.8 / max_s)
+
+      gn2_cur <- sqrt(sum(g_cur^2))
+      accepted <- FALSE
+      for (alpha in c(1.0, 0.5, 0.25, 0.125, 0.05)) {
+        pf_try <- pmin(pmax(p_cur[i_free] + alpha * step, lo_free), hi_free)
+        if (max(abs(pf_try - p_cur[i_free])) < 1e-12) next
+        pv_try <- expand_p(pf_try)
+        r_try <- equilibrate_q(pv_try, mu_cur, L_cur, H_cur, n_lr = 3L, maxit_mu = 12L, tol_L_in = 1e-4)
+        if (!isTRUE(r_try$ok)) next
+        g_try <- proj_grad(pf_try, r_try$gp[i_free])
+        gn2_try <- sqrt(sum(g_try^2))
+        if (gn2_try <= 0.995 * gn2_cur || max(abs(g_try)) < tol_g || (alpha <= 0.05 && gn2_try <= 1.25 * gn2_cur)) {
+          s_v <- pf_try - p_cur[i_free]
+          y_v <- g_try - g_cur
+          sy <- sum(s_v * y_v)
+          sn <- sqrt(sum(s_v^2))
+          yn <- sqrt(sum(y_v^2))
+          if (sy > 1e-10 * sn * yn) {
+            if (!has_B) {
+              # Nocedal-Wright initial scaling before first BFGS update
+              B_inv <- diag(sy / max(yn^2, 1e-12), P_free)
+              has_B <- TRUE
+            }
+            rho <- 1.0 / sy
+            V_m <- diag(P_free) - rho * tcrossprod(s_v, y_v)
+            B_inv <- V_m %*% B_inv %*% t(V_m) + rho * tcrossprod(s_v)
+            B_inv <- 0.5 * (B_inv + t(B_inv))
+          }
+          p_cur <- pv_try
+          mu_cur <- r_try$mu
+          L_cur <- r_try$L
+          if (!is.null(r_try$H)) H_cur <- r_try$H
+          r_cur <- r_try
+          g_cur <- g_try
+          elbo_hist <- c(elbo_hist, -r_cur$f)
+          if (is.function(on_eval)) on_eval(r_cur$f, n_fg)
+          accepted <- TRUE
+          if (max(abs(s_v)) < tol_p && max(abs(g_cur)) < 5 * tol_g) converged <- TRUE
+          break
+        }
+      }
+      if (converged) break
+      if (!accepted) {
+        if (max(abs(g_cur)) < 5e-3) converged <- TRUE
+        break
+      }
+    }
+    if (!converged && max(abs(g_cur)) < tol_g) converged <- TRUE
+  }
+
+  # Final tight equilibration at converged p_cur for accurate ELBO & Profiled SE base point
+  r_fin <- equilibrate_q(p_cur, mu_cur, L_cur, H_cur, n_lr = 4L, maxit_mu = 15L, factr_mu = 1e5, tol_L_in = 5e-5)
+  if (isTRUE(r_fin$ok)) {
+    mu_cur <- r_fin$mu
+    L_cur <- r_fin$L
+    if (!is.null(r_fin$H)) H_cur <- r_fin$H
+    r_cur <- r_fin
+  }
+  f_final <- r_cur$f
+
+  # Stage 3: Exact Profiled / Linear-Response SE at converged (p_cur, mu_cur, L_cur)
+  # Always warm-start each perturbation from the FIXED converged (mu_cur, L_cur) without mutating them.
+  profile_grad <- function(p_try) {
+    rt <- equilibrate_q(p_try, mu_cur, L_cur, H_cur, n_lr = 4L, maxit_mu = 12L, factr_mu = 1e5, tol_L_in = 5e-5, count = FALSE)
+    rt$gp[i_free]
   }
 
   H_prof <- NULL
   vcov_out <- NULL
   if (isTRUE(se) && P_free > 0L) {
-    # Base profiled gradient (equilibrated identically to perturbed points to cancel any residual OA gap!)
-    g0 <- profile_grad(p_cur)
+    g0 <- r_cur$gp[i_free]
     H_prof <- matrix(0, P_free, P_free)
     for (j in seq_len(P_free)) {
       idx <- i_free[j]
