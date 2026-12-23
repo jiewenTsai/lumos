@@ -70,4 +70,9 @@ lumos does not know the model language. jaba.torch compiles a model into lumos f
 
 lumos is free software under the GNU General Public License, version 3 or later (GPL (>= 3)); see [LICENSE.md](LICENSE.md). Copyright (C) 2026 Jie-Wen Tsai.
 
-lumos calls, but does not include, torch and LibTorch.
+lumos calls, but does not include, torch and LibTorch (BSD-style licences).
+
+lumos includes two pieces by other authors, both under licences that allow it. Their notices are in [inst/COPYRIGHTS](inst/COPYRIGHTS).
+
+- JSON for Modern C++ 3.11.2 by Niels Lohmann (MIT), unchanged, in `src/vendor/nlohmann/`.
+- The Sobol direction numbers of Joe and Kuo (2008) (BSD-style), the table in `src/lumos_sobol.cpp`.

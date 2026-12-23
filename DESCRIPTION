@@ -1,7 +1,13 @@
 Package: lumos
 Title: Scientific Float64 Primitives, Bijectors, Quadrature, and Batched Engines for R torch
 Version: 0.9.0
-Authors@R: person("Jie-Wen", "Tsai", email = "tsai.jiewen@gmail.com", role = c("aut", "cre", "cph"))
+Authors@R: c(
+    person("Jie-Wen", "Tsai", email = "tsai.jiewen@gmail.com", role = c("aut", "cre", "cph")),
+    person("Niels", "Lohmann", role = c("ctb", "cph"), comment = "JSON for Modern C++ in src/vendor/nlohmann"),
+    person("Evan", "Nemerson", role = c("ctb", "cph"), comment = "Hedley, part of JSON for Modern C++"),
+    person("Frances Y.", "Kuo", role = c("ctb", "cph"), comment = "Sobol direction numbers in src/lumos_sobol.cpp"),
+    person("Stephen", "Joe", role = c("ctb", "cph"), comment = "Sobol direction numbers in src/lumos_sobol.cpp"))
+Copyright: See the file inst/COPYRIGHTS for the work of other authors that lumos includes.
 Description: Provides strict float64/int64 primitives, numerically guarded
     log-density functions, differentiable tensor bijectors with exact Jacobians,
     Gauss-Hermite quadrature and Sobol points, outer optimisation and

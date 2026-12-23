@@ -109,34 +109,47 @@ inline bool small(const D& del, const D& sum) {
   return std::fabs(del.v) < std::fabs(sum.v) * kEps && std::fabs(del.da) < (1.0 + std::fabs(sum.da)) * kEps;
 }
 
-// continued fraction of I_x(a, b) (modified Lentz)
-template <class T>
-T betacf(T a, T b, double x) {
-  T qab = a + b, qap = a + C<T>(1.0), qam = a - C<T>(1.0);
-  T c = C<T>(1.0), d = C<T>(1.0) - qab * C<T>(x) / qap;
-  floor_tiny(d);
-  d = C<T>(1.0) / d;
-  T h = d;
-  for (int m = 1; m <= kMaxIt; ++m) {
-    double m2 = 2.0 * m;
-    T aa = C<T>(m) * (b - C<T>(m)) * C<T>(x) / ((qam + C<T>(m2)) * (a + C<T>(m2)));
-    d = C<T>(1.0) + aa * d;
-    floor_tiny(d);
-    c = C<T>(1.0) + aa / c;
-    floor_tiny(c);
-    d = C<T>(1.0) / d;
-    h = h * d * c;
-    aa = C<T>(-1.0) * (a + C<T>(m)) * (qab + C<T>(m)) * C<T>(x) / ((a + C<T>(m2)) * (qap + C<T>(m2)));
-    d = C<T>(1.0) + aa * d;
-    floor_tiny(d);
-    c = C<T>(1.0) + aa / c;
-    floor_tiny(c);
-    d = C<T>(1.0) / d;
-    T del = d * c;
-    h = h * del;
-    if (done(del, h)) break;
+// ---- continued fractions and series ----
+// Written for lumos from the formulas of the NIST Digital Library of Mathematical Functions (DLMF):
+// 3.10(iii) for the recurrence, 8.17.22 for I_x(a, b), 8.9.2 and 8.11.4 for the incomplete gamma function.
+
+// b0 + n1 / (d1 + n2 / (d2 + ...)) by the modified Lentz recurrence (Lentz 1976; Thompson and Barnett 1986).
+// term(k, num, den) fills the k-th partial numerator and denominator, k = 1, 2, ...
+// It stops at the first factor that is 1 to rounding, in the value and in the derivatives. A numerator that is
+// exactly 0 ends the fraction, so stopping there is exact.
+template <class T, class Term>
+T lentz(T b0, Term term) {
+  T f = b0;
+  floor_tiny(f);
+  // up is the ratio of successive numerators of the convergents, inv the inverse ratio of the denominators
+  T up = f, inv = C<T>(0.0);
+  for (int k = 1; k <= kMaxIt; ++k) {
+    T num = C<T>(0.0), den = C<T>(1.0);
+    term(k, num, den);
+    inv = den + num * inv;
+    floor_tiny(inv);
+    inv = C<T>(1.0) / inv;
+    up = den + num / up;
+    floor_tiny(up);
+    T step = up * inv;
+    f = f * step;
+    if (done(step, f)) break;
   }
-  return h;
+  return f;
+}
+
+// DLMF 8.17.22: I_x(a, b) = x^a (1 - x)^b / (a B(a, b)) / (1 + d1 / (1 + d2 / (1 + ...))),
+// d(2m + 1) = -(a + m)(a + b + m) x / ((a + 2m)(a + 2m + 1)), d(2m) = m (b - m) x / ((a + 2m - 1)(a + 2m))
+template <class T>
+T beta_fraction(T a, T b, double x) {
+  T X = C<T>(x);
+  return lentz<T>(C<T>(1.0), [&](int k, T& num, T& den) {
+    int m = k / 2;
+    T a2m = a + C<T>(2.0 * m);
+    num = (k % 2 == 1) ? C<T>(-1.0) * (a + C<T>(m)) * (a + b + C<T>(m)) * X / (a2m * (a2m + C<T>(1.0)))
+                       : C<T>(m) * (b - C<T>(m)) * X / ((a2m - C<T>(1.0)) * a2m);
+    den = C<T>(1.0);
+  });
 }
 
 // I_x(a, b); with T = D also dI/da, dI/db
@@ -146,6 +159,7 @@ T betainc1(double a, double b, double x) {
   if (!(a > 0.0) || !(b > 0.0) || std::isnan(x)) return C<T>(nan) + var<T>(0.0, 0) * C<T>(nan) + var<T>(0.0, 1) * C<T>(nan);
   if (x <= 0.0) return C<T>(0.0);
   if (x >= 1.0) return C<T>(1.0);
+  // the fraction converges fast for x < (a + 1) / (a + b + 2) (DLMF 8.17(v)); past it use I_x(a, b) = 1 - I_(1-x)(b, a)
   bool swap = x > (a + 1.0) / (a + b + 2.0);
   double aa = swap ? b : a, bb = swap ? a : b, xx = swap ? 1.0 - x : x;
   // slots follow the original arguments
@@ -153,9 +167,30 @@ T betainc1(double a, double b, double x) {
   T A = var<T>(aa, sa), B = var<T>(bb, sb);
   T front = texp(lgam<T>(aa + bb, true, true) - lgam<T>(aa, sa == 0, sa == 1) - lgam<T>(bb, sb == 0, sb == 1) +
                  A * C<T>(std::log(xx)) + B * C<T>(std::log1p(-xx))) / A;
-  T r = front * betacf<T>(A, B, xx);
+  T r = front / beta_fraction<T>(A, B, xx);
   if (swap) r = C<T>(1.0) - r;
   return r;
+}
+
+// DLMF 8.11.4: P(a, x) = e^(-x) x^a / Gamma(a) * sum over k >= 0 of x^k / (a (a + 1) ... (a + k))
+template <class T>
+T gamma_series(T a, double x) {
+  T term = C<T>(1.0) / a, total = term;
+  for (int k = 1; k <= kMaxIt; ++k) {
+    term = term * C<T>(x) / (a + C<T>(k));
+    total = total + term;
+    if (small(term, total)) break;
+  }
+  return total;
+}
+
+// DLMF 8.9.2: Q(a, x) = e^(-x) x^a / Gamma(a) / (x + 1 - a - 1 (1 - a) / (x + 3 - a - 2 (2 - a) / (x + 5 - a - ...)))
+template <class T>
+T gamma_fraction(T a, double x) {
+  return lentz<T>(C<T>(x + 1.0) - a, [&](int k, T& num, T& den) {
+    num = C<T>(-1.0 * k) * (C<T>(k) - a);
+    den = C<T>(x + 2.0 * k + 1.0) - a;
+  });
 }
 
 // P(a, x) or Q(a, x); with T = D also the derivative in a (slot da)
@@ -167,33 +202,10 @@ T gammainc1(double a, double x, bool upper) {
   if (std::isinf(x)) return C<T>(upper ? 0.0 : 1.0);
   T A = var<T>(a, 0);
   T front = texp(C<T>(-x) + A * C<T>(std::log(x)) - lgam<T>(a, true, false));
-  if (x < a + 1.0) {  // series for P
-    T ap = A, del = C<T>(1.0) / A, sum = del;
-    for (int n = 1; n <= kMaxIt; ++n) {
-      ap = ap + C<T>(1.0);
-      del = del * C<T>(x) / ap;
-      sum = sum + del;
-      if (small(del, sum)) break;
-    }
-    T p = front * sum;
-    return upper ? C<T>(1.0) - p : p;
-  }
-  // continued fraction for Q (modified Lentz)
-  T b = C<T>(x + 1.0) - A, c = C<T>(1.0 / kTiny), d = C<T>(1.0) / b, h = d;
-  for (int i = 1; i <= kMaxIt; ++i) {
-    T an = C<T>(-1.0 * i) * (C<T>(i) - A);
-    b = b + C<T>(2.0);
-    d = an * d + b;
-    floor_tiny(d);
-    c = b + an / c;
-    floor_tiny(c);
-    d = C<T>(1.0) / d;
-    T del = d * c;
-    h = h * del;
-    if (done(del, h)) break;
-  }
-  T q = front * h;
-  return upper ? q : C<T>(1.0) - q;
+  // the series is the stable one below x = a + 1, the fraction above
+  bool by_series = x < a + 1.0;
+  T part = by_series ? front * gamma_series<T>(A, x) : front / gamma_fraction<T>(A, x);
+  return by_series == upper ? C<T>(1.0) - part : part;
 }
 
 // ---- CPU kernels: broadcast, compute in double, return in the common floating type ----
