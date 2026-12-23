@@ -16,7 +16,7 @@ lumos_setup <- function(module, embedding = c("solved", "learned"), objective = 
                        d = NULL, points = NULL, K = NULL, M = 1L, seed = 1L, psi = NULL, backend = c("auto", "r", "cpp"),
                        nodes = c("auto", "grid", "halton"), k_tol = 0.05, k_max = 4096L, k_units = 4096L,
                        refine = c("one_step", "none"), iwvi = list(), hessian = c("auto", "fixed", "exact"),
-                       node_scale = 1.3, nz_pattern = NULL) {
+                       node_scale = 1.3, nz_pattern = NULL, n_class = NULL) {
   if (inherits(module, "um_refused")) stop("lumos: the model could not be turned into a function: ", attr(module, "why"), call. = FALSE)
   fm <- um_is_fun_model(module)
   if (!fm && !inherits(module, "nn_module_generator")) stop("lumos: `module` must be an nn_module generator or a list with lj, par and data", call. = FALSE)
@@ -36,6 +36,7 @@ lumos_setup <- function(module, embedding = c("solved", "learned"), objective = 
     # 節點數少、有 ψ 層或非 C++ 後端時自動用 "exact"。"fixed" 與 "exact" 可顯式指定
     hessian = match.arg(hessian), node_scale = as.numeric(node_scale),
     nz_pattern = nz_pattern %||% (if (fm) module$psi_nz_pattern),
+    n_class = as.integer(n_class %||% (if (fm) module$n_class) %||% 1L),
     psi = psi %||% (if (fm) module$psi) %||% character(), backend = match.arg(backend), hparams = list()), class = "um_spec")
 }
 um_is_fun_model <- function(x) {
@@ -327,7 +328,7 @@ lumos_fit <- function(spec, data, chunk = 1000L, maxit = 500L, callbacks = list(
       ck <- chunk
       if (isTRUE(nd$per_unit)) ck <- max(1L, min(chunk, (if (threads > 1L) 32768L else 65536L) %/% as.integer(nd$K * nd$M)))
       rows_opt <- if (length(psi) && identical(spec$hessian, "fixed") && identical(obj, "elbo")) "fixed" else TRUE
-      e <- tryCatch(lumos_um_engine(lj, data, spec$d, nd, par, psi = psi, chunk = ck, prior = prior, threads = threads, rows = rows_opt), error = \(e) conditionMessage(e))
+      e <- tryCatch(lumos_um_engine(lj, data, spec$d, nd, par, psi = psi, chunk = ck, prior = prior, threads = threads, rows = rows_opt, n_class = spec$n_class %||% 1L), error = \(e) conditionMessage(e))
       if (!is.character(e)) return(c(e, list(th = th)))
       why <<- e
       backend <<- "r"
@@ -395,7 +396,7 @@ lumos_fit <- function(spec, data, chunk = 1000L, maxit = 500L, callbacks = list(
   }
   call_cb("on_fit_begin")
   unit_out <- NULL
-  n_class <- if (is.null(lj)) 1L else if (is.function(lj)) 1L else length(lj)
+  n_class <- max(if (is.null(lj) || is.function(lj)) 1L else length(lj), as.integer(spec$n_class %||% 1L))
   if (spec$d == 0L && units) stop("lumos: units = TRUE requires unit-level latent variables (d >= 1)", call. = FALSE)
   if (n_class > 1L && units) stop("lumos: units = TRUE is not available with latent classes yet", call. = FALSE)
   # 學的 embedding 配潛在類別只有 R 引擎

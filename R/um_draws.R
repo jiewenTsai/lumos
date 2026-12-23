@@ -111,7 +111,7 @@ lumos_draws <- function(fit, sampler = c("chees_hmc", "mala"), n_chains = 16L, n
         }
         ck <- max(1L, min(ck, as.integer(cell_cap %/% max(1L, as.integer(nd$K * nd$M)))))
       }
-      e <- tryCatch(lumos_um_engine(lj, data, spec$d, nd, fit$par, psi = psi, chunk = ck, prior = prior, threads = thr_one), error = \(e) NULL)
+      e <- tryCatch(lumos_um_engine(lj, data, spec$d, nd, fit$par, psi = psi, chunk = ck, prior = prior, threads = thr_one, n_class = spec$n_class %||% 1L), error = \(e) NULL)
       if (!is.null(e)) return(e)
     }
     eng <- um_engine(lj, data, n, spec$d, nd, chunk = chunk, prior = prior)

@@ -117,13 +117,20 @@ lumos_unit_marginal <- function(chunks, p, psi = NULL, extra = NULL, threads = 1
 #   sum_m wm[m] logsumexp over the nodes of set m (ELBO with one node per set). The row-by-row Hessian is then not used.
 # Returns the same function of (mode, p, psi, M) as lumos_unit_marginal().
 lumos_unit_marginal_data <- function(lj, data, nodes, logw, p, psi = NULL, chunk = 2000L, extra = NULL, threads = 1L,
-                                     rows = TRUE, tol = 1e-9, wm = NULL, shift = NULL, shift_scale = 1.0) {
+                                     rows = TRUE, tol = 1e-9, wm = NULL, shift = NULL, shift_scale = 1.0, n_class = 1L) {
   # shift: NULL, or [N, d]. Then `nodes` [d, Q] is a point set in (0, 1) that every unit moves by its own shift (modulo 1)
   #   before it is turned into normal nodes, and `logw` [Q] is added to minus the log normal density of those nodes.
   #   The nodes of a chunk are made when the chunk is worked on, so none is kept per unit.
   # lj: one function, or a list of functions, one per latent class (each including the log class probability): every
   #   class gets its own mode and nodes, and the classes are summed with logsumexp. All classes read the same data.
+  # n_class: when > 1 with a single function `lj`, records ONE vectorized tape taking u [Q, n, C, d] -> [n, C, Q]
+  #   instead of duplicating C separate tapes.
+  n_class <- as.integer(n_class)
+  if (is.na(n_class) || n_class < 1L) stop("lumos_unit_marginal_data: `n_class` must be >= 1", call. = FALSE)
   ljs <- if (is.function(lj)) list(lj) else lj
+  if (n_class > 1L && length(ljs) > 1L) {
+    stop("lumos_unit_marginal_data: `n_class > 1` takes a single vectorized function `lj`, not a list of class functions", call. = FALSE)
+  }
   stopifnot(is.list(ljs), length(ljs) > 0L, all(vapply(ljs, is.function, logical(1))), is.list(data), length(data) > 0L,
     inherits(p, "torch_tensor"))
   none <- torch::torch_zeros(0L, dtype = p$dtype, device = p$device)
@@ -132,7 +139,8 @@ lumos_unit_marginal_data <- function(lj, data, nodes, logw, p, psi = NULL, chunk
   d <- nodes$shape[nodes$ndim - 1L]
   inputs <- function(n, q, seed, from = 1L) {
     torch::torch_manual_seed(seed)
-    c(list(start(p), start(psi), torch::torch_randn(c(q, n, d), dtype = p$dtype, device = p$device)$requires_grad_(TRUE)),
+    u_sh <- if (n_class == 1L) c(q, n, d) else c(q, n, n_class, d)
+    c(list(start(p), start(psi), torch::torch_randn(u_sh, dtype = p$dtype, device = p$device)$requires_grad_(TRUE)),
       lapply(unname(data), \(t) t$narrow(1L, from, n)))
   }
   record <- function(lj) {
@@ -174,7 +182,7 @@ lumos_unit_marginal_data <- function(lj, data, nodes, logw, p, psi = NULL, chunk
     if (!is.null(extra)) ptr(lumos_tape(extra, list(start(p), start(psi)), check = TRUE)),
     if (length(tapes) == 1L) ptr(tapes[[1L]]) else lapply(tapes, ptr), unname(data), as.numeric(n_unit), as.numeric(chunk),
     # nodes [d, Q] and logw [Q]: the same for every unit. nodes [N, d, Q] and logw [N, Q]: each unit its own nodes.
-    if (nodes$ndim == 3L) nodes$contiguous() else nodes$unsqueeze(1L)$contiguous(), if (logw$ndim == 2L) logw else logw$unsqueeze(1L), wm, shift, as.numeric(shift_scale)))
+    if (nodes$ndim == 3L) nodes$contiguous() else nodes$unsqueeze(1L)$contiguous(), if (logw$ndim == 2L) logw else logw$unsqueeze(1L), wm, shift, as.numeric(shift_scale), as.numeric(n_class)))
   }
   um_out_fn(um_live(make(), make, none), threads, rows, none)
 }

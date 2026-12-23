@@ -30,11 +30,12 @@ std::vector<void*> core_tape_run(void* h, const std::vector<void*>& inputs);
 void core_tape_free(void* h);
 int core_tape_is_dyn(void* x);
 std::vector<double> core_tape_info(void* h);
+std::vector<double> core_tape_scope_info(void* h, int hoist_mask);
 std::vector<std::string> core_tape_ops(void* h);
 void* core_um_new(void* extra, const std::vector<std::vector<void*>>& one, const std::vector<std::vector<void*>>& all,
                   const std::vector<void*>& nodes, const std::vector<void*>& logw);
 void* core_um_new_data(void* extra, const std::vector<void*>& tapes, const std::vector<void*>& data, int64_t n_unit,
-                       int64_t chunk, void* z, void* logw, void* wm, void* shift, double shift_scale);
+                       int64_t chunk, void* z, void* logw, void* wm, void* shift, double shift_scale, int64_t n_class);
 void core_um_free(void* h);
 void* core_um_clone(void* h);
 void core_pool_shutdown();
@@ -290,6 +291,16 @@ SEXP lumos_tape_info(SEXP tape) {
   return out;
 }
 
+SEXP lumos_tape_scope_info(SEXP tape, SEXP hoist_mask) {
+  void* h = tape_ptr(tape);
+  std::vector<double> v;
+  LUMOS_BEGIN v = core_tape_scope_info(h, Rf_asInteger(hoist_mask)); LUMOS_END
+  SEXP num = PROTECT(Rf_allocVector(REALSXP, v.size()));
+  for (size_t j = 0; j < v.size(); ++j) REAL(num)[j] = v[j];
+  UNPROTECT(1);
+  return num;
+}
+
 SEXP lumos_torch_build() {
 #ifdef LUMOS_TORCH_BUILD
   return Rf_mkString(LUMOS_TORCH_BUILD);
@@ -332,7 +343,7 @@ SEXP lumos_um_new(SEXP extra, SEXP one, SEXP all, SEXP nodes, SEXP logw) {
   return out;
 }
 // one tape for all chunks, data as inputs (core_um_new_data). The tapes are protected by the result; the data tensors are held by the chunks.
-SEXP lumos_um_new_data(SEXP extra, SEXP tape, SEXP data, SEXP n_unit, SEXP chunk, SEXP z, SEXP logw, SEXP wm, SEXP shift, SEXP shift_scale) {
+SEXP lumos_um_new_data(SEXP extra, SEXP tape, SEXP data, SEXP n_unit, SEXP chunk, SEXP z, SEXP logw, SEXP wm, SEXP shift, SEXP shift_scale, SEXP n_class) {
   void* h = nullptr;
   LUMOS_BEGIN
   std::vector<XPtrTorchTensor> k;
@@ -348,7 +359,8 @@ SEXP lumos_um_new_data(SEXP extra, SEXP tape, SEXP data, SEXP n_unit, SEXP chunk
   }
   if (tp.empty()) throw std::runtime_error("unit marginal: no tape");
   h = core_um_new_data(Rf_isNull(extra) ? nullptr : R_ExternalPtrAddr(extra), tp, d,
-                       (int64_t)Rf_asReal(n_unit), (int64_t)Rf_asReal(chunk), zr, wr, mr, sr, Rf_asReal(shift_scale));
+                       (int64_t)Rf_asReal(n_unit), (int64_t)Rf_asReal(chunk), zr, wr, mr, sr, Rf_asReal(shift_scale),
+                       (int64_t)Rf_asReal(n_class));
   LUMOS_END
   SEXP prot = PROTECT(Rf_list2(extra, tape));
   SEXP out = PROTECT(R_MakeExternalPtr(h, R_NilValue, prot));
@@ -463,7 +475,7 @@ static const R_CallMethodDef call_methods[] = {
     {"lumos_um_new", (DL_FUNC)&lumos_um_new, 5},
     {"lumos_um_eval", (DL_FUNC)&lumos_um_eval, 6},
     {"lumos_um_eval_batch", (DL_FUNC)&lumos_um_eval_batch, 6},
-    {"lumos_um_new_data", (DL_FUNC)&lumos_um_new_data, 10},
+    {"lumos_um_new_data", (DL_FUNC)&lumos_um_new_data, 11},
     {"lumos_um_clone", (DL_FUNC)&lumos_um_clone, 1},
     {"lumos_um_learned", (DL_FUNC)&lumos_um_learned, 6},
     {"lumos_um_rows_why", (DL_FUNC)&lumos_um_rows_why, 2},
@@ -486,6 +498,7 @@ static const R_CallMethodDef call_methods[] = {
     {"lumos_tape_end", (DL_FUNC)&lumos_tape_end, 2},
     {"lumos_tape_run", (DL_FUNC)&lumos_tape_run, 2},
     {"lumos_tape_info", (DL_FUNC)&lumos_tape_info, 1},
+    {"lumos_tape_scope_info", (DL_FUNC)&lumos_tape_scope_info, 2},
     {"lumos_tape_is_dyn", (DL_FUNC)&lumos_tape_is_dyn, 1},
     {"lumos_sobol_", (DL_FUNC)&lumos_sobol_, 4},
     {"lumos_halton_", (DL_FUNC)&lumos_halton_, 2},

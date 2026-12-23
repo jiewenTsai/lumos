@@ -82,9 +82,20 @@ struct CutPlan {
   std::string why;        // non-empty: the tape cannot be cut there (arg is then all -1)
 };
 
+// Partition of Tape::ops into outer-invariant prefix ops (depending only on inputs in hoist_mask + constants)
+// and remaining suffix ops, worked out once per hoist_mask.
+struct ScopePlan {
+  int hoist_mask = 0;
+  std::vector<size_t> pre_ops;
+  std::vector<size_t> suf_ops;
+  std::vector<int> bridge_slots;  // slots produced by pre_ops and read by suf_ops or out_slots
+  bool suf_writes = false;        // any suf_op mutates a tensor in-place (clone bridge slots on replay)
+};
+
 struct Tape {
-  std::mutex cut_mu;  // guards cut_plans (several threads replay one tape)
+  std::mutex cut_mu;  // guards cut_plans and scope_plans (several threads replay one tape)
   std::map<std::pair<int, int>, std::shared_ptr<const CutPlan>> cut_plans;
+  std::map<int, std::shared_ptr<const ScopePlan>> scope_plans;
   int n_inputs = 0;
   int n_slots = 0;
   // constants: static slots that replayed operators read, or static outputs (folded values)
@@ -370,9 +381,127 @@ struct TapeCut {
   std::vector<at::Tensor> pre, wide;
   std::string why;
 };
-std::vector<at::Tensor> tape_replay_cut(void* h, const std::vector<at::Tensor>& inputs, TapeCut* cut);
+struct TapeHoist {
+  int hoist_mask = 0;
+  std::shared_ptr<const void> plan;
+  std::vector<at::Tensor> bridge;
+};
+std::vector<at::Tensor> tape_replay_hoisted(void* h, const std::vector<at::Tensor>& inputs, const TapeHoist* hoist, TapeCut* cut);
+std::vector<at::Tensor> tape_replay_cut(void* h, const std::vector<at::Tensor>& inputs, TapeCut* cut) {
+  return tape_replay_hoisted(h, inputs, nullptr, cut);
+}
 std::vector<at::Tensor> tape_replay(void* h, const std::vector<at::Tensor>& inputs) {
-  return tape_replay_cut(h, inputs, nullptr);
+  return tape_replay_hoisted(h, inputs, nullptr, nullptr);
+}
+static std::shared_ptr<const ScopePlan> scope_plan(Tape* t, int hoist_mask) {
+  std::lock_guard<std::mutex> lk(t->cut_mu);
+  auto& at_key = t->scope_plans[hoist_mask];
+  if (at_key) return at_key;
+  auto pl = std::make_shared<ScopePlan>();
+  pl->hoist_mask = hoist_mask;
+  std::vector<int> dep(t->n_slots, 0);
+  for (int i = 0; i < t->n_inputs; ++i) dep[i] = i < 30 ? (1 << i) : (1 << 30);
+  std::vector<char> by_pre(t->n_slots, 0);
+  for (size_t k = 0; k < t->ops.size(); ++k) {
+    const Op& op = t->ops[k];
+    int all = is_random(op.handle.operator_name().name) ? (1 << 30) : 0;
+    for (const Arg& a : op.args) {
+      for (int sl : a.slots) {
+        if (sl >= 0) {
+          all |= dep[sl];
+          if (a.written && sl < t->n_inputs) all |= (1 << 30);
+        }
+      }
+    }
+    bool pre = (all & ~hoist_mask) == 0;
+    if (pre) {
+      pl->pre_ops.push_back(k);
+      for (const Out& o : op.outs)
+        for (int sl : o.slots)
+          if (sl >= 0) by_pre[sl] = 1;
+    } else {
+      pl->suf_ops.push_back(k);
+      for (const Arg& a : op.args)
+        if (a.written) pl->suf_writes = true;
+    }
+    for (const Arg& a : op.args)
+      if (a.written)
+        for (int sl : a.slots)
+          if (sl >= 0) dep[sl] |= all;
+    for (const Out& o : op.outs)
+      for (int sl : o.slots)
+        if (sl >= 0) dep[sl] |= all;
+  }
+  if (!pl->pre_ops.empty()) {
+    std::vector<char> used_suf(t->n_slots, 0);
+    for (int s : t->out_slots)
+      if (s >= 0) used_suf[s] = 1;
+    for (size_t k : pl->suf_ops) {
+      for (const Arg& a : t->ops[k].args)
+        for (int sl : a.slots)
+          if (sl >= 0) used_suf[sl] = 1;
+    }
+    for (int s = 0; s < t->n_slots; ++s)
+      if (by_pre[s] && used_suf[s]) pl->bridge_slots.push_back(s);
+  }
+  at_key = pl;
+  return pl;
+}
+TapeHoist tape_eval_pre(void* h, int hoist_mask, const std::vector<at::Tensor>& hoist_inputs) {
+  TapeHoist out;
+  if (!h || hoist_mask == 0) return out;
+  auto* t = static_cast<Tape*>(h);
+  if (!t->error.empty()) throw std::runtime_error("tape cannot be replayed: " + t->error);
+  auto pl = scope_plan(t, hoist_mask);
+  out.hoist_mask = hoist_mask;
+  out.plan = pl;
+  if (pl->pre_ops.empty()) return out;
+  std::vector<at::Tensor> slots(t->n_slots);
+  for (int i = 0; i < t->n_inputs && i < (int)hoist_inputs.size(); ++i)
+    if (i < 30 && (hoist_mask & (1 << i))) slots[i] = hoist_inputs[i];
+  for (size_t k = 0; k < t->consts.size(); ++k) {
+    const auto& c = t->consts[k];
+    slots[c.first] = t->const_written[k] ? c.second.clone(at::MemoryFormat::Preserve) : c.second;
+  }
+  torch::jit::Stack stack;
+  for (size_t op_idx : pl->pre_ops) {
+    const Op& op = t->ops[op_idx];
+    stack.clear();
+    stack.reserve(op.args.size());
+    for (const Arg& a : op.args) stack.push_back(build_arg(a, slots));
+    try {
+      if (op.no_grad) {
+        c10::NoGradGuard ng;
+        op.handle.callBoxed(&stack);
+      } else {
+        op.handle.callBoxed(&stack);
+      }
+    } catch (const std::exception& e) {
+      std::string msg = e.what();
+      size_t pos = msg.find("\nException raised");
+      if (pos != std::string::npos) msg.resize(pos);
+      throw std::runtime_error(msg + " [tape pre operator " + std::to_string(op_idx + 1) + ": " +
+                               c10::toString(op.handle.operator_name()) + "]");
+    }
+    size_t n = std::min(stack.size(), op.outs.size());
+    for (size_t k = 0; k < n; ++k) {
+      const Out& o = op.outs[k];
+      if (o.kind == A_TENSOR) {
+        slots[o.slots[0]] = stack[k].toTensor();
+      } else if (o.kind == A_TENSOR_LIST) {
+        auto l = stack[k].toTensorList();
+        for (size_t j = 0; j < o.slots.size() && j < l.size(); ++j) slots[o.slots[j]] = l.get(j);
+      }
+    }
+  }
+  out.bridge.reserve(pl->bridge_slots.size());
+  for (int s : pl->bridge_slots) out.bridge.push_back(slots[s]);
+  return out;
+}
+std::vector<double> core_tape_scope_info(void* h, int hoist_mask) {
+  auto* t = static_cast<Tape*>(h);
+  auto pl = scope_plan(t, hoist_mask);
+  return {(double)pl->pre_ops.size(), (double)pl->suf_ops.size(), (double)pl->bridge_slots.size()};
 }
 static std::shared_ptr<const CutPlan> cut_plan(Tape* t, int i_par, int i_lat) {
   std::lock_guard<std::mutex> lk(t->cut_mu);
@@ -426,7 +555,7 @@ static std::shared_ptr<const CutPlan> cut_plan(Tape* t, int i_par, int i_lat) {
   at_key = pl;
   return pl;
 }
-std::vector<at::Tensor> tape_replay_cut(void* h, const std::vector<at::Tensor>& inputs, TapeCut* cut) {
+std::vector<at::Tensor> tape_replay_hoisted(void* h, const std::vector<at::Tensor>& inputs, const TapeHoist* hoist, TapeCut* cut) {
   auto* t = static_cast<Tape*>(h);
   if (!t->error.empty()) throw std::runtime_error("tape cannot be replayed: " + t->error);
   if ((int)inputs.size() != t->n_inputs) throw std::runtime_error("tape: wrong number of inputs");
@@ -435,6 +564,11 @@ std::vector<at::Tensor> tape_replay_cut(void* h, const std::vector<at::Tensor>& 
     plan = cut_plan(t, cut->i_par, cut->i_lat);
     cut->why = plan->why;
   }
+  std::shared_ptr<const ScopePlan> spl;
+  if (hoist && hoist->plan) {
+    spl = std::static_pointer_cast<const ScopePlan>(hoist->plan);
+    if (spl->pre_ops.empty()) spl.reset();
+  }
   std::vector<at::Tensor> slots(t->n_slots);
   for (int i = 0; i < t->n_inputs; ++i) slots[i] = inputs[i];
   for (size_t k = 0; k < t->consts.size(); ++k) {
@@ -442,11 +576,19 @@ std::vector<at::Tensor> tape_replay_cut(void* h, const std::vector<at::Tensor>& 
     // a constant that a replayed operator writes into gets a fresh copy, so replays do not see each other
     slots[c.first] = t->const_written[k] ? c.second.clone(at::MemoryFormat::Preserve) : c.second;
   }
+  if (spl) {
+    for (size_t j = 0; j < spl->bridge_slots.size(); ++j) {
+      int s = spl->bridge_slots[j];
+      slots[s] = spl->suf_writes ? hoist->bridge[j].clone(at::MemoryFormat::Preserve) : hoist->bridge[j];
+    }
+  }
   torch::jit::Stack stack;
-  for (const Op& op : t->ops) {
+  const size_t n_run = spl ? spl->suf_ops.size() : t->ops.size();
+  for (size_t run_i = 0; run_i < n_run; ++run_i) {
+    const size_t op_idx = spl ? spl->suf_ops[run_i] : run_i;
+    const Op& op = t->ops[op_idx];
     stack.clear();
     stack.reserve(op.args.size());
-    const size_t op_idx = (size_t)(&op - t->ops.data());
     const int cut_arg = plan ? plan->arg[op_idx] : -1;
     const int cut_kind = plan ? plan->kind[op_idx] : 0;
     if (cut_arg >= 0 && cut_kind == 2) {

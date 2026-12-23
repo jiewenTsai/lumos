@@ -621,7 +621,14 @@ um_engine_d0 <- function(lj = NULL, data = list(), prior = NULL, n_unit = 0L, nz
   eval_t <- function(p) {
     val <- if (has_cls) {
       if (length(ljs) == 1L) {
-        ljs[[1L]](p, zero_u, data)$squeeze(2L)$sum()$neg()
+        out1 <- ljs[[1L]](p, zero_u, data)
+        if (out1$ndim == 3L) {
+          torch_logsumexp(out1$squeeze(3L), dim = 2L)$sum()$neg()
+        } else if (out1$ndim == 2L && out1$shape[2L] > 1L) {
+          torch_logsumexp(out1, dim = 2L)$sum()$neg()
+        } else {
+          out1$squeeze(2L)$sum()$neg()
+        }
       } else {
         cls <- torch_stack(lapply(ljs, \(f) f(p, zero_u, data)$squeeze(2L)), dim = 2L)
         torch_logsumexp(cls, dim = 2L)$sum()$neg()
@@ -1035,8 +1042,10 @@ um_engine_d0 <- function(lj = NULL, data = list(), prior = NULL, n_unit = 0L, nz
 # 回傳的物件和 R 版的用法相同：eval(par)、se(par)，有 ψ 時是 Laplace 過的目標
 # embed = "learned"：每個單位的中心與尺度是參數，回傳的 eval(par, emb, grad) 和 R 引擎學的版本相同，可以交給 um_optim()
 lumos_um_engine <- function(lj, data, d, nodes, par, psi = character(), chunk = 2000L, prior = NULL, threads = 1L, rows = TRUE,
-                            embed = c("solved", "learned"), allow_unbounded = FALSE) {
+                            embed = c("solved", "learned"), allow_unbounded = FALSE, n_class = 1L) {
   embed <- match.arg(embed)
+  n_class <- as.integer(n_class %||% 1L)
+  if (is.na(n_class) || n_class < 1L) stop("lumos: `n_class` must be >= 1", call. = FALSE)
   if (embed == "learned") {
     if (length(psi)) stop("lumos: the psi layer needs solved embeddings", call. = FALSE)
     um_guard_learned(nodes, allow_unbounded)
@@ -1063,11 +1072,17 @@ lumos_um_engine <- function(lj, data, d, nodes, par, psi = character(), chunk = 
     out
   }
   nd <- names(data)
-  # lj 是 list 時一個潛在類別一個函數：每個類別各自解眾數、各自放節點（需要接受 list 的 lumos 副本）
+  # lj 是 list 時一個潛在類別一個函數：每個類別各自解眾數、各自放節點
+  # lj 是單一函數且 n_class > 1 時，單一向量化磁帶直接吃 u [n, C, Q, d] 回傳 [n, C, Q]
   ljs <- if (is.function(lj)) list(lj) else lj
-  if (length(ljs) > 1L && embed == "learned") stop("lumos: latent classes need solved embeddings", call. = FALSE)
-  flats <- lapply(ljs, \(l) function(p, s, u, ...) l(c(unvec(p, like_p), unvec(s, like_s)), u$permute(c(2L, 1L, 3L)), stats::setNames(list(...), nd)))
-  flat <- if (length(flats) == 1L) flats[[1L]] else flats
+  if ((length(ljs) > 1L || n_class > 1L) && embed == "learned") stop("lumos: latent classes need solved embeddings", call. = FALSE)
+  if (n_class > 1L && length(ljs) == 1L) {
+    l1 <- ljs[[1L]]
+    flat <- function(p, s, u, ...) l1(c(unvec(p, like_p), unvec(s, like_s)), u$permute(c(2L, 3L, 1L, 4L)), stats::setNames(list(...), nd))
+  } else {
+    flats <- lapply(ljs, \(l) function(p, s, u, ...) l(c(unvec(p, like_p), unvec(s, like_s)), u$permute(c(2L, 1L, 3L)), stats::setNames(list(...), nd)))
+    flat <- if (length(flats) == 1L) flats[[1L]] else flats
+  }
   extra <- if (!is.null(prior)) function(p, s) prior(c(unvec(p, like_p), unvec(s, like_s)))
   # 共用節點：[d, Q] 與 [Q]。每個單位各自的節點：[N, d, Q] 與 [N, Q]（需要收這種形狀的 lumos 副本）
   shift <- NULL
@@ -1088,7 +1103,7 @@ lumos_um_engine <- function(lj, data, d, nodes, par, psi = character(), chunk = 
     zq <- nodes$z$reshape(c(nodes$M * nodes$K, nodes$d))$t()$contiguous()
     lw <- nodes$logw$reshape(-1L)
   }
-  args <- list(flat, data, zq, lw, vec(like_p), if (length(psi)) vec(like_s), chunk = chunk, extra = extra, threads = threads, rows = rows)
+  args <- list(flat, data, zq, lw, vec(like_p), if (length(psi)) vec(like_s), chunk = chunk, extra = extra, threads = threads, rows = rows, n_class = n_class)
   if (several) args$wm <- nodes$wm
   if (!is.null(shift)) {
     args$shift <- shift

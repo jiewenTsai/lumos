@@ -98,3 +98,12 @@ print.lumos_tape <- function(x, ...) {
     attr(x, "n_ops"), attr(x, "n_recorded"), attr(x, "n_folded"), attr(x, "n_dead"), attr(x, "n_consts")))
   invisible(x)
 }
+
+# Report how many operators in a recorded tape are hoisted into the outer-invariant prefix for `hoist_mask`
+# (bitmask of 0-based input indices; default 3L = inputs 0 and 1, i.e. p and psi in unit-marginal tapes).
+lumos_tape_scope_info <- function(tape, hoist_mask = 3L) {
+  if (!inherits(tape, "lumos_tape")) stop("lumos_tape_scope_info: `tape` must come from lumos_tape()", call. = FALSE)
+  tp <- environment(tape)$live()
+  v <- as.integer(.Call(C_lumos_tape_scope_info, tp, as.integer(hoist_mask)))
+  stats::setNames(v, c("n_pre", "n_suf", "n_bridge"))
+}
