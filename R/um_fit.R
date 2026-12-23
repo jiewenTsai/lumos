@@ -326,13 +326,17 @@ lumos_fit <- function(spec, data, chunk = 1000L, maxit = 500L, callbacks = list(
       # 多執行緒時上限取小一點，Hessian 也比較快（TE307）
       ck <- chunk
       if (isTRUE(nd$per_unit)) ck <- max(1L, min(chunk, (if (threads > 1L) 32768L else 65536L) %/% as.integer(nd$K * nd$M)))
-      e <- tryCatch(lumos_um_engine(lj, data, spec$d, nd, par, psi = psi, chunk = ck, prior = prior, threads = threads), error = \(e) conditionMessage(e))
+      rows_opt <- if (length(psi) && identical(spec$hessian, "fixed") && identical(obj, "elbo")) "fixed" else TRUE
+      e <- tryCatch(lumos_um_engine(lj, data, spec$d, nd, par, psi = psi, chunk = ck, prior = prior, threads = threads, rows = rows_opt), error = \(e) conditionMessage(e))
       if (!is.character(e)) return(c(e, list(th = th)))
       why <<- e
       backend <<- "r"
     }
     eng <- um_engine(lj, data, n, spec$d, nd, chunk = chunk, prior = prior)
-    if (length(psi)) return(c(um_psi(eng, psi), list(th = th, backend = "r")))
+    if (length(psi)) {
+      psi_hess <- if (identical(spec$hessian, "fixed")) "fixed" else "exact"
+      return(c(um_psi(eng, psi, hess = psi_hess), list(th = th, backend = "r")))
+    }
     list(th = th, psi = psi, backend = "r", state = eng$state, hess = function(par) eng$hess(par), unit_values = eng$unit_values,
       eval = function(par, grad = TRUE) {
         r <- eng$eval(par, grad = grad)
@@ -409,7 +413,7 @@ lumos_fit <- function(spec, data, chunk = 1000L, maxit = 500L, callbacks = list(
       V0 <- NULL
       while (K_now < spec$k_max) {
         if (is.null(V0)) {
-          V0 <- tryCatch(if (length(psi)) um_psi_se(eng, fit$par, th, psi, side = "forward", free = free)$vcov else solve(hess_free(eng, fit$par, k_eff = K_now)), error = \(e) NULL)
+          V0 <- tryCatch(if (length(psi)) um_psi_se(eng, fit$par, th, psi, side = "forward", free = free, threads = threads)$vcov else solve(hess_free(eng, fit$par, k_eff = K_now)), error = \(e) NULL)
           if (is.null(V0)) break
           V0 <- um_embed_vcov(V0[seq_along(i_free), seq_along(i_free), drop = FALSE], i_free, n_th)
         }
@@ -448,7 +452,7 @@ lumos_fit <- function(spec, data, chunk = 1000L, maxit = 500L, callbacks = list(
       }
       if (length(psi)) {
         kp <- new.env(parent = emptyenv())
-        s <- tryCatch(um_psi_se(eng, fit$par, th, psi, free = free, keep = kp), error = \(e) {
+        s <- tryCatch(um_psi_se(eng, fit$par, th, psi, free = free, keep = kp, threads = threads), error = \(e) {
           if (!grepl("not positive definite", conditionMessage(e), fixed = TRUE)) stop(e)
           warning(conditionMessage(e), "; no standard errors", call. = FALSE)
           NULL
@@ -465,8 +469,12 @@ lumos_fit <- function(spec, data, chunk = 1000L, maxit = 500L, callbacks = list(
       } else if (length(fixed)) {
         stop("lumos: fixed with a ", spec$objective, " objective needs the sandwich, which is not done yet", call. = FALSE)
       } else {
-        # 只算一次 Hessian，避免重複計算
-        H_eval <- eng$hess(fit$par)
+        # 只算一次 Hessian，避免重複計算；若顯式要求 hessian = "fixed"（例如 ELBO M > 1），優先走逐列節點固定 Hessian
+        H_eval <- if (identical(spec$hessian, "fixed") && identical(eng$backend, "lumos_cpp")) {
+          hess_mml(eng, fit$par)
+        } else {
+          eng$hess(fit$par)
+        }
         if (is.null(pd_inv(H_eval, spec$objective))) {
           ctx$vcov <- NULL
         } else {

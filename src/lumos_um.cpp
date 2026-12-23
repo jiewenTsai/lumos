@@ -773,7 +773,17 @@ bool rows_setup(Comp& c, const Tensor& x, const Tensor& logw, const Tensor& p0, 
     if (!c.rows_odd[b]) c.rows_red = c.rows_pcol[b].size(0) == c.rows_pcol[main].size(0) && at::equal(c.rows_ridx[b], c.rows_ridx[main]);
   return true;
 }
-Tensor rows_hess(const Comp& c, const Tensor& x, const Tensor& logw, const Tensor& p, const Tensor& psi, bool graph, int ip = 1) {
+// Objective over S [n, Q] = lj + logw for one node set (!wm.defined()) or M node sets weighted by wm [M]
+// (K_set = Q / M: K_set == 1 is the ELBO linear weighted average; K_set > 1 is multi-set IWAE).
+Tensor wm_objective(const Tensor& S, const Tensor& wm) {
+  if (!wm.defined()) return -at::logsumexp(S, {1}).sum();
+  int64_t M = wm.size(0), K_set = S.size(1) / M;
+  if (K_set == 1) return -(S * wm.view({1, M})).sum();
+  return -(at::logsumexp(S.view({S.size(0), M, K_set}), {2}) * wm.view({1, M})).sum();
+}
+
+Tensor rows_hess(const Comp& c, const Tensor& x, const Tensor& logw, const Tensor& p, const Tensor& psi, bool graph, int ip = 1,
+                 const Tensor& wm = Tensor()) {
   UmTick tk(2);  // 2: replay with cut + first grad
   TapeCut cut;
   cut.i_par = ip;
@@ -781,7 +791,19 @@ Tensor rows_hess(const Comp& c, const Tensor& x, const Tensor& logw, const Tenso
   if (cut.wide.size() != c.rows_cell.size()) throw std::runtime_error("unit marginal: the cut of the tape changed");
   int64_t n = lj.size(0), Q = lj.size(1), K = (ip == 0 ? p : psi).size(0), K1 = K + 1, B = (int64_t)cut.wide.size();
   Tensor S = lj + logw;
-  Tensor pi = (S - at::logsumexp(S, {1}, true)).exp();
+  bool has_wm = wm.defined();
+  int64_t M_sets = has_wm ? wm.size(0) : 1;
+  int64_t K_set = Q / M_sets;
+  Tensor pi, pi3;
+  if (!has_wm) {
+    pi = (S - at::logsumexp(S, {1}, true)).exp();
+  } else if (K_set == 1) {
+    pi = wm.view({1, Q}).expand({n, Q});
+  } else {
+    Tensor S3 = S.view({n, M_sets, K_set});
+    pi3 = (S3 - at::logsumexp(S3, {2}, true)).exp();
+    pi = (pi3 * wm.view({1, M_sets, 1})).reshape({n, Q});
+  }
   Vec g = grad(lj.sum(), cut.wide, true, true);
   // d/dpsi of the cut tensors: fixed when they are linear in psi. Nonlinear (rows_nonlin, one element of psi per element):
   // taken now with AD as J * 1 (double backward), in the graph when third derivatives are wanted, and h'' the same way again
@@ -888,8 +910,20 @@ Tensor rows_hess(const Comp& c, const Tensor& x, const Tensor& logw, const Tenso
     }
   }
   tk.lap(5);  // 5: covariance and the rest
-  Tensor G = flat.view({n, Q, K1}).narrow(2, 0, K), Gw = G * pi.unsqueeze(2), gbar = Gw.sum(1);
-  Tensor cov = at::einsum("nqk,nql->kl", {Gw, G}) - gbar.t().mm(gbar);
+  Tensor cov;
+  if (!has_wm) {
+    Tensor G = flat.view({n, Q, K1}).narrow(2, 0, K), Gw = G * pi.unsqueeze(2), gbar = Gw.sum(1);
+    cov = at::einsum("nqk,nql->kl", {Gw, G}) - gbar.t().mm(gbar);
+  } else if (K_set == 1) {
+    // ELBO (K = 1, M sets): linear weighted average over nodes has zero cross-node logsumexp covariance
+    cov = at::zeros({K, K}, lj.options());
+  } else {
+    Tensor G4 = flat.view({n, M_sets, K_set, K1}).narrow(3, 0, K);
+    Tensor Gw4 = G4 * pi.view({n, M_sets, K_set, 1});
+    Tensor gbar3 = (G4 * pi3.unsqueeze(3)).sum(2);
+    Tensor gbar_w = gbar3 * wm.view({1, M_sets, 1});
+    cov = at::einsum("nmkp,nmkq->pq", {Gw4, G4}) - at::einsum("nmp,nmq->pq", {gbar_w, gbar3});
+  }
   Tensor E = flat2.view({K1, K1}).narrow(0, 0, K).narrow(1, 0, K);
   // odd tensors: for every parameter one carries, one pass gives its pairs with all tensors (exact for any shapes)
   {
@@ -920,7 +954,7 @@ Tensor rows_hess(const Comp& c, const Tensor& x, const Tensor& logw, const Tenso
   if (ip == 0) {
     // the tensors that carry p are functions h(p): add sum_r dF/dh_r * d2h_r/dp2 (zero when h is linear). The graph from
     // p to h is small (no units, no nodes), so one pass per element of p costs little.
-    Tensor F = -at::logsumexp(S, {1}).sum();
+    Tensor F = wm_objective(S, wm);
     // dF/dh through the spread tensors, not straight from h: one h may be computed from another, and each must be held
     // fixed while the other moves
     Vec w = grad(F, cut.wide, false, true);
@@ -934,7 +968,7 @@ Tensor rows_hess(const Comp& c, const Tensor& x, const Tensor& logw, const Tenso
   }
   if (c.rows_nonlin) {
     // sum_r dF/dh_r * h''_r on the diagonal place of the one element of psi that h_r reads (F: minus the log marginal)
-    Tensor F = -at::logsumexp(S, {1}).sum();
+    Tensor F = wm_objective(S, wm);
     Vec w = grad(F, cut.wide, graph, true);
     Tensor flatd = at::zeros({K1}, lj.options());
     for (int64_t b = 0; b < B; ++b) {
@@ -947,9 +981,10 @@ Tensor rows_hess(const Comp& c, const Tensor& x, const Tensor& logw, const Tenso
   return -(E + cov);
 }
 // one backward pass per element of psi, nodes fixed: the reference for the check
-Tensor fixed_hess(const Comp& c, const Tensor& x, const Tensor& logw, const Tensor& p, const Tensor& psi0, int ip = 1) {
+Tensor fixed_hess(const Comp& c, const Tensor& x, const Tensor& logw, const Tensor& p, const Tensor& psi0, int ip = 1,
+                  const Tensor& wm = Tensor()) {
   Tensor psi = (ip == 0 ? p : psi0).detach().clone().requires_grad_(true);
-  Tensor y = -at::logsumexp(tape_replay(c.all, ip == 0 ? in3(c, psi, psi0.detach(), x) : in3(c, p.detach(), psi, x))[0] + logw, {1}).sum();
+  Tensor y = wm_objective(tape_replay(c.all, ip == 0 ? in3(c, psi, psi0.detach(), x) : in3(c, p.detach(), psi, x))[0] + logw, wm);
   Tensor g = grad(y, {psi}, true, true)[0], H = at::zeros({psi.size(0), psi.size(0)}, psi.options());
   if (g.requires_grad())
     for (int64_t j = 0; j < psi.size(0); ++j) H.select(0, j).copy_(grad(g.select(0, j), {psi}, false, j + 1 < psi.size(0))[0]);
@@ -958,9 +993,10 @@ Tensor fixed_hess(const Comp& c, const Tensor& x, const Tensor& logw, const Tens
 // The same Hessian times the columns of V [K, k], one backward pass per column. Two symmetric matrices that agree on
 // vectors with no special structure agree (a wrong element shows in the product), so this checks a Hessian at the cost of
 // k passes instead of K.
-Tensor fixed_hess_times(const Comp& c, const Tensor& x, const Tensor& logw, const Tensor& p, const Tensor& psi0, const Tensor& V) {
+Tensor fixed_hess_times(const Comp& c, const Tensor& x, const Tensor& logw, const Tensor& p, const Tensor& psi0, const Tensor& V,
+                        const Tensor& wm = Tensor()) {
   Tensor psi = psi0.detach().clone().requires_grad_(true);
-  Tensor y = -at::logsumexp(tape_replay(c.all, in3(c, p.detach(), psi, x))[0] + logw, {1}).sum();
+  Tensor y = wm_objective(tape_replay(c.all, in3(c, p.detach(), psi, x))[0] + logw, wm);
   Tensor g = grad(y, {psi}, true, true)[0], HV = at::zeros_like(V);
   if (g.requires_grad())
     for (int64_t j = 0; j < V.size(1); ++j) HV.select(1, j).copy_(grad((g * V.select(1, j)).sum(), {psi}, false, j + 1 < V.size(1))[0]);
@@ -975,7 +1011,8 @@ Tensor probe_vectors(int64_t K, int64_t k, const at::TensorOptions& o) {
 }
 // modes 2 and 3 for one chunk, or an empty vector when the chunk cannot be done this way
 Vec derive_rows(Chunk& ch, int mode, const Tensor& p0, const Tensor& psi0, const Tensor& M) {
-  if (ch.comps.size() != 1 || ch.z.size(2) == 0 || ch.wm.defined()) return {};  // several node sets: the general way
+  if (ch.comps.size() != 1 || ch.z.size(2) == 0) return {};
+  if (ch.wm.defined() && (ch.wm.size(0) < 1 || ch.z.size(2) % ch.wm.size(0) != 0)) return {};
   Comp& c = ch.comps[0];
   if (c.rows_state < 0 || !c.all || psi0.size(0) == 0) return {};
   at::AutoGradMode on(true);
@@ -993,14 +1030,14 @@ Vec derive_rows(Chunk& ch, int mode, const Tensor& p0, const Tensor& psi0, const
         // the two Hessians are taken with the nodes held fixed, so they must agree at any nodes: keep x (a new mode at the
         // moved point could fail)
         Tensor psi = psi_c.clone().requires_grad_(true);
-        Tensor Hs = rows_hess(c, x, ch.logw, p0.detach(), psi, false).detach();
+        Tensor Hs = rows_hess(c, x, ch.logw, p0.detach(), psi, false, 1, ch.wm).detach();
         double d, sc;
         if (Hs.size(0) <= 4) {
-          Tensor Hr = fixed_hess(c, x, ch.logw, p0, psi_c);
+          Tensor Hr = fixed_hess(c, x, ch.logw, p0, psi_c, 1, ch.wm);
           d = (Hs - Hr).abs().max().item<double>(), sc = 1 + Hr.abs().max().item<double>();
         } else {
           Tensor V = probe_vectors(Hs.size(0), 3, Hs.options());
-          Tensor HV = fixed_hess_times(c, x, ch.logw, p0, psi_c, V);
+          Tensor HV = fixed_hess_times(c, x, ch.logw, p0, psi_c, V, ch.wm);
           d = std::max((Hs.matmul(V) - HV).abs().max().item<double>(), (Hs - Hs.mT()).abs().max().item<double>());
           sc = 1 + Hs.abs().max().item<double>();
         }
@@ -1040,7 +1077,7 @@ Vec derive_rows(Chunk& ch, int mode, const Tensor& p0, const Tensor& psi0, const
   Tensor y = marginal(ch, p, psi, 1);
   if (third) x = fixed_nodes(c, ch.z, p, psi, true);
   tk.lap(7);
-  Tensor H = rows_hess(c, x, ch.logw, p, psi, third);
+  Tensor H = rows_hess(c, x, ch.logw, p, psi, third, 1, ch.wm);
   tk.lap(6);  // 6: final grads
   Vec out = !third ? Vec{y.detach(), grad(y, {psi}, false, false)[0], H.detach()} : grad(y + 0.5 * (M * H).sum(), {p, psi}, false, false);
   return out;
@@ -1067,8 +1104,8 @@ Tensor hess_p_rows(Chunk& ch, const Tensor& p0, const Tensor& psi0) {
     note_why(c0, "fewer than 2 quadrature nodes require the general Hessian");
     return {};
   }
-  if (ch.wm.defined()) {
-    note_why(c0, "several node sets require the general Hessian");
+  if (ch.wm.defined() && (ch.wm.size(0) < 1 || ch.z.size(2) % ch.wm.size(0) != 0)) {
+    note_why(c0, "node weights wm do not evenly divide the quadrature nodes");
     return {};
   }
   if (!c0.all || !c0.pool || c0.pool->outer.load() < 0 || p0.size(0) == 0) return {};
@@ -1096,8 +1133,8 @@ Tensor hess_p_rows(Chunk& ch, const Tensor& p0, const Tensor& psi0) {
           um_log("unit marginal rows in p: 4-unit check skipped (" + s.rows_why + ")\n");
         return {};
       }
-      Tensor Hs = rows_hess(s, xs, lw, p0.detach().clone().requires_grad_(true), psi0.detach(), false, 0).detach();
-      Tensor Hr = fixed_hess(s, xs, lw, p0, psi0, 0);
+      Tensor Hs = rows_hess(s, xs, lw, p0.detach().clone().requires_grad_(true), psi0.detach(), false, 0, ch.wm).detach();
+      Tensor Hr = fixed_hess(s, xs, lw, p0, psi0, 0, ch.wm);
       double d = (Hs - Hr).abs().max().item<double>();
       double sc = 1 + Hr.abs().max().item<double>();
       bool ok = d <= 1e-8 * sc;
@@ -1116,9 +1153,9 @@ Tensor hess_p_rows(Chunk& ch, const Tensor& p0, const Tensor& psi0) {
       c0.pool->outer = 1;
     }
   }
-  Tensor Hrows = rows_hess(c, x, ch.logw, p0.detach().clone().requires_grad_(true), psi0.detach(), false, 0).detach();
+  Tensor Hrows = rows_hess(c, x, ch.logw, p0.detach().clone().requires_grad_(true), psi0.detach(), false, 0, ch.wm).detach();
   if (std::getenv("LUMOS_UM_ROWS_FULLCHECK")) {
-    Tensor Hr = fixed_hess(c, x, ch.logw, p0, psi0, 0);
+    Tensor Hr = fixed_hess(c, x, ch.logw, p0, psi0, 0, ch.wm);
     char buf[200];
     std::snprintf(buf, sizeof(buf), "full-chunk check: n %lld, max diff %.3g, scale %.3g\n", (long long)x.size(1), (Hrows - Hr).abs().max().item<double>(), Hr.abs().max().item<double>());
     um_log(buf);
@@ -1330,7 +1367,9 @@ static Vec um_eval_vec(Marginal* m, int mode_raw, const Tensor& p, const Tensor&
   double t_start = um_time_on() ? um_now() : 0;
   std::atomic<long long> t_mode_us{0};
   // 16 added to the mode: take the Hessian in psi row by row where a chunk allows it (derive_rows)
-  bool rows = mode_raw >= 16;
+  // 32 added to the mode (rows = "fixed"): keep exact fixed-node rows_hess without comparing against moving-node general(2)
+  bool rows_fixed = (mode_raw & 32) != 0;
+  bool rows = (mode_raw & 16) != 0 || rows_fixed;
   int mode = mode_raw & 15;
   bool fixed_p = mode == 7;  // falls back to mode 6 chunk by chunk
   if (fixed_p) mode = 6;
@@ -1367,18 +1406,23 @@ static Vec um_eval_vec(Marginal* m, int mode_raw, const Tensor& p, const Tensor&
             if (c.comps.size() == 1 && q0.rows_state >= 0 && q0.rows_state < 2) {
               Vec a = derive_rows(c, 2, p, psi, M);
               if (!a.empty()) {
-                Vec full = general(2);
-                const Tensor& Hg = full[2];
-                double d = (a[2] - Hg).abs().max().item<double>(), sc = 1 + Hg.abs().max().item<double>();
-                q0.rows_state = d <= 1e-3 * sc ? 2 : -1;
-                if (q0.rows_state < 0) q0.rows_why = "with the nodes held fixed the Hessian is off by " + std::to_string(d / sc);
-                if (std::getenv("LUMOS_UM_ROWS_INFO")) {
-                  char buf[256];
-                  std::snprintf(buf, sizeof(buf), "unit marginal rows: %s (%.3g)\n",
-                                q0.rows_state > 0 ? "accurate" : q0.rows_why.c_str(), d / sc);
-                  um_log(buf);
+                if (rows_fixed) {
+                  q0.rows_state = 2;
+                  if (mode == 2) res[i] = a;
+                } else {
+                  Vec full = general(2);
+                  const Tensor& Hg = full[2];
+                  double d = (a[2] - Hg).abs().max().item<double>(), sc = 1 + Hg.abs().max().item<double>();
+                  q0.rows_state = d <= 1e-3 * sc ? 2 : -1;
+                  if (q0.rows_state < 0) q0.rows_why = "with the nodes held fixed the Hessian is off by " + std::to_string(d / sc);
+                  if (std::getenv("LUMOS_UM_ROWS_INFO")) {
+                    char buf[256];
+                    std::snprintf(buf, sizeof(buf), "unit marginal rows: %s (%.3g)\n",
+                                  q0.rows_state > 0 ? "accurate" : q0.rows_why.c_str(), d / sc);
+                    um_log(buf);
+                  }
+                  if (mode == 2) res[i] = q0.rows_state > 0 ? a : full;  // this mode is done: keep what was computed
                 }
-                if (mode == 2) res[i] = q0.rows_state > 0 ? a : full;  // this mode is done: keep what was computed
               }
             }
             if (res[i].empty()) res[i] = derive_rows(c, mode, p, psi, M);
@@ -1427,9 +1471,9 @@ static Vec um_eval_vec(Marginal* m, int mode_raw, const Tensor& p, const Tensor&
 
 // Per-chain damped Newton Laplace solve over psi inside C++ (avoids R lock-step barrier across chains).
 // Returns {f_lap, s_hat, H} if !need_grad, or {f_lap, g_p, s_hat, H} if need_grad.
-static Vec um_solve_psi_laplace(Marginal* m, bool rows, const Tensor& p, const Tensor& s0, int threads, bool need_grad) {
+static Vec um_solve_psi_laplace(Marginal* m, int rows_flag, const Tensor& p, const Tensor& s0, int threads, bool need_grad) {
   at::NoGradGuard ng;
-  int flag = rows ? 16 : 0;
+  int flag = rows_flag & 48;
   Tensor s = s0.detach().clone();
   Tensor none;
   int64_t q = s.numel();
@@ -1629,7 +1673,7 @@ std::vector<void*> core_um_eval(void* h, int mode, void* p_, void* psi_, void* m
   Vec tot = base_mode == 11 ? um_unit_post(m, p, psi, M.defined() && M.numel() > 0 && M.item<double>() > 0, Tensor(), threads)
     : base_mode == 12 ? um_unit_post(m, p, psi, false, M, threads)
     : (base_mode == 9 || base_mode == 10)
-    ? um_solve_psi_laplace(m, mode >= 16, p, psi, threads, base_mode == 9)
+    ? um_solve_psi_laplace(m, mode & 48, p, psi, threads, base_mode == 9)
     : um_eval_vec(m, mode, p, psi, M, threads);
   std::vector<void*> out;
   for (auto& t : tot) out.push_back(make_raw::Tensor(t.detach()));

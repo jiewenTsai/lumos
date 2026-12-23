@@ -94,13 +94,15 @@ lumos_unit_marginal <- function(chunks, p, psi = NULL, extra = NULL, threads = 1
     lapply(chunks, `[[`, "nodes"), lapply(chunks, `[[`, "logw")))
   live <- um_live(make(), make, p)
   modes <- c(f = 0L, fg = 1L, fgh = 2L, outer = 3L, cross = 4L, gp = 5L, hess = 6L, hess_fixed = 7L, fgp = 8L, laplace_psi = 9L, laplace_psi_f = 10L, unit_post = 11L, unit_sir = 12L)
+  rflag <- um_rows_flag(rows)
   out_fn <- function(mode, p, psi = NULL, M = NULL) {
     stopifnot(mode %in% names(modes))
     if (mode %in% c("outer", "cross") && is.null(M)) stop("lumos_unit_marginal: mode \"", mode, "\" needs `M`", call. = FALSE)
-    .Call(C_lumos_um_eval, live(), modes[[mode]] + if (isTRUE(rows)) 16L else 0L, p, psi %||% none, M, as.integer(threads))
+    .Call(C_lumos_um_eval, live(), modes[[mode]] + rflag, p, psi %||% none, M, as.integer(threads))
   }
   attr(out_fn, "um_live") <- live
-  attr(out_fn, "um_rows") <- isTRUE(rows)
+  attr(out_fn, "um_rows") <- rflag > 0L
+  attr(out_fn, "um_rows_flag") <- rflag
   attr(out_fn, "um_none") <- none
   attr(out_fn, "um_threads") <- as.integer(threads)
   out_fn
@@ -196,10 +198,18 @@ um_live <- function(h, make, ref) {
 um_modes <- c(f = 0L, fg = 1L, fgh = 2L, outer = 3L, cross = 4L, gp = 5L, hess = 6L, hess_fixed = 7L, fgp = 8L,
   laplace_psi = 9L, laplace_psi_f = 10L, unit_post = 11L, unit_sir = 12L)
 
+um_rows_flag <- function(rows) {
+  if (identical(rows, "fixed")) return(48L)
+  if (isTRUE(rows)) return(16L)
+  if (is.numeric(rows) && length(rows) == 1L) return(as.integer(rows))
+  0L
+}
+
 # The function of (mode, p, psi, M) around a unit-marginal handle (lumos_unit_marginal_data(), lumos_unit_marginal_clone()).
 # live: function that returns the handle (um_live()).
 um_out_fn <- function(live, threads, rows, none) {
   modes <- um_modes
+  rflag <- um_rows_flag(rows)
   # mode "learned": psi is not used; M is list(m, s) with each unit's centre [N, d] and scale [N, d, d] (lower triangle,
   # log scale on the diagonal) as parameters instead of solved ones. Returns f, df/dp, df/dm, df/ds ("learned_f": f only).
   out_fn <- function(mode, p, psi = NULL, M = NULL) {
@@ -208,10 +218,11 @@ um_out_fn <- function(live, threads, rows, none) {
     }
     stopifnot(mode %in% names(modes))
     if (mode %in% c("outer", "cross") && is.null(M)) stop("lumos_unit_marginal_data: mode \"", mode, "\" needs `M`", call. = FALSE)
-    .Call(C_lumos_um_eval, live(), modes[[mode]] + if (isTRUE(rows)) 16L else 0L, p, psi %||% none, M, as.integer(threads))
+    .Call(C_lumos_um_eval, live(), modes[[mode]] + rflag, p, psi %||% none, M, as.integer(threads))
   }
   attr(out_fn, "um_live") <- live
-  attr(out_fn, "um_rows") <- isTRUE(rows)
+  attr(out_fn, "um_rows") <- rflag > 0L
+  attr(out_fn, "um_rows_flag") <- rflag
   attr(out_fn, "um_none") <- none
   attr(out_fn, "um_threads") <- as.integer(threads)
   out_fn
@@ -233,9 +244,10 @@ lumos_unit_marginal_clone <- function(fn, threads = NULL) {
   src <- attr(fn, "um_live", exact = TRUE)
   if (is.null(src)) stop("lumos_unit_marginal_clone: `fn` must come from lumos_unit_marginal_data()", call. = FALSE)
   none <- attr(fn, "um_none", exact = TRUE)
+  rflag <- attr(fn, "um_rows_flag", exact = TRUE) %||% um_rows_flag(attr(fn, "um_rows", exact = TRUE))
   make <- function() .Call(C_lumos_um_clone, src())
   um_out_fn(um_live(make(), make, none), threads %||% attr(fn, "um_threads", exact = TRUE) %||% 1L,
-    attr(fn, "um_rows", exact = TRUE), none)
+    rflag, none)
 }
 
 # Evaluate a list of independent lumos_unit_marginal_data() closures in parallel across C++ threads.
@@ -253,8 +265,9 @@ lumos_unit_marginal_batch <- function(fns, mode, p_list, psi_list = NULL, M_list
     if (is.null(live)) stop("lumos_unit_marginal_batch: every element of `fns` must come from lumos_unit_marginal_data()", call. = FALSE)
     live()
   })
-  all_rows <- all(vapply(fns, \(fn) isTRUE(attr(fn, "um_rows", exact = TRUE)), logical(1)))
-  mode_int <- as.integer(modes[[mode]] + if (all_rows) 16L else 0L)
+  rflags <- vapply(fns, \(fn) attr(fn, "um_rows_flag", exact = TRUE) %||% um_rows_flag(attr(fn, "um_rows", exact = TRUE)), integer(1))
+  rflag_all <- if (all(rflags == rflags[1L])) rflags[1L] else if (all(rflags > 0L)) 16L else 0L
+  mode_int <- as.integer(modes[[mode]] + rflag_all)
   if (is.null(psi_list)) {
     psi_list <- lapply(fns, \(fn) attr(fn, "um_none", exact = TRUE) %||% torch::torch_zeros(0L, dtype = p_list[[1L]]$dtype, device = p_list[[1L]]$device))
   }

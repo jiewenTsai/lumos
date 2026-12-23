@@ -111,6 +111,7 @@ importFrom(Rcpp, evalCpp)
 # 單位邊際引擎與擬合流程（0.7.0，自 jaba.torch 的 advb_* 下沉）
 export(lumos_nodes)
 export(lumos_um_engine)
+export(lumos_eval_batch)
 export(lumos_optimize)
 export(lumos_pack)
 export(lumos_unpack)

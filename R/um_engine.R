@@ -1215,3 +1215,170 @@ um_penalty <- 1e100
 lumos_optimize <- function(eng, par, ...) {
   if (identical(eng$embed, "learned")) um_optim(eng, par, ...) else um_optim_cpp(eng, par, ...)
 }
+
+# 通用外層批次求值：一次輸入 S x D 的外層未受限參數矩陣 par_mat，在 C++ 引擎上以多執行緒跨點平行（共用磁帶、各自眾數快取）
+# 回傳 list(f = numeric(S), g = matrix(S, D) | NULL, psi = matrix(S, q) | NULL, ok = logical(S), parallel = logical(1))。
+# eng 可為 lumos_um_engine() / um_psi() / d = 0 引擎，或直接傳入 lumos_fit 物件。
+# 供 um_psi_se() 差分、lumos_profile()、DADVI / PSIS 重要性權重與多點評測共用。
+lumos_eval_batch <- function(eng, par_mat, grad = TRUE, threads = NULL, par = NULL, lower = -Inf, upper = Inf) {
+  fit_obj <- NULL
+  if (inherits(eng, "lumos_fit")) {
+    fit_obj <- eng
+    if (is.null(par)) par <- fit_obj$par
+    if (identical(lower, -Inf) && is.list(fit_obj$spec$module) && !is.null(fit_obj$spec$module$lower)) lower <- fit_obj$spec$module$lower
+    if (identical(upper, Inf) && is.list(fit_obj$spec$module) && !is.null(fit_obj$spec$module$upper)) upper <- fit_obj$spec$module$upper
+    eng <- fit_obj$engine
+  }
+  if (!is.list(eng) || !is.function(eng$eval)) {
+    stop("lumos_eval_batch: `eng` must be an engine or lumos_fit object with $eval", call. = FALSE)
+  }
+  if (identical(eng$embed, "learned")) {
+    stop("lumos_eval_batch: learned embeddings are not supported (requires a solved outer engine)", call. = FALSE)
+  }
+  if (!is.matrix(par_mat)) {
+    par_mat <- matrix(as.numeric(par_mat), nrow = 1L)
+  } else {
+    storage.mode(par_mat) <- "double"
+  }
+  S <- nrow(par_mat)
+  D_in <- ncol(par_mat)
+  psi <- eng$psi %||% (if (!is.null(fit_obj)) fit_obj$spec$psi) %||% character()
+  like_p <- eng$like_p %||% (if (!is.null(par)) par[setdiff(names(par), psi)])
+  like_s <- eng$like_s %||% (if (!is.null(par) && length(psi)) par[psi] else list())
+  th <- eng$th %||% names(like_p)
+  if (is.null(like_p) || length(th) == 0L) {
+    stop("lumos_eval_batch: supply `par` (or pass an lumos_fit / lumos_um_engine) so outer parameter shapes are known", call. = FALSE)
+  }
+  D_full <- length(lumos_pack(like_p))
+  q_psi <- if (length(like_s)) length(lumos_pack(like_s)) else 0L
+
+  # 支援 fit 帶 fixed 遮罩時只傳自由欄（D_in == sum(free_mask)）或傳完整外層欄（D_in == D_full）
+  i_free <- seq_len(D_full)
+  x0_full <- NULL
+  if (D_in != D_full) {
+    fm <- if (!is.null(fit_obj)) fit_obj$records$fixed_mask else NULL
+    if (!is.null(fm) && length(fm) == D_full && sum(!as.logical(fm)) == D_in && !is.null(par)) {
+      i_free <- which(!as.logical(fm))
+      x0_full <- lumos_pack(par[th])
+    } else {
+      stop(sprintf("lumos_eval_batch: ncol(par_mat) (%d) must match outer parameter dimension (%d)", D_in, D_full), call. = FALSE)
+    }
+  }
+
+  f_out <- rep(NA_real_, S)
+  g_out <- if (isTRUE(grad)) matrix(NA_real_, S, D_in) else NULL
+  psi_out <- if (q_psi > 0L) matrix(NA_real_, S, q_psi) else NULL
+  ok_out <- rep(FALSE, S)
+  if (S == 0L) return(list(f = f_out, g = g_out, psi = psi_out, ok = ok_out, parallel = FALSE))
+
+  lo_v <- if (is.null(lower) || length(lower) == 0L) rep(-Inf, D_full) else rep_len(as.numeric(lower), D_full)
+  hi_v <- if (is.null(upper) || length(upper) == 0L) rep(Inf, D_full) else rep_len(as.numeric(upper), D_full)
+  lo_chk <- lo_v[i_free]
+  hi_chk <- hi_v[i_free]
+  valid <- vapply(seq_len(S), \(s) {
+    row_s <- par_mat[s, ]
+    all(is.finite(row_s)) && all(row_s >= lo_chk) && all(row_s <= hi_chk)
+  }, logical(1))
+  idx <- which(valid)
+  if (length(idx) == 0L) return(list(f = f_out, g = g_out, psi = psi_out, ok = ok_out, parallel = FALSE))
+
+  threads <- max(1L, as.integer(threads %||% um_cores()))
+  can_cpp_batch <- is.function(eng$um_fn) && is.function(eng$clone) &&
+    exists("lumos_unit_marginal_batch", envir = asNamespace("lumos"), inherits = FALSE)
+
+  if (can_cpp_batch) {
+    mode <- if (q_psi == 0L) {
+      if (isTRUE(grad)) "fgp" else "f"
+    } else {
+      if (isTRUE(grad)) "laplace_psi" else "laplace_psi_f"
+    }
+    s0_t <- if (q_psi > 0L) {
+      src_psi <- if (!is.null(par) && all(psi %in% names(par))) par[psi] else like_s
+      torch_cat(lapply(unname(src_psi), \(t) t$detach()$reshape(-1L)))
+    }
+    make_p_t <- function(rows_idx) {
+      if (is.null(x0_full)) {
+        sub <- par_mat[rows_idx, , drop = FALSE]
+        torch::torch_unbind(torch_tensor(sub, dtype = dt64())$clone(), 1L)
+      } else {
+        lapply(rows_idx, \(s) torch_tensor(replace(x0_full, i_free, par_mat[s, ]), dtype = dt64())$clone())
+      }
+    }
+    n_workers <- min(length(idx), threads)
+    if (n_workers > 1L) {
+      workers <- lapply(seq_len(n_workers), \(k) lumos_unit_marginal_clone(eng$um_fn, threads = 1L))
+      for (a in seq(1L, length(idx), by = n_workers)) {
+        b <- min(length(idx), a + n_workers - 1L)
+        sub_idx <- idx[a:b]
+        m <- length(sub_idx)
+        p_list <- make_p_t(sub_idx)
+        s_list <- if (q_psi > 0L) rep(list(s0_t), m) else NULL
+        res_b <- lumos_unit_marginal_batch(workers[seq_len(m)], mode, p_list, s_list, threads = m)
+        for (k in seq_len(m)) {
+          rk <- res_b[[k]]
+          if (is.null(rk) || length(rk) < 1L) next
+          s <- sub_idx[k]
+          fv <- as.numeric(rk[[1L]]$detach()$cpu())[1L]
+          if (!is.finite(fv)) next
+          if (isTRUE(grad)) {
+            if (length(rk) < 2L) next
+            gv <- as.numeric(rk[[2L]]$detach()$cpu())[i_free]
+            if (any(!is.finite(gv))) next
+            g_out[s, ] <- gv
+          }
+          if (q_psi > 0L) {
+            psi_pos <- if (isTRUE(grad)) 3L else 2L
+            if (length(rk) >= psi_pos) psi_out[s, ] <- as.numeric(rk[[psi_pos]]$detach()$cpu())
+          }
+          f_out[s] <- fv
+          ok_out[s] <- TRUE
+        }
+      }
+      return(list(f = f_out, g = g_out, psi = psi_out, ok = ok_out, parallel = TRUE))
+    }
+    # 單點或 threads = 1：直接走 C++ um_fn，不額外複製把手
+    p_list <- make_p_t(idx)
+    for (k in seq_along(idx)) {
+      s <- idx[k]
+      rk <- tryCatch(eng$um_fn(mode, p_list[[k]], s0_t), error = \(e) NULL)
+      if (is.null(rk) || length(rk) < 1L) next
+      fv <- as.numeric(rk[[1L]]$detach()$cpu())[1L]
+      if (!is.finite(fv)) next
+      if (isTRUE(grad)) {
+        if (length(rk) < 2L) next
+        gv <- as.numeric(rk[[2L]]$detach()$cpu())[i_free]
+        if (any(!is.finite(gv))) next
+        g_out[s, ] <- gv
+      }
+      if (q_psi > 0L) {
+        psi_pos <- if (isTRUE(grad)) 3L else 2L
+        if (length(rk) >= psi_pos) psi_out[s, ] <- as.numeric(rk[[psi_pos]]$detach()$cpu())
+      }
+      f_out[s] <- fv
+      ok_out[s] <- TRUE
+    }
+    return(list(f = f_out, g = g_out, psi = psi_out, ok = ok_out, parallel = FALSE))
+  }
+
+  # R / d = 0 引擎序列安全路徑
+  base_par <- par %||% c(like_p, like_s)
+  for (s in idx) {
+    cur <- base_par
+    vec_full <- if (is.null(x0_full)) par_mat[s, ] else replace(x0_full, i_free, par_mat[s, ])
+    cur[th] <- lumos_unpack(vec_full, like_p)
+    r <- tryCatch(eng$eval(cur, grad = isTRUE(grad)), error = \(e) NULL)
+    if (is.null(r) || !is.finite(r$f)) next
+    if (isTRUE(grad)) {
+      gv_raw <- if (!is.null(r$g)) as.numeric(r$g) else if (!is.null(r$g_par)) lumos_pack(r$g_par[th]) else numeric(0)
+      gv <- gv_raw[i_free]
+      if (length(gv) != D_in || any(!is.finite(gv))) next
+      g_out[s, ] <- gv
+    }
+    if (q_psi > 0L && !is.null(r$par) && all(psi %in% names(r$par))) {
+      psi_out[s, ] <- lumos_pack(r$par[psi])
+    }
+    f_out[s] <- as.numeric(r$f)
+    ok_out[s] <- TRUE
+  }
+  list(f = f_out, g = g_out, psi = psi_out, ok = ok_out, parallel = FALSE)
+}
