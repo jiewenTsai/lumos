@@ -1839,6 +1839,161 @@ std::vector<std::string> core_um_rows_why(void* h, int ip) {
   return out;
 }
 
+// Sparse lower-triangular CSC forward solve: L^T delta = Z (column-major q x S).
+// Diagonal entry must be FIRST in each column: row_idx[col_ptr[j]] == j.
+void core_cvi_tri_fwd(const int* col_ptr, const int* row_idx, const double* L_val,
+                      const double* Z, double* delta, int q, int S) {
+  for (int k = q - 1; k >= 0; --k) {
+    int p0 = col_ptr[k], p1 = col_ptr[k + 1];
+    double inv_d = 1.0 / L_val[p0];
+    for (int s = 0; s < S; ++s) {
+      double* dcol = delta + (size_t)s * q;
+      double acc = Z[k + (size_t)s * q];
+      for (int p = p0 + 1; p < p1; ++p) acc -= L_val[p] * dcol[row_idx[p]];
+      dcol[k] = acc * inv_d;
+    }
+  }
+}
+
+// Sparse lower-triangular CSC VJP backward: solve L u = G_psi (q x S), accumulate g_L[p] = -sum_s delta(i,s) * u(j,s).
+void core_cvi_tri_bwd(const int* col_ptr, const int* row_idx, const double* L_val,
+                      const double* delta, const double* G_psi, double* gL, int q, int S, int nnz) {
+  std::vector<double> u(G_psi, G_psi + (size_t)q * S);
+  for (int j = 0; j < q; ++j) {
+    int p0 = col_ptr[j], p1 = col_ptr[j + 1];
+    double inv_d = 1.0 / L_val[p0];
+    for (int s = 0; s < S; ++s) {
+      double* ucol = u.data() + (size_t)s * q;
+      double uj = ucol[j] * inv_d;
+      ucol[j] = uj;
+      for (int p = p0 + 1; p < p1; ++p) ucol[row_idx[p]] -= L_val[p] * uj;
+    }
+  }
+  for (int p = 0; p < nnz; ++p) gL[p] = 0.0;
+  for (int j = 0; j < q; ++j) {
+    int p0 = col_ptr[j], p1 = col_ptr[j + 1];
+    for (int p = p0; p < p1; ++p) {
+      int i = row_idx[p];
+      double acc = 0.0;
+      for (int s = 0; s < S; ++s) acc -= delta[i + (size_t)s * q] * u[j + (size_t)s * q];
+      gL[p] = acc;
+    }
+  }
+}
+
+struct CviBatchOut {
+  double f_mean = 0.0;
+  std::vector<double> gp_mean;
+  std::vector<double> gmu_mean;
+  std::vector<double> H_mean;
+  int n_ok = 0;
+};
+
+CviBatchOut core_cvi_batch(const std::vector<void*>& hs, const double* p_data, int P,
+                           const double* mu_perm, const int* col_ptr, const int* row_idx, const double* L_val,
+                           const int* perm, const int* inv_perm, const double* Z, int q, int S,
+                           int want_H, int rflag, const int* sparse_i, const int* sparse_j, int M_nz, int threads) {
+  CviBatchOut out;
+  if (S <= 0 || (int)hs.size() != S || q <= 0) return out;
+  auto* m0 = static_cast<Marginal*>(hs[0]);
+  auto dev = m0->chunks.empty() ? at::kCPU : m0->chunks[0].z.device();
+  Tensor p_base = at::from_blob(const_cast<double*>(p_data), {P}, at::kDouble).clone().to(dev);
+
+  // Solve L^T delta = Z in C++ (O(nnz * S)) and unpermute into psi_draw[s]
+  std::vector<double> delta((size_t)q * S, 0.0);
+  core_cvi_tri_fwd(col_ptr, row_idx, L_val, Z, delta.data(), q, S);
+  std::vector<std::vector<double>> psi_draws(S, std::vector<double>(q));
+  for (int s = 0; s < S; ++s) {
+    const double* dcol = delta.data() + (size_t)s * q;
+    double* dst = psi_draws[s].data();
+    for (int orig = 0; orig < q; ++orig) {
+      int pk = inv_perm[orig];
+      dst[orig] = mu_perm[pk] + dcol[pk];
+    }
+  }
+
+  std::vector<double> f_slot(S, 0.0);
+  std::vector<int> ok_slot(S, 0);
+  std::vector<std::vector<double>> gp_slot, gpsi_slot, H_slot;
+  if (want_H == 0) {
+    gp_slot.assign(S, std::vector<double>(P, 0.0));
+    gpsi_slot.assign(S, std::vector<double>(q, 0.0));
+  } else {
+    size_t hlen = M_nz > 0 ? (size_t)M_nz : (size_t)q * q;
+    H_slot.assign(S, std::vector<double>(hlen, 0.0));
+  }
+
+  int n_thr = std::min(std::max(threads, 1), S);
+  std::atomic<int> next{0};
+  Tensor M_empty;
+  auto work = [&]() {
+    for (int s; (s = next++) < S;) {
+      try {
+        auto* m = static_cast<Marginal*>(hs[s]);
+        Tensor psi_t = at::from_blob(psi_draws[s].data(), {q}, at::kDouble).clone().to(dev);
+        if (want_H == 0) {
+          Vec r = um_eval_vec(m, 13, p_base, psi_t, M_empty, 1);
+          f_slot[s] = r[0].item<double>();
+          Tensor gp_c = r[1].to(at::kCPU).contiguous();
+          Tensor gu_c = r[2].to(at::kCPU).contiguous();
+          if (P > 0) std::copy_n(gp_c.data_ptr<double>(), P, gp_slot[s].data());
+          std::copy_n(gu_c.data_ptr<double>(), q, gpsi_slot[s].data());
+        } else {
+          Vec r = um_eval_vec(m, 2 | rflag, p_base, psi_t, M_empty, 1);
+          f_slot[s] = r[0].item<double>();
+          Tensor H_c = r[2].to(at::kCPU).contiguous();
+          const double* hp = H_c.data_ptr<double>();
+          if (M_nz > 0) {
+            double* dst = H_slot[s].data();
+            for (int k = 0; k < M_nz; ++k) dst[k] = hp[(size_t)sparse_i[k] * q + sparse_j[k]];
+          } else {
+            // Store column-major for R matrix(H_mean, q, q); H is symmetric so row/col match, symmetrize explicitly
+            double* dst = H_slot[s].data();
+            for (int j = 0; j < q; ++j)
+              for (int i = 0; i < q; ++i)
+                dst[(size_t)j * q + i] = 0.5 * (hp[(size_t)i * q + j] + hp[(size_t)j * q + i]);
+          }
+        }
+        ok_slot[s] = 1;
+      } catch (...) {
+        ok_slot[s] = 0;
+      }
+    }
+  };
+  run_threads(n_thr, work);
+
+  // Deterministic index-order reduction across S draws
+  int n_ok = 0;
+  for (int s = 0; s < S; ++s) n_ok += ok_slot[s];
+  out.n_ok = n_ok;
+  if (n_ok != S) return out;
+
+  double inv_S = 1.0 / (double)S;
+  double f_sum = 0.0;
+  for (int s = 0; s < S; ++s) f_sum += f_slot[s];
+  out.f_mean = f_sum * inv_S;
+
+  if (want_H == 0) {
+    out.gp_mean.assign(P, 0.0);
+    out.gmu_mean.assign(q, 0.0);
+    for (int s = 0; s < S; ++s) {
+      for (int j = 0; j < P; ++j) out.gp_mean[j] += gp_slot[s][j];
+      for (int k = 0; k < q; ++k) out.gmu_mean[k] += gpsi_slot[s][perm[k]];
+    }
+    for (int j = 0; j < P; ++j) out.gp_mean[j] *= inv_S;
+    for (int k = 0; k < q; ++k) out.gmu_mean[k] *= inv_S;
+  } else {
+    size_t hlen = M_nz > 0 ? (size_t)M_nz : (size_t)q * q;
+    out.H_mean.assign(hlen, 0.0);
+    for (int s = 0; s < S; ++s) {
+      const double* src = H_slot[s].data();
+      for (size_t k = 0; k < hlen; ++k) out.H_mean[k] += src[k];
+    }
+    for (size_t k = 0; k < hlen; ++k) out.H_mean[k] *= inv_S;
+  }
+  return out;
+}
+
 void core_pool_shutdown() {
   std::lock_guard<std::mutex> lk(g_pool_mu);
   if (g_pool && g_pool->pid == getpid()) {

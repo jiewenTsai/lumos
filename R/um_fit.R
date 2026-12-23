@@ -16,7 +16,8 @@ lumos_setup <- function(module, embedding = c("solved", "learned"), objective = 
                        d = NULL, points = NULL, K = NULL, M = 1L, seed = 1L, psi = NULL, backend = c("auto", "r", "cpp"),
                        nodes = c("auto", "grid", "halton"), k_tol = 0.05, k_max = 4096L, k_units = 4096L,
                        refine = c("one_step", "none"), iwvi = list(), hessian = c("auto", "fixed", "exact"),
-                       node_scale = 1.3, nz_pattern = NULL, n_class = NULL) {
+                       node_scale = 1.3, nz_pattern = NULL, n_class = NULL,
+                       psi_method = c("laplace", "cvi"), cvi = list(), chol_pattern = NULL) {
   if (inherits(module, "um_refused")) stop("lumos: the model could not be turned into a function: ", attr(module, "why"), call. = FALSE)
   fm <- um_is_fun_model(module)
   if (!fm && !inherits(module, "nn_module_generator")) stop("lumos: `module` must be an nn_module generator or a list with lj, par and data", call. = FALSE)
@@ -36,8 +37,13 @@ lumos_setup <- function(module, embedding = c("solved", "learned"), objective = 
     # 節點數少、有 ψ 層或非 C++ 後端時自動用 "exact"。"fixed" 與 "exact" 可顯式指定
     hessian = match.arg(hessian), node_scale = as.numeric(node_scale),
     nz_pattern = nz_pattern %||% (if (fm) module$psi_nz_pattern),
+    chol_pattern = chol_pattern %||% (if (fm) module$psi_chol_pattern),
     n_class = as.integer(n_class %||% (if (fm) module$n_class) %||% 1L),
-    psi = psi %||% (if (fm) module$psi) %||% character(), backend = match.arg(backend), hparams = list()), class = "um_spec")
+    psi = psi %||% (if (fm) module$psi) %||% character(),
+    psi_method = match.arg(psi_method),
+    cvi = utils::modifyList(list(S = 16L, max_rounds = 20L, inner_maxit = 30L, damp = 0.85,
+      tol_p = 5e-4, tol_L = 2e-3, warm_start = "auto", se_eps = 1e-4, se_side = "forward"), cvi),
+    backend = match.arg(backend), hparams = list()), class = "um_spec")
 }
 um_is_fun_model <- function(x) {
   is.list(x) && !inherits(x, "nn_module_generator") && is.list(x$par) &&
@@ -230,7 +236,7 @@ lumos_fit <- function(spec, data, chunk = 1000L, maxit = 500L, callbacks = list(
     par <- lapply(spec$module$par, \(t) t$detach()$to(dtype = dt64())$clone())
     lo_th <- spec$module$lower
     hi_th <- spec$module$upper
-    if (missing(data)) data <- spec$module$data
+    if (missing(data) || is.null(data)) data <- spec$module$data
   } else {
     m <- do.call(spec$module, spec$hparams)
     lj <- um_functional(m)
@@ -243,7 +249,9 @@ lumos_fit <- function(spec, data, chunk = 1000L, maxit = 500L, callbacks = list(
   n <- if (length(data) > 0L) data[[1L]]$shape[1L] else as.integer(spec$module$n_unit %||% 0L)
   chunk_orig <- um_chunk_size(chunk)
   chunk <- chunk_orig
-  if (threads > 1L && n > 0L) chunk <- max(1L, min(chunk, as.integer(ceiling(n / threads))))
+  if (threads > 1L && n > 0L && !(length(spec$psi) && identical(spec$psi_method, "cvi"))) {
+    chunk <- max(1L, min(chunk, as.integer(ceiling(n / threads))))
+  }
   if (length(data) > 0L) um_check_data(data)
   psi <- spec$psi
   th <- setdiff(names(par), psi)
@@ -406,6 +414,31 @@ lumos_fit <- function(spec, data, chunk = 1000L, maxit = 500L, callbacks = list(
   }
   if (spec$embedding == "solved") {
     eng <- make()
+    if (length(psi) && identical(spec$psi_method, "cvi")) {
+      cp_cfg <- spec$cvi %||% list()
+      cr <- um_cvi_solve(
+        eng, par, th, psi,
+        chol_pattern = spec$chol_pattern, nz_pattern = spec$nz_pattern,
+        S = cp_cfg$S %||% 16L, max_rounds = cp_cfg$max_rounds %||% 20L,
+        inner_maxit = cp_cfg$inner_maxit %||% 30L, damp = cp_cfg$damp %||% 0.85,
+        tol_p = cp_cfg$tol_p %||% 5e-4, tol_L = cp_cfg$tol_L %||% 2e-3,
+        warm_start = cp_cfg$warm_start %||% "auto",
+        se = isTRUE(se) || isTRUE(units),
+        se_eps = cp_cfg$se_eps %||% 1e-4, se_side = cp_cfg$se_side %||% "forward",
+        lower = lo_th, upper = hi_th, free = free,
+        threads = threads, seed = spec$seed %||% 1L, on_eval = on_eval("main")
+      )
+      fit <- list(par = cr$par, value = cr$value, convergence = cr$convergence, counts = cr$counts)
+      ctx$fit <- fit
+      ctx$records$cvi <- cr$cvi
+      if (!is.null(cr$H)) keep_H(cr$H, "CVI profiled linear response")
+      if (!is.null(cr$vcov)) {
+        ctx$vcov <- cr$vcov
+        ctx$vcov_th <- cr$vcov[seq_len(n_th), seq_len(n_th), drop = FALSE]
+        ctx$records$se_kind <- "CVI profiled linear response"
+      }
+      if (fit$convergence != 0L) warning("lumos: CVI did not reach full convergence within max_rounds", call. = FALSE)
+    } else {
     fit <- um_optim_cpp(eng, par, maxit = maxit, on_eval = on_eval("main"), lower = lo_th, upper = hi_th, free = free, optimizer = optimizer)
     # halton 而且使用者沒有給 K：自動加節點。在估計值上把 K 加倍，用梯度差 (g2 - g1) 估計「估計值會移動幾個 SE」（取逐參數最大值，
     # 與 3 維以下 quad_check 一致，並同步記錄聯合長度 shift_maha）。超過 k_tol 就用 2K 接著擬合，直到 k_max
@@ -487,6 +520,7 @@ lumos_fit <- function(spec, data, chunk = 1000L, maxit = 500L, callbacks = list(
       }
       if (length(psi) && spec$objective != "mml") warning("lumos: with a psi layer the standard errors of a ", spec$objective, " objective have no sandwich correction yet", call. = FALSE)
       if (!is.null(ctx$vcov)) ctx$vcov_th <- ctx$vcov[seq_len(n_th), seq_len(n_th), drop = FALSE]
+    }
     }
     if (units && is.null(ctx$vcov)) {
       warning("lumos: no unit posteriors without a positive definite information matrix", call. = FALSE)
