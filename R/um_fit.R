@@ -100,7 +100,7 @@ lumos_callback_log <- function(every = 10L) {
 lumos_callback_quad_check <- function(extra = 2L, warn_se = 0.5, warn_f = 0.05, warn = TRUE) {
   lumos_callback("quad_check", on_fit_end = function(ctx) {
     sp <- ctx$spec
-    if (sp$d == 0L || sp$embedding != "solved" || sp$objective != "mml") return(invisible())
+    if (sp$d == 0L || sp$embedding != "solved" || sp$objective != "mml" || identical(sp$psi_method, "cvi")) return(invisible())
     V <- ctx$vcov_th
     r2 <- ctx$make_more(extra)$eval(ctx$fit$par, grad = !is.null(V))
     dval <- r2$f - ctx$fit$value
