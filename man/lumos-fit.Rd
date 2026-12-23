@@ -22,6 +22,7 @@
 \alias{summary.lumos_fit}
 \alias{coef.lumos_fit}
 \alias{vcov.lumos_fit}
+\alias{confint.lumos_fit}
 \alias{logLik.lumos_fit}
 \alias{nobs.lumos_fit}
 \alias{print.lumos_draws}
@@ -66,7 +67,7 @@ lumos_report(fit, level = 0.95)
 
 lumos_weak(fit, k = 3L, top = 5L)
 
-lumos_profile(fit, par, index = 1L, grid = NULL, n_points = 7L, span = 2,
+lumos_profile(fit, par, index = 1L, grid = NULL, n_points = 7L, span = NULL,
   level = 0.95, natural = FALSE, maxit = 500L, threads = NULL)
 
 lumos_units(lj, par, data, d, nodes, chunk = 2000L)
@@ -85,7 +86,9 @@ lumos_callback_mode_check(spread = 2, mass = 1e-3, chunk = 1000L)
 
 \method{coef}{lumos_fit}(object, natural = TRUE, ...)
 
-\method{vcov}{lumos_fit}(object, ...)
+\method{vcov}{lumos_fit}(object, natural = FALSE, ...)
+
+\method{confint}{lumos_fit}(object, parm = NULL, level = 0.95, ...)
 
 \method{logLik}{lumos_fit}(object, ...)
 
@@ -135,7 +138,8 @@ lumos_callback_mode_check(spread = 2, mass = 1e-3, chunk = 1000L)
 \item{index}{Element index within \code{par} (default \code{1L}).}
 \item{grid}{Optional numeric vector of grid values.}
 \item{n_points}{Number of profile grid points when \code{grid} is \code{NULL}.}
-\item{span}{Half-width in unconstrained SEs when \code{grid} is \code{NULL}.}
+\item{span}{Half-width of the grid in unconstrained SEs when \code{grid} is \code{NULL}. The default (\code{NULL}) is 1.5 times the Wald half-width (about 2.94 SEs at \code{level = 0.95}), so that a profile wider than a quadratic still reaches the cutoff. A bound the grid does not reach is \code{NA}, and printing says so. The bounds are interpolated on the square root of the deviance, which is exact for a quadratic profile. \code{par} may be written \code{"b[2]"} in place of \code{par = "b", index = 2}.}
+\item{parm}{For \code{confint()}: names of the parameters to keep, a whole variable (\code{"b"}) or single elements (\code{"b[2]"}), or their positions. Default: all.}
 \item{sampler}{Outer MCMC sampler: \code{"chees_hmc"} (default; \code{\link{lumos_chees_hmc}()}) or \code{"mala"} (\code{\link{lumos_batched_mala}()}). \code{"ghmc"} and \code{"meads"} (lumos 0.7.1) were removed in 0.7.2.}
 \item{n_chains}{Number of parallel chains.}
 \item{n_warmup}{Number of warmup iterations.}
@@ -144,7 +148,7 @@ lumos_callback_mode_check(spread = 2, mass = 1e-3, chunk = 1000L)
 \item{target_accept}{Optional target acceptance rate.}
 \item{precond}{Optional preconditioning covariance matrix (defaults to \code{fit$vcov}).}
 \item{init_sd}{Initial whitened chain jitter SD around \code{fit$par}.}
-\item{natural}{Logical: also transform draws to natural parameter scale.}
+\item{natural}{Logical: also transform draws to natural parameter scale. For \code{vcov()}: \code{FALSE} (default) is the covariance on the unconstrained scale the fit works on; \code{TRUE} is the covariance of the outer parameters on the natural scale (delta method), with the names of \code{coef()}. \code{confint()} is always on the natural scale and equals the \code{lower} and \code{upper} columns of \code{summary()}.}
 \item{unit_draws}{Number of outer draws used for SIR unit resampling when \code{units = TRUE}.}
 \item{trace}{Logical: print sampler progress.}
 \item{level}{Confidence / credible interval level.}

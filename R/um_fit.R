@@ -41,8 +41,8 @@ lumos_setup <- function(module, embedding = c("solved", "learned"), objective = 
     n_class = as.integer(n_class %||% (if (fm) module$n_class) %||% 1L),
     psi = psi %||% (if (fm) module$psi) %||% character(),
     psi_method = match.arg(psi_method),
-    cvi = utils::modifyList(list(S = 16L, max_rounds = 20L, inner_maxit = 30L, damp = 0.85,
-      tol_p = 5e-4, tol_L = 2e-3, warm_start = "auto", se_eps = 1e-4, se_side = "forward"), cvi),
+    # 只存使用者給的。預設值在 cvi_defaults()，lumos_fit() 擬合時才補（這樣才分得出「沒給」和「給了預設值」）
+    cvi = cvi_check_config(cvi),
     backend = match.arg(backend), hparams = list()), class = "um_spec")
 }
 um_is_fun_model <- function(x) {
@@ -417,14 +417,21 @@ lumos_fit <- function(spec, data, chunk = 1000L, maxit = 500L, callbacks = list(
     if (length(psi) && identical(spec$psi_method, "cvi")) {
       defs <- cvi_defaults()
       cp_cfg <- utils::modifyList(defs, spec$cvi %||% list())
-      max_r <- if (!is.null(spec$cvi$max_rounds)) cp_cfg$max_rounds else if (!missing(maxit) && !is.null(maxit) && is.finite(maxit) && maxit < 200L) as.integer(maxit) else cp_cfg$max_rounds
+      # maxit 是外層最多幾輪的上限：沒有另外給 cvi = list(max_rounds = ) 時，取 maxit 與預設輪數較小的那個
+      max_r <- if (!is.null(spec$cvi$max_rounds)) {
+        cp_cfg$max_rounds
+      } else if (!is.null(maxit) && is.finite(maxit)) {
+        min(as.integer(maxit), as.integer(cp_cfg$max_rounds))
+      } else {
+        cp_cfg$max_rounds
+      }
       cr <- um_cvi_solve(
         eng, par, th, psi,
         chol_pattern = spec$chol_pattern, nz_pattern = spec$nz_pattern,
         S = cp_cfg$S, max_rounds = max_r,
         inner_maxit = cp_cfg$inner_maxit, damp = cp_cfg$damp,
         tol_p = cp_cfg$tol_p, tol_L = cp_cfg$tol_L,
-        warm_start = cp_cfg$warm_start,
+        warm_start = match.arg(cp_cfg$warm_start, c("auto", "laplace", "cold")),
         se = isTRUE(se) || isTRUE(units),
         se_eps = cp_cfg$se_eps, se_side = cp_cfg$se_side,
         lower = lo_th, upper = hi_th, free = free,
@@ -898,9 +905,36 @@ coef.lumos_fit <- function(object, natural = TRUE, ...) {
   stats::setNames(est, nm)
 }
 
-vcov.lumos_fit <- function(object, ...) {
+# natural = FALSE（預設）：擬合用的未受限尺度（log、logit 等轉換之後），列與欄照 coef(natural = FALSE) 的外層參數。
+# natural = TRUE：外層參數在自然尺度的共變異（delta method），名稱和 coef() 的外層部分相同
+vcov.lumos_fit <- function(object, natural = FALSE, ...) {
   if (is.null(object$vcov)) stop("vcov.lumos_fit: refit with se = TRUE", call. = FALSE)
-  object$vcov
+  if (!isTRUE(natural)) return(object$vcov)
+  nc <- um_nat_core(object)
+  k <- nc$k
+  outer <- nc$keep & nc$kind == "outer"
+  J <- if (k > 0L && length(nc$est) > 0L) um_jacobian(nc$at_x, nc$x0) else matrix(0, length(nc$est), k)
+  V <- J %*% object$vcov[seq_len(k), seq_len(k), drop = FALSE] %*% t(J)
+  V <- V[outer, outer, drop = FALSE]
+  dimnames(V) <- list(nc$names[outer], nc$names[outer])
+  V
+}
+
+# 自然尺度的區間，和 summary() 的 lower、upper 相同（單調轉換的參數是把未受限尺度的端點換過去，不是對稱的 Wald 區間）。
+# stats 的預設方法拿 coef()（自然尺度、含共用層）去配 vcov()（未受限尺度、只有外層），名稱對不上，會回一整片 NA
+confint.lumos_fit <- function(object, parm = NULL, level = 0.95, ...) {
+  if (is.null(object$vcov)) stop("confint.lumos_fit: refit with se = TRUE", call. = FALSE)
+  r <- lumos_report(object, level = level)
+  out <- cbind(r$lower, r$upper)
+  a <- (1 - level) / 2
+  dimnames(out) <- list(r$par, sprintf("%s %%", format(100 * c(a, 1 - a), trim = TRUE, digits = 3)))
+  if (is.null(parm)) return(out)
+  if (is.numeric(parm)) return(out[parm, , drop = FALSE])
+  # 可以給整個變數的名稱（"b"）或單一元素（"b[2]"）
+  hit <- r$par %in% parm | sub("\\[.*$", "", r$par) %in% parm
+  bad <- setdiff(parm, c(r$par, sub("\\[.*$", "", r$par)))
+  if (length(bad) > 0L) stop("confint.lumos_fit: no parameter named ", paste(bad, collapse = ", "), call. = FALSE)
+  out[hit, , drop = FALSE]
 }
 
 # 觀測數：產生器記下的觀測列數（資料的隨機敘述有觀測的列），沒有時用單位數

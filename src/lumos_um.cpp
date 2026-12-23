@@ -125,6 +125,9 @@ struct Comp {
   Tensor p_at, psi_at;  // where u was solved
   // derivatives in psi row by row (rows_hess)
   int rows_state = 0;  // 0 not tried, 1 usable, -1 not usable
+  // the same question for the coloured sparse Hessian (um_eval_sparse_hess_cpr), which holds the nodes fixed
+  // without derive_rows: 0 not tried, 2 accurate, -1 not accurate
+  int cpr_rows_state = 0;
   std::string rows_why;
   std::string outer_why;
   std::shared_ptr<RowsPool> pool;  // shared by the chunks of a marginal made with the data as inputs, or null
@@ -1942,7 +1945,13 @@ static void cpr_color_graph(int q, const int* sparse_i, const int* sparse_j, int
 // Supports both fixed-node Hessian (fixed = true, matching derive_rows/fixed_hess) and exact moving-node Hessian
 // (fixed = false, matching general(2)). When verify = true, checks 3 deterministic probe_vectors HVPs on the same
 // forward graph and returns false if any entry outside (sparse_i, sparse_j) is non-zero.
-static bool um_eval_sparse_hess_cpr(Marginal* m, bool fixed, const Tensor& p_in, const Tensor& psi_in,
+// rows_mode says whether the nodes may be held fixed, with the meaning of the row flag of um_eval_vec:
+// 0 never (exact moving-node Hessian), 1 only where it is accurate (flag 16), 2 always (flag 48, the caller asked).
+// With 1, a chunk is checked the first time it is evaluated, as mode 2 does: the fixed-node and the exact
+// products with the colour seeds are compared (each of their entries is one entry of the Hessian), and the chunk
+// keeps the fixed nodes only if they agree to 1e-3 of the scale. Holding the nodes fixed drops the effect of the
+// mode on the Hessian, which is not small away from the mode (where CVI evaluates its draws).
+static bool um_eval_sparse_hess_cpr(Marginal* m, int rows_mode, const Tensor& p_in, const Tensor& psi_in,
                                     const int* sparse_i, const int* sparse_j, int M_nz,
                                     const std::vector<int>& color, int n_colors, bool verify, bool need_g, int threads,
                                     double& f_out, std::vector<double>& g_out, std::vector<double>& H_nz_out) {
@@ -1987,7 +1996,8 @@ static bool um_eval_sparse_hess_cpr(Marginal* m, bool fixed, const Tensor& p_in,
         at::AutoGradMode on(true);
         Tensor p = p_in.detach().clone();
         Tensor psi = psi_in.detach().clone().requires_grad_(true);
-        Tensor y_h, g_h;
+        Tensor y_h, g_h, g_ex;
+        bool check_fixed = false;
         if (i < off) {
           y_h = tape_replay(m->extra, {p, psi})[0].sum();
           f_part[i] = y_h.item<double>();
@@ -1997,7 +2007,11 @@ static bool um_eval_sparse_hess_cpr(Marginal* m, bool fixed, const Tensor& p_in,
           Chunk& c = m->chunks[i - off];
           ChunkNodes nodes_now(c);
           for (Comp& cmp : c.comps) solve_mode(cmp, p, psi_in.detach(), 1e-6, shared_ng_ptr);
-          if (fixed && c.comps.size() == 1 && c.comps[0].n_class == 1 && c.z.size(2) > 0 && c.comps[0].all) {
+          bool can_fixed = rows_mode != 0 && c.comps.size() == 1 && c.comps[0].n_class == 1 && c.z.size(2) > 0 && c.comps[0].all;
+          // rows_state: what mode 2 found for this chunk (-1 not usable, 2 checked and accurate)
+          bool use_fixed = can_fixed && (rows_mode == 2 || (c.comps[0].rows_state >= 0 && c.comps[0].cpr_rows_state >= 0));
+          check_fixed = use_fixed && rows_mode == 1 && c.comps[0].rows_state != 2 && c.comps[0].cpr_rows_state != 2;
+          if (use_fixed) {
             Comp& cmp = c.comps[0];
             // Exact scalar objective (including log|L|) and exact moving-node gradient when requested
             Tensor y_val = marginal(c, p, psi, need_g ? 1 : 0);
@@ -2008,6 +2022,8 @@ static bool um_eval_sparse_hess_cpr(Marginal* m, bool fixed, const Tensor& p_in,
             Tensor S_lj = tape_replay(cmp.all, in3(cmp, p, psi, x))[0] + c.logw;
             y_h = wm_objective(S_lj, c.wm);
             g_h = grad(y_h, {psi}, true, true)[0];
+            // the exact graph to compare with, built while the nodes of this chunk are in place
+            if (check_fixed) g_ex = grad(marginal(c, p, psi, 2), {psi}, true, true)[0];
           } else {
             y_h = marginal(c, p, psi, 2);
             f_part[i] = y_h.item<double>();
@@ -2015,12 +2031,32 @@ static bool um_eval_sparse_hess_cpr(Marginal* m, bool fixed, const Tensor& p_in,
             if (need_g) g_part[i] = g_h.detach();
           }
         }
-        Tensor HV = at::zeros({n_colors, q}, opts);
-        if (g_h.requires_grad()) {
+        auto seed_products = [&](const Tensor& g) {
+          Tensor out = at::zeros({n_colors, q}, opts);
+          if (!g.requires_grad()) return out;
           for (int col = 0; col < n_colors; ++col) {
             bool keep = (col + 1 < n_colors) || (n_probe > 0);
-            Tensor hv = grad((g_h * V_mat.select(0, col)).sum(), {psi}, false, keep)[0];
-            HV.select(0, col).copy_(hv.detach());
+            Tensor hv = grad((g * V_mat.select(0, col)).sum(), {psi}, false, keep)[0];
+            out.select(0, col).copy_(hv.detach());
+          }
+          return out;
+        };
+        Tensor HV = seed_products(g_h);
+        if (check_fixed) {
+          Chunk& c = m->chunks[i - off];
+          Tensor HV_ex = seed_products(g_ex);
+          double d = (HV - HV_ex).abs().max().item<double>(), sc = 1 + HV_ex.abs().max().item<double>();
+          bool ok = d <= 1e-3 * sc;
+          c.comps[0].cpr_rows_state = ok ? 2 : -1;
+          if (std::getenv("LUMOS_UM_ROWS_INFO")) {
+            char buf[256];
+            std::snprintf(buf, sizeof(buf), "unit marginal coloured Hessian: nodes held fixed %s (%.3g)\n",
+                          ok ? "accurate" : "not accurate, exact Hessian from here on", d / sc);
+            um_log(buf);
+          }
+          if (!ok) {
+            HV = HV_ex;
+            g_h = g_ex;  // the probes below must come from the graph that gave HV
           }
         }
         hv_part[i] = HV;
@@ -2113,7 +2149,7 @@ UmSparseHessOut core_um_sparse_hess(void* h, void* p_, void* psi_, const int* sp
   int n_colors = 0;
   cpr_color_graph(q, sparse_i, sparse_j, M_nz, color, n_colors);
   out.n_colors = n_colors;
-  bool ok = um_eval_sparse_hess_cpr(m, fixed != 0, p, psi, sparse_i, sparse_j, M_nz, color, n_colors,
+  bool ok = um_eval_sparse_hess_cpr(m, fixed != 0 ? 2 : 0, p, psi, sparse_i, sparse_j, M_nz, color, n_colors,
                                     verify != 0, /*need_g=*/true, threads, out.f, out.g_psi, out.H_nz);
   if (ok) {
     out.verified = 1;
@@ -2177,15 +2213,18 @@ CviBatchOut core_cvi_batch(const std::vector<void*>& hs, const double* p_data, i
   std::vector<int> cpr_color;
   int cpr_n_colors = 0;
   bool use_cpr = false;
+  // the row flag of the engine: 48 hold the nodes fixed, 16 only where that is accurate, 0 never
+  int cpr_rows = (rflag & 32) != 0 ? 2 : (rflag & 16) != 0 ? 1 : 0;
   int s_start = 0;
-  if (want_H != 0 && M_nz > 0 && q >= 8) {
+  // LUMOS_CVI_NO_CPR (measurement only): force the dense Hessian path, to time the two against each other.
+  if (want_H != 0 && M_nz > 0 && q >= 8 && std::getenv("LUMOS_CVI_NO_CPR") == nullptr) {
     cpr_color_graph(q, sparse_i, sparse_j, M_nz, cpr_color, cpr_n_colors);
     if (cpr_n_colors > 0 && cpr_n_colors <= std::min(q / 2, 24)) {
       try {
         auto* m_first = static_cast<Marginal*>(hs[0]);
         Tensor psi0 = at::from_blob(psi_draws[0].data(), {q}, at::kDouble).clone().to(dev);
         std::vector<double> g_tmp;
-        bool ok0 = um_eval_sparse_hess_cpr(m_first, (rflag & 48) != 0, p_base, psi0,
+        bool ok0 = um_eval_sparse_hess_cpr(m_first, cpr_rows, p_base, psi0,
                                            sparse_i, sparse_j, M_nz, cpr_color, cpr_n_colors,
                                            /*verify=*/true, /*need_g=*/false, 1, f_slot[0], g_tmp, H_slot[0]);
         if (ok0) {
@@ -2216,7 +2255,7 @@ CviBatchOut core_cvi_batch(const std::vector<void*>& hs, const double* p_data, i
           std::copy_n(gu_c.data_ptr<double>(), q, gpsi_slot[s].data());
         } else if (use_cpr) {
           std::vector<double> g_tmp;
-          bool ok = um_eval_sparse_hess_cpr(m, (rflag & 48) != 0, p_base, psi_t,
+          bool ok = um_eval_sparse_hess_cpr(m, cpr_rows, p_base, psi_t,
                                             sparse_i, sparse_j, M_nz, cpr_color, cpr_n_colors,
                                             /*verify=*/false, /*need_g=*/false, 1, f_slot[s], g_tmp, H_slot[s]);
           if (!ok) { ok_slot[s] = 0; continue; }

@@ -1,3 +1,30 @@
+# lumos 0.9.0 (development)
+
+- Collapsed variational inference has a help page (`?lumos_cvi`). Its settings are now in one place and all of them
+  act: `damp`, `inner_maxit` and `tol_L` were accepted and ignored, `max_rounds` below 15 had no effect, and three
+  sets of defaults disagreed. `lumos_setup(cvi = )` stores only what was given and refuses an unknown name or a
+  value out of range. The defaults keep the behaviour the fits had: no damping (`damp = 1`), `tol_L = 1e-4`,
+  `max_rounds = 20`, `inner_maxit = 25`.
+- `lumos_fit(maxit = )` acts on a CVI fit: it caps the outer rounds at the smaller of `maxit` and 20, unless
+  `cvi = list(max_rounds = )` is given.
+- The average Hessian over the shared layer is computed from Hessian-vector products with a distance-2 colouring
+  of its graph when the graph is sparse (at least 8 elements, at most `min(q / 2, 24)` colours), checked against
+  three probe vectors. Whole fits on ring designs were 1.1, 2.4, 6.8 and 3.2 times faster at 30, 60, 200 and 500
+  elements (1 thread), with identical estimates. It asks, as the dense path does, whether holding the quadrature
+  nodes fixed is accurate, and takes the exact Hessian where it is not. `lumos_unit_marginal_sparse_hess()` gives
+  the coloured Hessian of a unit-marginal function. `LUMOS_CVI_NO_CPR` (measurement only) forces the dense path.
+- `confint()` for a fit: the intervals of `summary()`, on the natural scale. The default method returned NA for
+  every parameter (it matched `coef()`, natural scale and with the shared layer, against `vcov()`, unconstrained
+  scale and outer parameters only). `vcov(fit, natural = TRUE)` gives the covariance of the outer parameters on the
+  natural scale, named as `coef()`.
+- `lumos_profile()`: the default grid reaches 1.5 times the Wald half-width (it stopped at 2 SEs, so a profile
+  wider than a quadratic gave NA bounds), the bounds are interpolated on the square root of the deviance, printing
+  says when a bound was not reached, and `par = "b[2]"` is accepted.
+- A CVI fit says so when printed (`psi = cvi(S = 16)`), lists the shared layer with its posterior means and
+  standard deviations in `summary()`, works with `units = TRUE`, and `logLik()` warns that the value is a bound.
+  A fit whose variational precision had to be regularised warns.
+- `lumos_tape_mermaid()` and `lumos_tape_dot()` write the operators of a recorded tape as a graph.
+
 # lumos 0.8.9
 
 - Installation: when the installed torch has no `build-version` file (seen on macOS), `configure` no longer falls back to

@@ -8,10 +8,40 @@
 #   - Standard errors use the exact Profiled / Linear-Response Hessian H_prof = -nabla^2_phi max_{mu,Q} L(phi, mu, Q)
 #     for outer parameters, plus marginal posterior SDs of psi directly from (L L^T)^{-1}.
 
+# CVI 的預設值只寫在這裡。lumos_setup() 只存使用者給的，lumos_fit() 和 lumos_cvi() 都從這裡補。
+#   S           每次估計期望值用的抽樣點數（對偶 Sobol）
+#   max_rounds  外層 projected BFGS 最多幾輪
+#   inner_maxit 內層對平均數的 L-BFGS-B 每次最多幾步（暖啟動時第一次上限 15，線搜尋裡上限 12）
+#   damp        精度固定點更新的阻尼，1 是不阻尼，小於 1 時新舊精度照比例混合
+#   tol_p       外層參數的步長與投影梯度的收斂門檻
+#   tol_L       內層精度更新的收斂門檻（Cholesky 對角取 log 後的最大變化）
 cvi_defaults <- function() {
   list(S = 16L, max_rounds = 20L, inner_maxit = 25L, damp = 1.0,
-       tol_p = 5e-4, tol_L = 5e-4, warm_start = "auto",
+       tol_p = 5e-4, tol_L = 1e-4, warm_start = "auto",
        se_eps = 1e-4, se_side = "forward")
+}
+
+# 使用者給的 CVI 設定：名稱要認得，數值要合理。回傳只含使用者給的那幾項
+cvi_check_config <- function(cvi) {
+  cvi <- cvi %||% list()
+  if (!is.list(cvi) || (length(cvi) > 0L && is.null(names(cvi)))) stop("lumos: `cvi` must be a named list", call. = FALSE)
+  known <- names(cvi_defaults())
+  bad <- setdiff(names(cvi), known)
+  if (length(bad) > 0L) {
+    stop(sprintf("lumos: unknown CVI setting %s; known settings are %s",
+      paste(sprintf("`%s`", bad), collapse = ", "), paste(known, collapse = ", ")), call. = FALSE)
+  }
+  num <- function(nm, lo, hi = Inf, open_lo = FALSE) {
+    v <- cvi[[nm]]
+    if (is.null(v)) return(invisible())
+    ok <- is.numeric(v) && length(v) == 1L && is.finite(v) && (if (open_lo) v > lo else v >= lo) && v <= hi
+    if (!ok) stop(sprintf("lumos: CVI setting `%s` must be a single number %s %s%s", nm, if (open_lo) ">" else ">=",
+      format(lo), if (is.finite(hi)) sprintf(" and <= %s", format(hi)) else ""), call. = FALSE)
+  }
+  num("S", 2); num("max_rounds", 0); num("inner_maxit", 1)
+  num("damp", 0, 1, open_lo = TRUE); num("tol_p", 0, open_lo = TRUE); num("tol_L", 0, open_lo = TRUE)
+  num("se_eps", 0, open_lo = TRUE)
+  cvi
 }
 
 # Prepare cloned C++ worker handles and integer indexing buffers shared by um_cvi_solve() and lumos_callback_psi_check().
@@ -264,7 +294,7 @@ cvi_factor_precision <- function(H_in, cp, nz_pairs = NULL) {
 # Core Opper-Archambeau CVI solver on a C++ lumos_um_engine with psi layer.
 um_cvi_solve <- function(eng, par, th, psi, chol_pattern = NULL, nz_pattern = NULL,
                          S = 16L, max_rounds = 20L, inner_maxit = 25L, damp = 1.0,
-                         tol_p = 5e-4, tol_L = 5e-4, warm_start = c("auto", "laplace", "cold"),
+                         tol_p = 5e-4, tol_L = 1e-4, warm_start = c("auto", "laplace", "cold"),
                          se = TRUE, se_eps = 1e-4, se_side = c("forward", "central"),
                          lower = -Inf, upper = Inf, free = NULL, threads = 1L, seed = 1L,
                          on_eval = NULL) {
@@ -274,6 +304,8 @@ um_cvi_solve <- function(eng, par, th, psi, chol_pattern = NULL, nz_pattern = NU
   inner_maxit <- max(1L, as.integer(inner_maxit))
   max_rounds <- max(0L, as.integer(max_rounds))
   tol_L <- max(1e-7, as.numeric(tol_L))
+  # 最後一次與標準誤用的平衡要比擬合時緊（預設 1e-4 時是 5e-5）
+  tol_L_fin <- min(5e-5, tol_L)
   if (is.null(eng$um_fn)) stop("lumos: CVI currently requires the C++ unit-marginal backend (d >= 1)", call. = FALSE)
   p0_full <- as.numeric(lumos_pack(par[th]))
   psi0_full <- as.numeric(lumos_pack(par[psi]))
@@ -422,7 +454,7 @@ um_cvi_solve <- function(eng, par, th, psi, chol_pattern = NULL, nz_pattern = NU
   }
 
   r_cur <- equilibrate_q(p_cur, mu_cur, L_cur, H_cur, n_lr = if (use_lap) 3L else 4L,
-                         maxit_mu = min(inner_maxit, if (use_lap) 15L else inner_maxit), tol_L_in = min(1e-4, tol_L))
+                         maxit_mu = min(inner_maxit, if (use_lap) 15L else inner_maxit), tol_L_in = tol_L)
   mu_cur <- r_cur$mu
   L_cur <- r_cur$L
   if (!is.null(r_cur$H)) H_cur <- r_cur$H
@@ -462,7 +494,7 @@ um_cvi_solve <- function(eng, par, th, psi, chol_pattern = NULL, nz_pattern = NU
         pf_try <- pmin(pmax(p_cur[i_free] + alpha * step, lo_free), hi_free)
         if (max(abs(pf_try - p_cur[i_free])) < 1e-12) next
         pv_try <- expand_p(pf_try)
-        r_try <- equilibrate_q(pv_try, mu_cur, L_cur, H_cur, n_lr = 3L, maxit_mu = min(12L, inner_maxit), tol_L_in = min(1e-4, tol_L))
+        r_try <- equilibrate_q(pv_try, mu_cur, L_cur, H_cur, n_lr = 3L, maxit_mu = min(12L, inner_maxit), tol_L_in = tol_L)
         if (!isTRUE(r_try$ok)) next
         g_try <- proj_grad(pf_try, r_try$gp[i_free])
         gn2_try <- sqrt(sum(g_try^2))
@@ -506,7 +538,7 @@ um_cvi_solve <- function(eng, par, th, psi, chol_pattern = NULL, nz_pattern = NU
   }
 
   # Final tight equilibration at converged p_cur for accurate ELBO & Profiled SE base point
-  r_fin <- equilibrate_q(p_cur, mu_cur, L_cur, H_cur, n_lr = 4L, maxit_mu = 15L, factr_mu = 1e5, tol_L_in = 5e-5)
+  r_fin <- equilibrate_q(p_cur, mu_cur, L_cur, H_cur, n_lr = 4L, maxit_mu = 15L, factr_mu = 1e5, tol_L_in = tol_L_fin)
   if (isTRUE(r_fin$ok)) {
     mu_cur <- r_fin$mu
     L_cur <- r_fin$L
@@ -518,7 +550,7 @@ um_cvi_solve <- function(eng, par, th, psi, chol_pattern = NULL, nz_pattern = NU
   # Stage 3: Exact Profiled / Linear-Response SE at converged (p_cur, mu_cur, L_cur)
   # Always warm-start each perturbation from the FIXED converged (mu_cur, L_cur) without mutating them.
   profile_grad <- function(p_try) {
-    rt <- equilibrate_q(p_try, mu_cur, L_cur, H_cur, n_lr = 4L, maxit_mu = 12L, factr_mu = 1e5, tol_L_in = 5e-5, count = FALSE)
+    rt <- equilibrate_q(p_try, mu_cur, L_cur, H_cur, n_lr = 4L, maxit_mu = 12L, factr_mu = 1e5, tol_L_in = tol_L_fin, count = FALSE)
     rt$gp[i_free]
   }
 
@@ -588,21 +620,19 @@ um_cvi_solve <- function(eng, par, th, psi, chol_pattern = NULL, nz_pattern = NU
 }
 
 # Convenience top-level entry point: fits a model with Collapsed Variational Inference (CVI).
-lumos_cvi <- function(spec, data = NULL, S = 16L, max_rounds = 20L, inner_maxit = 25L, damp = 1.0,
-                      warm_start = c("auto", "laplace", "cold"), se = TRUE, se_eps = 1e-4,
-                      se_side = c("forward", "central"), chunk = 1000L, threads = NULL,
+# S、max_rounds 等沒給（NULL）時用 spec 裡已有的設定，再沒有就用 cvi_defaults()
+lumos_cvi <- function(spec, data = NULL, S = NULL, max_rounds = NULL, inner_maxit = NULL, damp = NULL,
+                      tol_p = NULL, tol_L = NULL, warm_start = NULL, se = TRUE, se_eps = NULL,
+                      se_side = NULL, chunk = 1000L, threads = NULL,
                       fixed = NULL, callbacks = list(), seed = NULL) {
   if (!inherits(spec, "um_spec")) {
     spec <- lumos_setup(spec, psi_method = "cvi")
   } else {
     spec$psi_method <- "cvi"
   }
-  spec$cvi <- utils::modifyList(
-    spec$cvi %||% list(),
-    list(S = as.integer(S), max_rounds = as.integer(max_rounds), inner_maxit = as.integer(inner_maxit),
-         damp = as.numeric(damp), warm_start = match.arg(warm_start),
-         se_eps = as.numeric(se_eps), se_side = match.arg(se_side))
-  )
+  given <- Filter(Negate(is.null), list(S = S, max_rounds = max_rounds, inner_maxit = inner_maxit, damp = damp,
+    tol_p = tol_p, tol_L = tol_L, warm_start = warm_start, se_eps = se_eps, se_side = se_side))
+  spec$cvi <- cvi_check_config(utils::modifyList(spec$cvi %||% list(), given))
   if (!is.null(seed)) spec$seed <- as.integer(seed)
   lumos_fit(spec, data = data, chunk = chunk, callbacks = callbacks, se = se, threads = threads, fixed = fixed)
 }

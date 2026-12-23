@@ -70,3 +70,47 @@ test_that("C++ distance-2 CPR colored sparse Hessian matches dense moving & fixe
   expect_false(sp_bad$used_cpr)
   expect_equal(sp_bad$x, diag(H_dn_fix), tolerance = 1e-8)
 })
+
+test_that("CVI gets the same average Hessian from the coloured and the dense path when fixed nodes are not accurate", {
+  skip_if_no_torch()
+  skip_if_not(lumos_ad_available())
+  skip_if_not_installed("Matrix")
+  # 每個單位讀共用層的兩個元素，共用層 60 維。CVI 的抽樣點離眾數有一段距離，
+  # 固定節點的 Hessian 在這裡差到千分之七，引擎的檢查會改算精確版。著色路徑要做同一個檢查，不能一律用固定節點
+  set.seed(20261284)
+  R <- 60L
+  r1 <- rep(seq_len(R), 5L)
+  rater <- cbind(r1, ((r1 + rep(seq_len(5L), each = R) - 1L) %% R) + 1L)
+  N <- nrow(rater)
+  y <- matrix(rbinom(N * 2L, 1L, plogis(0.2 + rnorm(N)[row(rater)] + 0.7 * rnorm(R)[rater])), N, 2L)
+  mod <- list(
+    d = 1L, points = 5L, psi = "u_r",
+    data = list(y = lumos_tensor(y), r = torch::torch_tensor(rater, dtype = torch::torch_long())$clone()),
+    par = list(b0 = lumos_tensor(0.0), lsd_th = lumos_tensor(0.0), lsd_r = lumos_tensor(0.0), u_r = lumos_tensor(rep(0, R))),
+    lj = function(par, u, dat) {
+      th <- u$squeeze(3L)
+      ur <- lumos_index_select(par$u_r, 1L, dat$r$reshape(-1L))$reshape(c(-1L, 2L))
+      eta <- par$b0 + th$unsqueeze(3L) + ur$unsqueeze(2L)
+      ll <- (dat$y$unsqueeze(2L) * eta - torch::nnf_softplus(eta))$sum(3L)
+      ll - 0.5 * (th / par$lsd_th$exp())$pow(2) - par$lsd_th - 0.5 * log(2 * pi)
+    },
+    prior = function(par) {
+      (0.5 * (par$u_r / par$lsd_r$exp())$pow(2) + par$lsd_r + 0.5 * log(2 * pi))$sum() +
+        0.5 * (par$b0 / 5)$pow(2) + 0.5 * par$lsd_th$pow(2) + 0.5 * par$lsd_r$pow(2)
+    },
+    psi_nz_pattern = list(q = R, i = rater[, 1L], j = rater[, 2L])
+  )
+  old <- Sys.getenv("LUMOS_CVI_NO_CPR", unset = NA)
+  on.exit(if (is.na(old)) Sys.unsetenv("LUMOS_CVI_NO_CPR") else Sys.setenv(LUMOS_CVI_NO_CPR = old), add = TRUE)
+  # max_rounds = 0：只做起點的平衡（幾批 Hessian），兩條路徑的輸入完全相同
+  first <- function(dense) {
+    if (dense) Sys.setenv(LUMOS_CVI_NO_CPR = "1") else Sys.unsetenv("LUMOS_CVI_NO_CPR")
+    f <- suppressWarnings(lumos_cvi(mod, S = 8L, warm_start = "laplace", se = FALSE, threads = 1L, seed = 11L, max_rounds = 0L))
+    f$records$cvi
+  }
+  a <- first(FALSE)
+  b <- first(TRUE)
+  expect_equal(a$H_psi, b$H_psi, tolerance = 1e-9)
+  expect_equal(a$psi_mean, b$psi_mean, tolerance = 1e-9)
+  expect_equal(a$elbo, b$elbo, tolerance = 1e-9)
+})

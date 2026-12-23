@@ -43,7 +43,8 @@ print.lumos_weak <- function(x, ...) {
 
 # 剖面概似（Profile Likelihood）：固定單一外層參數元素在一組格點上，重新最佳化其餘自由參數
 # 若 natural = TRUE 且模式帶 transform$to_unconstrained，grid 視為自然尺度；否則視為未受限尺度
-lumos_profile <- function(fit, par, index = 1L, grid = NULL, n_points = 7L, span = 2, level = 0.95,
+# span = NULL：格點的半寬取 1.5 倍的 Wald 半寬（95% 時約 2.94 個 SE）。剖面比二次式寬時，剛好 2 個 SE 的格點碰不到門檻，區間會是 NA
+lumos_profile <- function(fit, par, index = 1L, grid = NULL, n_points = 7L, span = NULL, level = 0.95,
                          natural = FALSE, maxit = 500L, threads = NULL) {
   if (!inherits(fit, "lumos_fit")) stop("lumos: lumos_profile() needs an lumos_fit object", call. = FALSE)
   if (!identical(fit$spec$embedding, "solved") || !identical(fit$spec$objective, "mml")) {
@@ -51,8 +52,13 @@ lumos_profile <- function(fit, par, index = 1L, grid = NULL, n_points = 7L, span
   }
   psi <- fit$spec$psi
   th <- setdiff(names(fit$par), psi)
+  # "b[2]"（summary() 與 coef() 印出來的寫法）等於 par = "b", index = 2
+  if (is.character(par) && length(par) == 1L && !(par %in% th) && grepl("^.+\\[[0-9]+\\]$", par)) {
+    index <- as.integer(sub("^.+\\[([0-9]+)\\]$", "\\1", par))
+    par <- sub("\\[[0-9]+\\]$", "", par)
+  }
   if (!is.character(par) || length(par) != 1L || !(par %in% th)) {
-    stop("lumos: `par` must name an outer parameter in the fit", call. = FALSE)
+    stop(sprintf("lumos: `par` must name an outer parameter in the fit (one of %s)", paste(th, collapse = ", ")), call. = FALSE)
   }
   index <- as.integer(index)
   k_par <- fit$par[[par]]$numel()
@@ -77,6 +83,8 @@ lumos_profile <- function(fit, par, index = 1L, grid = NULL, n_points = 7L, span
     se_u <- sqrt(fit$vcov[pos_u, pos_u])
     if (!is.finite(se_u) || se_u <= 0) stop("lumos: selected parameter has non-positive SE; supply `grid` explicitly", call. = FALSE)
     n_points <- max(3L, as.integer(n_points))
+    span <- span %||% (1.5 * stats::qnorm(0.5 + level / 2))
+    if (!is.numeric(span) || length(span) != 1L || !is.finite(span) || span <= 0) stop("lumos: `span` must be a positive number", call. = FALSE)
     u_grid <- seq(est_u - span * se_u, est_u + span * se_u, length.out = n_points)
   } else {
     g_in <- as.numeric(grid)
@@ -213,10 +221,11 @@ lumos_profile <- function(fit, par, index = 1L, grid = NULL, n_points = 7L, span
     if (length(hit) == 0L) return(NA_real_)
     k_hit <- hit[1L]
     if (k_hit == 1L) return(xs[1L])
-    d1 <- ds[k_hit - 1L]
-    d2 <- ds[k_hit]
+    # 在 sqrt(delta) 上內插：剖面是二次式時 sqrt(delta) 對參數是直線，內插沒有誤差
+    d1 <- sqrt(max(ds[k_hit - 1L], 0))
+    d2 <- sqrt(max(ds[k_hit], 0))
     if (!is.finite(d1) || !is.finite(d2) || d2 == d1) return(xs[k_hit])
-    xs[k_hit - 1L] + (cutoff - d1) / (d2 - d1) * (xs[k_hit] - xs[k_hit - 1L])
+    xs[k_hit - 1L] + (sqrt(cutoff) - d1) / (d2 - d1) * (xs[k_hit] - xs[k_hit - 1L])
   }
   ri_ord <- which(u_grid > est_u)
   li_ord <- rev(which(u_grid < est_u))
@@ -247,6 +256,11 @@ print.lumos_profile <- function(x, digits = 4L, ...) {
   cat(sprintf("lumos_profile for %s (est = %.*f, %g%% CI = [%.*f, %.*f], cutoff = %.3f)\n",
     x$par, digits, x$estimate, 100 * x$level, digits, x$lower, digits, x$upper, x$cutoff))
   print(x$table, digits = digits, row.names = FALSE)
+  miss <- c(if (is.na(x$lower)) "lower", if (is.na(x$upper)) "upper")
+  if (length(miss) > 0L) {
+    cat(sprintf("The %s bound is NA: the profile does not reach the cutoff on that side of the grid. Widen `span` or give `grid`.\n",
+      paste(miss, collapse = " and ")))
+  }
   invisible(x)
 }
 
