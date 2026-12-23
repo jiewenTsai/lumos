@@ -92,7 +92,7 @@ lumos_callback_mode_check(spread = 2, mass = 1e-3, chunk = 1000L)
 
 \method{logLik}{lumos_fit}(object, ...)
 
-\method{nobs}{lumos_fit}(object, ...)
+\method{nobs}{lumos_fit}(object, type = c("auto", "units", "rows"), ...)
 
 \method{print}{lumos_draws}(x, digits = 3L, ...)
 
@@ -173,6 +173,7 @@ It always warns when the information matrix is not positive definite, since the 
 \item{eng}{Engine from \code{lumos_um_engine()} or an R engine.}
 \item{lst, x, like}{\code{lumos_pack()} flattens the list of tensors \code{lst} to a numeric vector; \code{lumos_unpack()} puts the vector \code{x} back into the layout of \code{like}.}
 \item{object}{A \code{lumos_fit} or \code{lumos_draws} object.}
+\item{type}{For \code{nobs()}: \code{"units"} is the number of independent units (persons), \code{"rows"} the number of observed data rows. \code{"auto"} (default) takes the units when the model has latent variables at the unit level (integrated by quadrature or summed over classes) and the rows otherwise. \code{BIC()} and \code{logLik()} use the default, so the BIC of a latent variable model counts persons, as mirt and lavaan do.}
 \item{digits}{Digits to print.}
 \item{...}{Additional arguments (hyperparameters for \code{lumos_set_hparams()}, hooks for \code{lumos_callback()}, sampler arguments for \code{lumos_draws()}, optimizer arguments for \code{lumos_optimize()}).}
 }

@@ -57,6 +57,18 @@ lumos_profile <- function(fit, par, index = 1L, grid = NULL, n_points = 7L, span
     index <- as.integer(sub("^.+\\[([0-9]+)\\]$", "\\1", par))
     par <- sub("\\[[0-9]+\\]$", "", par)
   }
+  label_in <- NULL
+  # "a[item08]"：元素用標籤命名時（因子當索引，或 coords），照名稱找到它是第幾個
+  if (is.character(par) && length(par) == 1L && !(par %in% th) && grepl("^[^\\[]+\\[.+\\]$", par)) {
+    nm_all <- fit$spec$module$transform$names %||% character()
+    base <- sub("\\[.*$", "", par)
+    sib <- nm_all[startsWith(nm_all, paste0(base, "["))]
+    if (base %in% th && par %in% sib && length(sib) == fit$par[[base]]$numel()) {
+      index <- match(par, sib)
+      label_in <- par
+      par <- base
+    }
+  }
   if (!is.character(par) || length(par) != 1L || !(par %in% th)) {
     stop(sprintf("lumos: `par` must name an outer parameter in the fit (one of %s)", paste(th, collapse = ", ")), call. = FALSE)
   }
@@ -236,7 +248,7 @@ lumos_profile <- function(fit, par, index = 1L, grid = NULL, n_points = 7L, span
     ci_lo <- ci_hi
     ci_hi <- tmp
   }
-  par_label <- if (k_par == 1L) par else sprintf("%s[%d]", par, index)
+  par_label <- label_in %||% if (k_par == 1L) par else sprintf("%s[%d]", par, index)
   tab <- data.frame(u_value = u_grid, par_value = nats, value = vals, delta = delta, convergence = convs)
   structure(list(
     par = par_label,

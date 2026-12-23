@@ -937,11 +937,17 @@ confint.lumos_fit <- function(object, parm = NULL, level = 0.95, ...) {
   out[hit, , drop = FALSE]
 }
 
-# 觀測數：產生器記下的觀測列數（資料的隨機敘述有觀測的列），沒有時用單位數
-nobs.lumos_fit <- function(object, ...) {
+# 觀測數。有單位層潛在變項（求積或列舉）時是獨立單位的個數（人數），和 mirt、lavaan、jaba.rtmb 的算法相同，
+# BIC() 用的就是它。沒有單位層潛在變項時是有觀測的資料列數（同 lm、lme4）。type = "rows" 一律給列數
+nobs.lumos_fit <- function(object, type = c("auto", "units", "rows"), ...) {
+  type <- match.arg(type)
   md <- object$spec$module
-  n <- object$nobs %||% md$n_obs %||% md$n_unit
-  if (is.null(n) || !is.finite(n) || n <= 0) NA_integer_ else as.integer(n)
+  rows <- object$nobs %||% md$n_obs
+  units <- md$n_unit
+  ok <- function(n) !is.null(n) && length(n) == 1L && is.finite(n) && n > 0
+  if (type == "auto") type <- if (ok(units)) "units" else "rows"
+  n <- if (type == "units") { if (ok(units)) units else rows } else if (ok(rows)) rows else units
+  if (!ok(n)) NA_integer_ else as.integer(n)
 }
 
 # 只有純 MML（邊際概似、沒有先驗與 Jacobian）的目標值才是對數概似。MAP 含先驗、ELBO／IWAE／Laplace 是近似或下界：

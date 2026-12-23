@@ -1,5 +1,15 @@
 # lumos 0.9.0 (development)
 
+- The regularized incomplete beta and gamma functions (`t_betainc()`, `t_gammainc()`, `t_gammaincc()`) are
+  rewritten from the formulas of the DLMF (8.17.22, 8.9.2, 8.11.4) around one continued fraction routine. Values
+  and gradients agree with the previous code to 1e-14.
+- `inst/COPYRIGHTS` lists the work of other authors that lumos includes (JSON for Modern C++, the Sobol direction
+  numbers of Joe and Kuo), with their licences. `src/lumos_sobol.cpp` carries the licence of the direction numbers.
+
+- `nobs()` of a fit with latent variables at the unit level is the number of units (persons), not the number of
+  data rows. `BIC()` therefore changes for these models and now agrees with mirt and lavaan (and with jaba.rtmb).
+  `nobs(fit, type = "rows")` gives the number of observed rows.
+
 - The licence is GPL (>= 3), as for the other jaba packages. `DESCRIPTION` said MIT while `LICENSE.md` held the
   text of the GPL, version 3.
 
