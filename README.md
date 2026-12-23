@@ -2,13 +2,16 @@
 
 **Layer 2 scientific computing primitives, numerically guarded log-densities, bijectors, quadrature, function transforms, the unit-marginal engine, and batched MCMC for R `torch`.**
 
-`lumos` is a standalone R package designed to bridge raw `torch` tensors and high-precision statistical inference in R. It enforces strict `float64` / `int64` numerics, propagates tensor devices cleanly across CPU/GPU/meta tensors, and provides the tensor building blocks that `jaba.torch` compiles hierarchical models into.
+`lumos` is a standalone R package designed to bridge raw `torch` tensors and high-precision statistical inference in R. Its densities, bijectors and engines work in `float64` / `int64`, it is tested on CPU tensors only, and it provides the tensor building blocks that `jaba.torch` compiles hierarchical models into.
+
+Status: under development. The interface may still change, the package is not on CRAN, and there is no paper describing it yet.
 
 ## Features
 
-- **Strict `float64` / `int64` Scientific Primitives (`torch_internal.R`)**
+- **Scientific Primitives (`torch_internal.R`)**
   - Special functions missing or fragile in default bindings: `t_ndtr()`, `t_log_ndtr()`, `t_ndtri()`, `t_erfcx()`, `t_logit()`, `t_xlog1py()`, `t_multigammaln()`.
-  - Differentiable linear algebra helpers: `t_ldl_factor()`, `t_ldl_solve()`, `t_lu_factor()`, `t_lu_solve()`.
+  - Linear algebra helpers: `t_lu_factor()` and `t_lu_solve()` (differentiable), `t_ldl_factor()` and `t_ldl_solve()` (values only: libtorch has no derivative for the LDL solve).
+  - The `t_*()` special functions call the libtorch function and keep the dtype of their input (a `float32` tensor gives `float32`). The `td_*()` densities and the bijectors convert to `float64`.
   - Safe conversion and device-propagation helpers: `td_as_f64()`, `td_as_long()`, `td_scalar()`, `td_device_of()`.
 - **Numerically Guarded Log-Densities (`torch_densities.R`)**
   - Tail-stable implementations for `td_bern_probit()`, `td_bern_cloglog()`, `td_norm_core()`, `td_norm_trunc()`, `td_norm_cens()`, `td_log_ndtr_diff_safe()`, `td_log1mexp()`, `td_pois_log()`, `td_nbinom_log()`, and row-wise multivariate normal `td_mnorm_rows()`.
@@ -24,16 +27,32 @@
 
 ## Installation
 
-```r
-# From R-universe (recommended)
-install.packages("lumos", repos = c("https://jiewentsai.r-universe.dev", "https://cloud.r-project.org"))
+Install from source, with libtorch already in place. The C++ engine is compiled against the libtorch that R `torch` downloaded, so it has to be there when lumos is built:
 
-# Or from GitHub
+```r
+install.packages("torch")
+torch::install_torch()
 # install.packages("remotes")
 remotes::install_github("jiewenTsai/lumos")
 ```
 
-Requires R (>= 4.4.0) and `torch (>= 0.16.0)`.
+Requires R (>= 4.4.0), `torch (>= 0.16.0)` and a C++17 compiler. Tested with R torch 0.16.3 (libtorch 2.7.1) on macOS arm64.
+
+When libtorch is not found at build time, and on Windows, lumos is built without the C++ engine and runs on its R engine, which is several times slower (about 4 times for a 2PL with 20000 persons and 20 items in one comparison). A binary package built on another machine is in the same position. `fit$backend` says which engine a fit used.
+
+## Checking lumos against PyTorch
+
+`inst/pytorch-reference/` holds a 45-line PyTorch (`torch.func`) program for the objective of the unit-marginal engine, the R script that writes the data for it, and the recorded results: for a 2PL with 2000 persons and 20 items the two programs give 24424.0948795191 at the same parameters (difference -7.3e-12). A test compares lumos with that number.
+
+## Environment variables
+
+None of these is needed in normal use. They are read by the C++ and R engines, and fits for analysis should not set them.
+
+| Variable | Effect |
+|---|---|
+| `LUMOS_NO_AD` (at install time) | Builds lumos without the C++ engine and the function transforms |
+| `LUMOS_UM_TIME`, `LUMOS_UM_ROWS_INFO`, `LUMOS_UM_ROWS_FULLCHECK`, `LUMOS_UM_CUTINFO`, `LUMOS_UM_CUTOPS`, `LUMOS_DEBUG_MEM` | Print timings, the choice of Hessian path, the difference between the row-by-row Hessian and the full one, the recorded operations, or memory use. They do not change a result |
+| `LUMOS_NO_HOIST`, `LUMOS_UM_NO_RED`, `LUMOS_UM_NO_SLOT_COLOUR`, `LUMOS_NO_COLOUR`, `LUMOS_CVI_NO_CPR` | Turn off one optimisation each (hoisting of constants, the reduced row Hessian, the coloured Hessians, the compressed Hessian of CVI) and take the plain, slower path. They exist to time the two paths against each other and to isolate a bug |
 
 ## Quick Example
 

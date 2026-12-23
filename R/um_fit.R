@@ -878,7 +878,34 @@ print.lumos_fit <- function(x, digits = 4L, ...) {
   print(utils::head(tab, 20L), digits = digits, row.names = FALSE)
   if (nrow(tab) > 20L) cat(sprintf("... (%d more parameters; use summary() or lumos_report())\n", nrow(tab) - 20L))
   if (is.null(x$vcov)) cat("(refit with se = TRUE for standard errors and intervals)\n")
+  fl <- um_flat_direction(x)
+  if (!is.null(fl)) {
+    cat(sprintf(paste0("note: the objective is nearly flat in one direction (smallest eigenvalue of the scaled Hessian %.2g, ",
+      "below 0.001). It involves %s. The model may not be identified (for example a free scale of a latent variable ",
+      "next to free slopes), and these standard errors are then not to be trusted; see lumos_weak().\n"),
+      fl$value, paste(fl$par, collapse = ", ")))
+  }
   invisible(x)
+}
+
+# 幾乎平的方向：把保留的外層 Hessian 縮放成對角線是 1，最小特徵值低於 tol 就回報那個方向上權重大的參數。
+# 縮放之後和參數的單位無關（未縮放的條件數會被共變量的尺度帶著跑）。門檻 1e-3 和 jaba.rtmb 的山脊檢查相同：
+# 斜率與潛在變項 SD 都自由的 2PL（不可識別）在 15 個種子上是 -1e-8 到 8e-4，可識別的 2PL 是 0.05 到 0.2
+um_flat_direction <- function(fit, tol = 1e-3, top = 5L) {
+  H <- fit$hessian
+  if (is.null(H) || !is.matrix(H) || nrow(H) < 2L || !all(is.finite(H))) return(NULL)
+  H <- 0.5 * (H + t(H))
+  d <- diag(H)
+  if (any(d <= 0)) return(NULL)
+  e <- eigen(H / sqrt(outer(d, d)), symmetric = TRUE)
+  i <- which.min(e$values)
+  if (e$values[i] >= tol) return(NULL)
+  v <- e$vectors[, i]
+  nm <- rownames(H) %||% paste0("p", seq_len(nrow(H)))
+  j <- order(-abs(v))
+  j <- j[v[j]^2 > 0.05]
+  if (length(j) == 0L) j <- order(-abs(v))[1L]
+  list(value = e$values[i], par = nm[utils::head(j, top)])
 }
 
 # 有 vcov：完整報告（估計值、SE、區間）。沒有：自然尺度的點估計，se／lower／upper 為 NA（欄位與有 vcov 時相同）

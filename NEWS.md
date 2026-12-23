@@ -1,5 +1,13 @@
 # lumos 0.9.0 (development)
 
+- `print()` of a fit adds a note when the objective is nearly flat in one direction (smallest eigenvalue of the
+  scaled outer Hessian below 0.001) and names the parameters involved. A 2PL with free slopes and a free standard
+  deviation of the latent variable is reported this way; it used to print finite standard errors and nothing else.
+- The README no longer says that devices are propagated across CPU, GPU and meta tensors (only CPU is tested), that
+  the LDL helpers are differentiable (libtorch has no derivative for the LDL solve) or that every primitive is
+  strict float64 (the `t_*()` special functions keep the dtype of their input). Installation is from source, after
+  `torch::install_torch()`.
+
 - The regularized incomplete beta and gamma functions (`t_betainc()`, `t_gammainc()`, `t_gammaincc()`) are
   rewritten from the formulas of the DLMF (8.17.22, 8.9.2, 8.11.4) around one continued fraction routine. Values
   and gradients agree with the previous code to 1e-14.

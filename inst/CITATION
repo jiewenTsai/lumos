@@ -1,0 +1,16 @@
+year <- if (!is.null(meta$Date)) {
+  format(as.Date(meta$Date), "%Y")
+} else if (!is.null(meta$Packaged)) {
+  substr(meta$Packaged, 1, 4)
+} else {
+  "2026"
+}
+bibentry(
+  bibtype = "Manual",
+  header = sprintf("To cite the %s package in publications use:", meta$Package),
+  title = sprintf("{%s}: %s", meta$Package, gsub("'", "", meta$Title)),
+  author = person("Jie-Wen", "Tsai"),
+  year = year,
+  note = sprintf("R package version %s", meta$Version),
+  url = meta$URL
+)
