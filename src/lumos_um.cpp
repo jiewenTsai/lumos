@@ -1255,6 +1255,7 @@ Tensor hess_p_rows(Chunk& ch, const Tensor& p0, const Tensor& psi0) {
 
 // mode 0: f. 1: f, df/dpsi. 2: f, df/dpsi, d2f/dpsi2. 3: d/d(p, psi) of f + 1/2 sum(M * d2f/dpsi2), M fixed.
 // 4: d/dp of M'(df/dpsi). 5: df/dp. 6: d2f/dp2. 7 (core_um_eval): d2f/dp2 with the nodes held fixed, row by row.
+// 8: f, df/dp. 13: f, df/dp, df/dpsi (single k = 1 pass, for CVI / joint outer+psi optimization).
 template <class F>
 Vec derive(F f, int mode, const Tensor& p0, const Tensor& psi0, const Tensor& M) {
   if (mode == 0) {
@@ -1262,11 +1263,15 @@ Vec derive(F f, int mode, const Tensor& p0, const Tensor& psi0, const Tensor& M)
     return {f(p0, psi0, 0)};
   }
   at::AutoGradMode on(true);
-  bool wp = mode >= 3, wu = mode < 5;
+  bool wp = mode >= 3, wu = mode < 5 || mode == 13;
   Tensor p = p0.detach().clone().requires_grad_(wp), psi = psi0.detach().clone().requires_grad_(wu);
-  Tensor y = f(p, psi, mode == 1 || mode == 5 || mode == 8 ? 1 : 2);
+  Tensor y = f(p, psi, mode == 1 || mode == 5 || mode == 8 || mode == 13 ? 1 : 2);
   if (mode == 5) return {grad(y, {p}, false, false)[0]};
   if (mode == 8) return {y.detach(), grad(y, {p}, false, false)[0]};
+  if (mode == 13) {
+    Vec g = grad(y, {p, psi}, false, false);
+    return {y.detach(), g[0], g[1]};
+  }
   if (mode == 6) {
     Tensor g = grad(y, {p}, true, true)[0], H = at::zeros({p.size(0), p.size(0)}, p.options());
     if (g.requires_grad())
