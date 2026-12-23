@@ -74,7 +74,7 @@ lumos_bfgs <- function(par, fn, gr, lower = -Inf, upper = Inf, maxit = 200L, rel
       B <- lumos_pd_inverse(lumos_fd_hessian_forward(g_, p, g, lower, upper))
       s_dir <- -as.numeric(B %*% g)
     }
-    a_max <- 1
+    a_max <- Inf   # the largest step that stays inside the bounds
     up <- s_dir > 0 & is.finite(upper)
     dn <- s_dir < 0 & is.finite(lower)
     if (any(up)) a_max <- min(a_max, min((upper[up] - p[up]) / s_dir[up]))
@@ -82,7 +82,8 @@ lumos_bfgs <- function(par, fn, gr, lower = -Inf, upper = Inf, maxit = 200L, rel
     if (a_max < 1e-8) {
       return(out(p, f, it - 1L, 2L, "bound is active"))
     }
-    a <- min(1, 0.95 * a_max)
+    a <- if (a_max > 1) 1 else 0.95 * a_max   # the full quasi-Newton step unless a bound is nearer
+
     ok <- FALSE
     slope <- sum(g * s_dir)
     for (ls in 1:30) {
@@ -95,7 +96,12 @@ lumos_bfgs <- function(par, fn, gr, lower = -Inf, upper = Inf, maxit = 200L, rel
       a <- a / 2
     }
     if (!ok) {
-      if (restarted) return(out(p, f, it - 1L, 0L, "line search cannot improve (converged to noise level)"))
+      if (restarted) {
+        # converged only when the gradient is near the test; otherwise report failure, so the caller can fall back to nlminb
+        near <- max(abs(g) * pmax(1, abs(p))) <= 1e3 * gtol * max(1, abs(f))
+        return(out(p, f, it - 1L, if (near) 0L else 1L,
+          if (near) "line search cannot improve (converged to noise level)" else "line search cannot improve"))
+      }
       B <- lumos_pd_inverse(lumos_fd_hessian_forward(g_, p, g, lower, upper))
       restarted <- TRUE
       next
@@ -227,9 +233,9 @@ lumos_exact_hessian <- function(eval_fn, gr, par, tol = 1e-4, label = "lumos_exa
   dev <- if (is.null(device)) NULL else lumos_device(device)
   H <- tryCatch({
     p_t <- if (is.null(dev)) {
-      torch::torch_tensor(unname(as.numeric(par)), dtype = torch::torch_float64())$clone()$requires_grad_(TRUE)
+      torch_tensor(unname(as.numeric(par)), dtype = torch::torch_float64())$clone()$requires_grad_(TRUE)
     } else {
-      torch::torch_tensor(unname(as.numeric(par)), dtype = torch::torch_float64(), device = dev)$clone()$requires_grad_(TRUE)
+      torch_tensor(unname(as.numeric(par)), dtype = torch::torch_float64(), device = dev)$clone()$requires_grad_(TRUE)
     }
     val <- eval_fn(p_t)
     if (lumos_ad_available()) {
@@ -327,7 +333,7 @@ lumos_cuda_f64_available <- function() {
   ok <- tryCatch({
     if (!torch::torch_is_installed() || !torch::cuda_is_available()) return(FALSE)
     .lumos_ensure_cuda_path()
-    x <- torch::torch_tensor(1.0, dtype = torch::torch_float64(), device = torch::torch_device("cuda"))
+    x <- torch_tensor(1.0, dtype = torch::torch_float64(), device = torch::torch_device("cuda"))
     y <- (x + x)$to(device = "cpu")
     isTRUE(x$device$type == "cuda" && x$dtype == torch::torch_float64() && as.numeric(y) == 2.0)
   }, error = function(e) FALSE)
@@ -402,6 +408,8 @@ lumos_local_threads <- function(n, envir = parent.frame()) {
   old <- torch::torch_get_num_threads()
   if (old == n) return(invisible(NULL))
   torch::torch_set_num_threads(n)
+  # 有些 libtorch（macOS 的 native 平行後端）在平行工作開始後不能再改執行緒數：沒設進去就不登記還原
+  if (torch::torch_get_num_threads() != n) return(invisible(NULL))
   do.call(on.exit, list(as.call(list(quote(torch::torch_set_num_threads), old)), add = TRUE), envir = envir)
   invisible(NULL)
 }

@@ -88,16 +88,24 @@ lumos_unit_marginal <- function(chunks, p, psi = NULL, extra = NULL, threads = 1
     lapply(fs, pointer, list(start(p), start(psi), start(u)), check = i == 1L)
   }
   idx <- seq_along(chunks)
-  h <- torch::with_enable_grad(.Call(C_lumos_um_new,
+  make <- function() torch::with_enable_grad(.Call(C_lumos_um_new,
     if (!is.null(extra)) pointer(extra, list(start(p), start(psi)), check = TRUE),
     lapply(idx, record, "one"), lapply(idx, record, "all"),
     lapply(chunks, `[[`, "nodes"), lapply(chunks, `[[`, "logw")))
+  live <- um_live(make(), make, p)
   modes <- c(f = 0L, fg = 1L, fgh = 2L, outer = 3L, cross = 4L, gp = 5L, hess = 6L, hess_fixed = 7L, fgp = 8L, laplace_psi = 9L, laplace_psi_f = 10L, unit_post = 11L, unit_sir = 12L)
-  function(mode, p, psi = NULL, M = NULL) {
+  rflag <- um_rows_flag(rows)
+  out_fn <- function(mode, p, psi = NULL, M = NULL) {
     stopifnot(mode %in% names(modes))
     if (mode %in% c("outer", "cross") && is.null(M)) stop("lumos_unit_marginal: mode \"", mode, "\" needs `M`", call. = FALSE)
-    .Call(C_lumos_um_eval, h, modes[[mode]] + if (isTRUE(rows)) 16L else 0L, p, psi %||% none, M, as.integer(threads))
+    .Call(C_lumos_um_eval, live(), modes[[mode]] + rflag, p, psi %||% none, M, as.integer(threads))
   }
+  attr(out_fn, "um_live") <- live
+  attr(out_fn, "um_rows") <- rflag > 0L
+  attr(out_fn, "um_rows_flag") <- rflag
+  attr(out_fn, "um_none") <- none
+  attr(out_fn, "um_threads") <- as.integer(threads)
+  out_fn
 }
 
 # One tape for every chunk, with the data as inputs (exp-advb, 2026-12-18; not exported).
@@ -109,24 +117,30 @@ lumos_unit_marginal <- function(chunks, p, psi = NULL, extra = NULL, threads = 1
 #   sum_m wm[m] logsumexp over the nodes of set m (ELBO with one node per set). The row-by-row Hessian is then not used.
 # Returns the same function of (mode, p, psi, M) as lumos_unit_marginal().
 lumos_unit_marginal_data <- function(lj, data, nodes, logw, p, psi = NULL, chunk = 2000L, extra = NULL, threads = 1L,
-                                     rows = TRUE, tol = 1e-9, wm = NULL, shift = NULL, shift_scale = 1.0) {
+                                     rows = TRUE, tol = 1e-9, wm = NULL, shift = NULL, shift_scale = 1.0, n_class = 1L) {
   # shift: NULL, or [N, d]. Then `nodes` [d, Q] is a point set in (0, 1) that every unit moves by its own shift (modulo 1)
   #   before it is turned into normal nodes, and `logw` [Q] is added to minus the log normal density of those nodes.
   #   The nodes of a chunk are made when the chunk is worked on, so none is kept per unit.
   # lj: one function, or a list of functions, one per latent class (each including the log class probability): every
   #   class gets its own mode and nodes, and the classes are summed with logsumexp. All classes read the same data.
+  # n_class: when > 1 with a single function `lj`, records ONE vectorized tape taking u [Q, n, C, d] -> [n, C, Q]
+  #   instead of duplicating C separate tapes.
+  n_class <- as.integer(n_class)
+  if (is.na(n_class) || n_class < 1L) stop("lumos_unit_marginal_data: `n_class` must be >= 1", call. = FALSE)
   ljs <- if (is.function(lj)) list(lj) else lj
+  if (n_class > 1L && length(ljs) > 1L) {
+    stop("lumos_unit_marginal_data: `n_class > 1` takes a single vectorized function `lj`, not a list of class functions", call. = FALSE)
+  }
   stopifnot(is.list(ljs), length(ljs) > 0L, all(vapply(ljs, is.function, logical(1))), is.list(data), length(data) > 0L,
     inherits(p, "torch_tensor"))
-  old_rng <- torch::torch_get_rng_state()
-  on.exit(torch::torch_set_rng_state(old_rng), add = TRUE)
   none <- torch::torch_zeros(0L, dtype = p$dtype, device = p$device)
   start <- \(x) (x %||% none)$detach()$clone()$requires_grad_(TRUE)
   n_unit <- data[[1L]]$shape[1L]
   d <- nodes$shape[nodes$ndim - 1L]
   inputs <- function(n, q, seed, from = 1L) {
     torch::torch_manual_seed(seed)
-    c(list(start(p), start(psi), torch::torch_randn(c(q, n, d), dtype = p$dtype, device = p$device)$requires_grad_(TRUE)),
+    u_sh <- if (n_class == 1L) c(q, n, d) else c(q, n, n_class, d)
+    c(list(start(p), start(psi), torch::torch_randn(u_sh, dtype = p$dtype, device = p$device)$requires_grad_(TRUE)),
       lapply(unname(data), \(t) t$narrow(1L, from, n)))
   }
   record <- function(lj) {
@@ -159,37 +173,74 @@ lumos_unit_marginal_data <- function(lj, data, nodes, logw, p, psi = NULL, chunk
     })
     tape
   }
-  tapes <- lapply(ljs, record)
   ptr <- \(f) environment(f)$tp
-  h <- torch::with_enable_grad(.Call(C_lumos_um_new_data,
+  make <- function() {
+    old_rng <- torch::torch_get_rng_state()
+    on.exit(torch::torch_set_rng_state(old_rng), add = TRUE)
+    tapes <- torch::with_enable_grad(lapply(ljs, record))
+    torch::with_enable_grad(.Call(C_lumos_um_new_data,
     if (!is.null(extra)) ptr(lumos_tape(extra, list(start(p), start(psi)), check = TRUE)),
     if (length(tapes) == 1L) ptr(tapes[[1L]]) else lapply(tapes, ptr), unname(data), as.numeric(n_unit), as.numeric(chunk),
     # nodes [d, Q] and logw [Q]: the same for every unit. nodes [N, d, Q] and logw [N, Q]: each unit its own nodes.
-    if (nodes$ndim == 3L) nodes$contiguous() else nodes$unsqueeze(1L)$contiguous(), if (logw$ndim == 2L) logw else logw$unsqueeze(1L), wm, shift, as.numeric(shift_scale)))
-  um_out_fn(h, threads, rows, none)
+    if (nodes$ndim == 3L) nodes$contiguous() else nodes$unsqueeze(1L)$contiguous(), if (logw$ndim == 2L) logw else logw$unsqueeze(1L), wm, shift, as.numeric(shift_scale), as.numeric(n_class)))
+  }
+  um_out_fn(um_live(make(), make, none), threads, rows, none)
+}
+
+# A function that returns the handle h of a unit marginal. The handle is a C++ pointer, so it is NULL in a fit that was
+# written to a file: with lumos_load() the tensors are back, and `make` records the tape and builds the marginal again.
+# ref: a tensor, to tell that case from readRDS(), which brings back no tensor at all.
+um_live <- function(h, make, ref) {
+  force(h)
+  force(make)
+  force(ref)
+  function() {
+    if (!ptr_live(h)) {
+      need_tensors(list(ref))
+      h <<- make()
+    }
+    h
+  }
 }
 
 um_modes <- c(f = 0L, fg = 1L, fgh = 2L, outer = 3L, cross = 4L, gp = 5L, hess = 6L, hess_fixed = 7L, fgp = 8L,
   laplace_psi = 9L, laplace_psi_f = 10L, unit_post = 11L, unit_sir = 12L)
 
+um_rows_flag <- function(rows) {
+  if (identical(rows, "fixed")) return(48L)
+  if (isTRUE(rows)) return(16L)
+  if (is.numeric(rows) && length(rows) == 1L) return(as.integer(rows))
+  0L
+}
+
 # The function of (mode, p, psi, M) around a unit-marginal handle (lumos_unit_marginal_data(), lumos_unit_marginal_clone()).
-um_out_fn <- function(h, threads, rows, none) {
+# live: function that returns the handle (um_live()).
+um_out_fn <- function(live, threads, rows, none) {
   modes <- um_modes
+  rflag <- um_rows_flag(rows)
   # mode "learned": psi is not used; M is list(m, s) with each unit's centre [N, d] and scale [N, d, d] (lower triangle,
   # log scale on the diagonal) as parameters instead of solved ones. Returns f, df/dp, df/dm, df/ds ("learned_f": f only).
   out_fn <- function(mode, p, psi = NULL, M = NULL) {
     if (mode %in% c("learned", "learned_f")) {
-      return(.Call(C_lumos_um_learned, h, p, M[[1L]], M[[2L]], as.integer(mode == "learned"), as.integer(threads)))
+      return(.Call(C_lumos_um_learned, live(), p, M[[1L]], M[[2L]], as.integer(mode == "learned"), as.integer(threads)))
     }
     stopifnot(mode %in% names(modes))
     if (mode %in% c("outer", "cross") && is.null(M)) stop("lumos_unit_marginal_data: mode \"", mode, "\" needs `M`", call. = FALSE)
-    .Call(C_lumos_um_eval, h, modes[[mode]] + if (isTRUE(rows)) 16L else 0L, p, psi %||% none, M, as.integer(threads))
+    .Call(C_lumos_um_eval, live(), modes[[mode]] + rflag, p, psi %||% none, M, as.integer(threads))
   }
-  attr(out_fn, "um_handle") <- h
-  attr(out_fn, "um_rows") <- isTRUE(rows)
+  attr(out_fn, "um_live") <- live
+  attr(out_fn, "um_rows") <- rflag > 0L
+  attr(out_fn, "um_rows_flag") <- rflag
   attr(out_fn, "um_none") <- none
   attr(out_fn, "um_threads") <- as.integer(threads)
   out_fn
+}
+
+# Diagnostic reasons why row-by-row Hessian fell back on any chunk (ip = 0 for outer p, ip = 1 for psi).
+lumos_unit_marginal_rows_why <- function(fn, ip = 0L) {
+  live <- attr(fn, "um_live", exact = TRUE)
+  if (is.null(live)) return(character())
+  .Call(C_lumos_um_rows_why, live(), as.integer(ip))
 }
 
 # A second unit marginal over the same recording and data, with its own mode cache (not exported).
@@ -198,10 +249,13 @@ um_out_fn <- function(h, threads, rows, none) {
 #   example through lumos_unit_marginal_batch()) after one recording instead of one per chain.
 # threads: C++ threads of the clone (default: those of fn).
 lumos_unit_marginal_clone <- function(fn, threads = NULL) {
-  h <- attr(fn, "um_handle", exact = TRUE)
-  if (is.null(h)) stop("lumos_unit_marginal_clone: `fn` must come from lumos_unit_marginal_data()", call. = FALSE)
-  um_out_fn(.Call(C_lumos_um_clone, h), threads %||% attr(fn, "um_threads", exact = TRUE) %||% 1L,
-    attr(fn, "um_rows", exact = TRUE), attr(fn, "um_none", exact = TRUE))
+  src <- attr(fn, "um_live", exact = TRUE)
+  if (is.null(src)) stop("lumos_unit_marginal_clone: `fn` must come from lumos_unit_marginal_data()", call. = FALSE)
+  none <- attr(fn, "um_none", exact = TRUE)
+  rflag <- attr(fn, "um_rows_flag", exact = TRUE) %||% um_rows_flag(attr(fn, "um_rows", exact = TRUE))
+  make <- function() .Call(C_lumos_um_clone, src())
+  um_out_fn(um_live(make(), make, none), threads %||% attr(fn, "um_threads", exact = TRUE) %||% 1L,
+    rflag, none)
 }
 
 # Evaluate a list of independent lumos_unit_marginal_data() closures in parallel across C++ threads.
@@ -215,12 +269,13 @@ lumos_unit_marginal_batch <- function(fns, mode, p_list, psi_list = NULL, M_list
     stop("lumos_unit_marginal_batch: mode \"", mode, "\" needs `M_list`", call. = FALSE)
   }
   handles <- lapply(fns, \(fn) {
-    h <- attr(fn, "um_handle", exact = TRUE)
-    if (is.null(h)) stop("lumos_unit_marginal_batch: every element of `fns` must come from lumos_unit_marginal_data()", call. = FALSE)
-    h
+    live <- attr(fn, "um_live", exact = TRUE)
+    if (is.null(live)) stop("lumos_unit_marginal_batch: every element of `fns` must come from lumos_unit_marginal_data()", call. = FALSE)
+    live()
   })
-  all_rows <- all(vapply(fns, \(fn) isTRUE(attr(fn, "um_rows", exact = TRUE)), logical(1)))
-  mode_int <- as.integer(modes[[mode]] + if (all_rows) 16L else 0L)
+  rflags <- vapply(fns, \(fn) attr(fn, "um_rows_flag", exact = TRUE) %||% um_rows_flag(attr(fn, "um_rows", exact = TRUE)), integer(1))
+  rflag_all <- if (all(rflags == rflags[1L])) rflags[1L] else if (all(rflags > 0L)) 16L else 0L
+  mode_int <- as.integer(modes[[mode]] + rflag_all)
   if (is.null(psi_list)) {
     psi_list <- lapply(fns, \(fn) attr(fn, "um_none", exact = TRUE) %||% torch::torch_zeros(0L, dtype = p_list[[1L]]$dtype, device = p_list[[1L]]$device))
   }

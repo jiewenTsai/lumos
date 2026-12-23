@@ -77,6 +77,7 @@ test_that("the C++ engine agrees with the R engine, and draws, profile and weak 
   expect_s3_class(dr, "lumos_draws")
   expect_identical(dr$natural$summary$par, c("mu", "s"))
   expect_lt(abs(dr$summary$mean[1] - lumos_pack(fc$par)[1]), 4 * fc$se[1])
+  expect_error(lumos_draws(fc, sampler = "ghmc"), "removed in lumos 0.7.2")
 })
 
 test_that("C++ unit_post and unit_sir give the R path's unit posteriors and draws", {
@@ -126,4 +127,19 @@ test_that("IWVI with refine = \"one_step\" gives the same units = TRUE in C++ an
   expect_false(is.null(c$units$sd))
   expect_equal(as.matrix(c$units$mean), as.matrix(r$units$mean), tolerance = 1e-10)
   expect_equal(as.matrix(c$units$sd), as.matrix(r$units$sd), tolerance = 1e-10)
+})
+
+test_that("lumos_fit(optimizer = \"nlminb\") reaches the same optimum as L-BFGS-B and keeps counts", {
+  skip_if_no_torch()
+  m <- ri_model()
+  for (be in c("r", "cpp")) {
+    sp <- lumos_setup(m$mod, backend = be)
+    a <- lumos_fit(sp, threads = 1L)
+    b <- lumos_fit(sp, threads = 1L, optimizer = "nlminb")
+    expect_equal(b$value, a$value, tolerance = 1e-7)
+    expect_equal(b$value, optim(c(0, 0), m$nll, method = "BFGS")$value, tolerance = 1e-6)
+    expect_length(a$counts, 2L)
+    expect_length(b$counts, 2L)
+  }
+  expect_error(lumos_fit(lumos_setup(m$mod, backend = "r"), optimizer = "bfgs"), "should be one of")
 })

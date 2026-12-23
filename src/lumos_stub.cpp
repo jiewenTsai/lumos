@@ -1,6 +1,9 @@
 // Stub build of lumos (no libtorch found at install time, or LUMOS_NO_AD=1):
 // registers the same entry points; lumos_torch_build() returns "" so that
 // lumos_ad_available() is FALSE and the transforms stop with an explanation.
+#ifndef R_NO_REMAP
+#define R_NO_REMAP
+#endif
 #include <R.h>
 #include <Rinternals.h>
 #include <R_ext/Rdynload.h>
@@ -31,24 +34,36 @@ SEXP lumos_tape_begin(SEXP) { return lumos_unavailable(); }
 SEXP lumos_tape_end(SEXP, SEXP) { return lumos_unavailable(); }
 SEXP lumos_tape_run(SEXP, SEXP) { return lumos_unavailable(); }
 SEXP lumos_tape_info(SEXP) { return lumos_unavailable(); }
+SEXP lumos_tape_scope_info(SEXP, SEXP) { return lumos_unavailable(); }
 SEXP lumos_tape_is_dyn(SEXP) { return lumos_unavailable(); }
 
 SEXP lumos_sobol_(SEXP, SEXP, SEXP, SEXP);       // lumos_sobol.cpp (plain C++, both builds)
+SEXP lumos_halton_(SEXP, SEXP);
+SEXP lumos_index_select(SEXP, SEXP, SEXP) { return lumos_unavailable(); }
+SEXP lumos_gather(SEXP, SEXP, SEXP) { return lumos_unavailable(); }
+SEXP lumos_betainc(SEXP, SEXP, SEXP) { return lumos_unavailable(); }
+SEXP lumos_gammainc(SEXP, SEXP, SEXP) { return lumos_unavailable(); }
 
+SEXP lumos_ptr_live(SEXP) { return Rf_ScalarLogical(0); }
+SEXP lumos_ptr_key(SEXP) { return Rf_mkString(""); }
 SEXP lumos_um_new(SEXP, SEXP, SEXP, SEXP, SEXP) { return lumos_unavailable(); }
 SEXP lumos_um_eval(SEXP, SEXP, SEXP, SEXP, SEXP, SEXP) { return lumos_unavailable(); }
 SEXP lumos_um_eval_batch(SEXP, SEXP, SEXP, SEXP, SEXP, SEXP) { return lumos_unavailable(); }
-SEXP lumos_um_new_data(SEXP, SEXP, SEXP, SEXP, SEXP, SEXP, SEXP, SEXP, SEXP, SEXP) { return lumos_unavailable(); }
+SEXP lumos_um_new_data(SEXP, SEXP, SEXP, SEXP, SEXP, SEXP, SEXP, SEXP, SEXP, SEXP, SEXP) { return lumos_unavailable(); }
 SEXP lumos_um_learned(SEXP, SEXP, SEXP, SEXP, SEXP, SEXP) { return lumos_unavailable(); }
 SEXP lumos_um_clone(SEXP) { return lumos_unavailable(); }
+SEXP lumos_um_rows_why(SEXP, SEXP) { return lumos_unavailable(); }
 
 static const R_CallMethodDef call_methods[] = {
+    {"lumos_ptr_live", (DL_FUNC)&lumos_ptr_live, 1},
+    {"lumos_ptr_key", (DL_FUNC)&lumos_ptr_key, 1},
     {"lumos_um_new", (DL_FUNC)&lumos_um_new, 5},
     {"lumos_um_eval", (DL_FUNC)&lumos_um_eval, 6},
     {"lumos_um_eval_batch", (DL_FUNC)&lumos_um_eval_batch, 6},
-    {"lumos_um_new_data", (DL_FUNC)&lumos_um_new_data, 10},
+    {"lumos_um_new_data", (DL_FUNC)&lumos_um_new_data, 11},
     {"lumos_um_clone", (DL_FUNC)&lumos_um_clone, 1},
     {"lumos_um_learned", (DL_FUNC)&lumos_um_learned, 6},
+    {"lumos_um_rows_why", (DL_FUNC)&lumos_um_rows_why, 2},
     {"lumos_fwad_enter", (DL_FUNC)&lumos_fwad_enter, 0},
     {"lumos_fwad_exit", (DL_FUNC)&lumos_fwad_exit, 1},
     {"lumos_fwd_grad_enabled", (DL_FUNC)&lumos_fwd_grad_enabled, 0},
@@ -68,8 +83,14 @@ static const R_CallMethodDef call_methods[] = {
     {"lumos_tape_end", (DL_FUNC)&lumos_tape_end, 2},
     {"lumos_tape_run", (DL_FUNC)&lumos_tape_run, 2},
     {"lumos_tape_info", (DL_FUNC)&lumos_tape_info, 1},
+    {"lumos_tape_scope_info", (DL_FUNC)&lumos_tape_scope_info, 2},
     {"lumos_tape_is_dyn", (DL_FUNC)&lumos_tape_is_dyn, 1},
     {"lumos_sobol_", (DL_FUNC)&lumos_sobol_, 4},
+    {"lumos_halton_", (DL_FUNC)&lumos_halton_, 2},
+    {"lumos_index_select", (DL_FUNC)&lumos_index_select, 3},
+    {"lumos_gather", (DL_FUNC)&lumos_gather, 3},
+    {"lumos_betainc", (DL_FUNC)&lumos_betainc, 3},
+    {"lumos_gammainc", (DL_FUNC)&lumos_gammainc, 3},
     {NULL, NULL, 0}};
 
 void R_init_lumos(DllInfo* dll) {

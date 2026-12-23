@@ -16,7 +16,7 @@ lumos_setup <- function(module, embedding = c("solved", "learned"), objective = 
                        d = NULL, points = NULL, K = NULL, M = 1L, seed = 1L, psi = NULL, backend = c("auto", "r", "cpp"),
                        nodes = c("auto", "grid", "halton"), k_tol = 0.05, k_max = 4096L, k_units = 4096L,
                        refine = c("one_step", "none"), iwvi = list(), hessian = c("auto", "fixed", "exact"),
-                       node_scale = 1.3) {
+                       node_scale = 1.3, nz_pattern = NULL, n_class = NULL) {
   if (inherits(module, "um_refused")) stop("lumos: the model could not be turned into a function: ", attr(module, "why"), call. = FALSE)
   fm <- um_is_fun_model(module)
   if (!fm && !inherits(module, "nn_module_generator")) stop("lumos: `module` must be an nn_module generator or a list with lj, par and data", call. = FALSE)
@@ -35,6 +35,8 @@ lumos_setup <- function(module, embedding = c("solved", "learned"), objective = 
     # hessian = "auto"（預設）：節點數足夠時（格點 >= 7 點或 Halton K >= 256）採節點固定逐列算法（TE316 格點真值確認高維 Halton 下更準且快 2-3 倍），
     # 節點數少、有 ψ 層或非 C++ 後端時自動用 "exact"。"fixed" 與 "exact" 可顯式指定
     hessian = match.arg(hessian), node_scale = as.numeric(node_scale),
+    nz_pattern = nz_pattern %||% (if (fm) module$psi_nz_pattern),
+    n_class = as.integer(n_class %||% (if (fm) module$n_class) %||% 1L),
     psi = psi %||% (if (fm) module$psi) %||% character(), backend = match.arg(backend), hparams = list()), class = "um_spec")
 }
 um_is_fun_model <- function(x) {
@@ -85,21 +87,64 @@ lumos_callback_log <- function(every = 10L) {
 }
 
 # 求積檢查：在估計值上把點數加 extra，算新目標的梯度，走一步 Newton 估計「加點後估計值會移動多少」，除以 SE
-# 只換節點表，資料與模式不重建，也不重新擬合。需要 lumos_fit(se = TRUE)。有 ψ 層時看的是外層參數
-lumos_callback_quad_check <- function(extra = 2L) {
+# 只換節點表，資料與模式不重建，也不重新擬合。有 ψ 層時看的是外層參數
+# 沒有 SE 時（se = FALSE，或訊息矩陣不正定）不再靜默跳過：記下目標值的變化，資訊矩陣不正定時一定提醒（E14：
+# 稀疏資料的 MML 把鑑別度估到 10，21 點只準到 0.16，那時正好沒有 SE，檢查什麼都沒說）
+# 提醒的門檻：移動超過 warn_se 個 SE，或沒有 SE 時目標值變化超過 warn_f
+lumos_callback_quad_check <- function(extra = 2L, warn_se = 0.5, warn_f = 0.05, warn = TRUE) {
   lumos_callback("quad_check", on_fit_end = function(ctx) {
     sp <- ctx$spec
-    if (sp$d == 0L || sp$embedding != "solved" || sp$objective != "mml" || is.null(ctx$vcov_th)) return(invisible())
-    r2 <- ctx$make_more(extra)$eval(ctx$fit$par)
-    shift <- -as.numeric(ctx$vcov_th %*% r2$g)
-    ctx$records$quad_check <- list(nodes = ctx$node_kind, points = c(ctx$node_count(), ctx$node_count(extra)), value = c(ctx$fit$value, r2$f),
-      shift = shift, shift_se = local({
-        dv <- diag(ctx$vcov_th)
-        if (any(dv > 0)) max(abs(shift[dv > 0]) / sqrt(dv[dv > 0])) else 0
-      }),
+    if (sp$d == 0L || sp$embedding != "solved" || sp$objective != "mml") return(invisible())
+    V <- ctx$vcov_th
+    r2 <- ctx$make_more(extra)$eval(ctx$fit$par, grad = !is.null(V))
+    dval <- r2$f - ctx$fit$value
+    why_no_se <- if (is.null(V)) (if (isTRUE(ctx$se_asked)) "not positive definite" else "not computed (se = FALSE)")
+    rec <- list(nodes = ctx$node_kind, points = c(ctx$node_count(), ctx$node_count(extra)), value = c(ctx$fit$value, r2$f),
+      value_change = dval, se = if (is.null(V)) why_no_se else "ok", shift = NULL, shift_se = NA_real_, shift_maha = NA_real_)
+    if (!is.null(V)) {
+      # the change of the gradient (as the node doubling does): the optimizer leaves a small gradient of its own
+      g1 <- tryCatch(ctx$engine$eval(ctx$fit$par)$g, error = \(e) NULL)
+      dg <- if (!is.null(g1) && length(g1) == length(r2$g)) r2$g - g1 else r2$g
+      shift <- -as.numeric(V %*% dg)
+      dv <- diag(V)
+      rec$shift <- shift
+      rec$shift_se <- if (any(dv > 0)) max(abs(shift[dv > 0]) / sqrt(dv[dv > 0])) else 0
       # 整個位移向量以共變數為尺度的長度 sqrt(gᵀ V g)。逐參數的最大值比它小 1.5 到 2 倍，一步估計又比真的重新擬合小 10% 到 40%（對抗審查 M3）
-      shift_maha = sqrt(max(sum(r2$g * as.numeric(ctx$vcov_th %*% r2$g)), 0)))
+      rec$shift_maha <- sqrt(max(sum(dg * as.numeric(V %*% dg)), 0))
+    }
+    pts <- if (identical(ctx$node_kind, "halton")) sprintf("%d nodes", rec$points[2]) else sprintf("%d points", rec$points[2])
+    msg <- if (!is.null(V) && rec$shift_se > warn_se) {
+      sprintf("with %s the estimates would move by %.2f SE (objective %+.4f): the integral may need more points", pts, rec$shift_se, dval)
+    } else if (identical(why_no_se, "not positive definite")) {
+      sprintf(paste0("the information matrix is not positive definite, so the quadrature check cannot measure the move in SE ",
+        "(with %s the objective changes by %+.4f). Some parameters may not be identified (a prior, as in MAP, can help), ",
+        "and a steep latent effect can need many more points"), pts, dval)
+    } else if (is.null(V) && abs(dval) > warn_f) {
+      sprintf("with %s the objective changes by %+.4f (no standard errors to scale it): the integral may need more points", pts, dval)
+    }
+    rec$warned <- !is.null(msg)
+    ctx$records$quad_check <- rec
+    if (!is.null(msg) && warn) warning("lumos: quadrature check: ", msg, call. = FALSE)
   })
+}
+
+# `0.5 * x$sum()`: R torch turns a number on the left into float32, and a 0-dim double then becomes float32 too. Added to
+# the objective, such a prior would make the whole objective float32. Convert it, and say once how to write it
+um_prior_f64 <- function(f) {
+  if (!is.function(f)) return(f)
+  told <- FALSE
+  function(...) {
+    out <- f(...)
+    if (inherits(out, "torch_tensor") && out$dtype != dt64()) {
+      if (!told) {
+        told <<- TRUE
+        warning("the prior returned a ", out$dtype$.type(), " tensor (about 7 digits). It is converted to double, but its value is ",
+          "already rounded. Write the tensor first: `x$sum() * 0.5`, not `0.5 * x$sum()`", call. = FALSE)
+      }
+      out <- out$to(dtype = dt64())
+    }
+    out
+  }
 }
 
 # 把模組的 log_prior() 變成 prior(par)：回傳要加到目標上的量（負的對數密度）
@@ -173,12 +218,15 @@ um_cores <- function() {
 # fixed：具名 list，每個元素是和該參數等長的數值向量（未受限尺度），NA 是自由、其他值是固定在那個值。
 #   例：fixed = list(a = c(NA, 0.5, NA)) 把 a 的第 2 個元素固定在 0.5。只給解的 embedding 與 objective = "mml"；ψ 參數不能固定
 #   固定的元素標準誤是 0，vcov 維持原本尺寸，Hessian 只含自由元素
-lumos_fit <- function(spec, data, chunk = 1000L, maxit = 500L, callbacks = list(), se = FALSE, units = FALSE, threads = NULL, fixed = NULL) {
+# optimizer：外層最佳化器，"lbfgsb"（optim 的 L-BFGS-B，預設）或 "nlminb"（PORT）。只換主擬合，起點與 IWVI 後的修正照舊
+lumos_fit <- function(spec, data, chunk = 1000L, maxit = 500L, callbacks = list(), se = FALSE, units = FALSE, threads = NULL, fixed = NULL,
+                      optimizer = c("lbfgsb", "nlminb")) {
+  optimizer <- match.arg(optimizer)
   threads <- as.integer(threads %||% um_cores())
   if (um_is_fun_model(spec$module)) {
     m <- NULL
     lj <- spec$module$lj
-    prior <- spec$module$prior
+    prior <- um_prior_f64(spec$module$prior)
     par <- lapply(spec$module$par, \(t) t$detach()$to(dtype = dt64())$clone())
     lo_th <- spec$module$lower
     hi_th <- spec$module$upper
@@ -186,7 +234,7 @@ lumos_fit <- function(spec, data, chunk = 1000L, maxit = 500L, callbacks = list(
   } else {
     m <- do.call(spec$module, spec$hparams)
     lj <- um_functional(m)
-    prior <- um_functional_prior(m)
+    prior <- um_prior_f64(um_functional_prior(m))
     par <- lapply(m$parameters, \(t) t$detach()$to(dtype = dt64())$clone())
     lo_th <- NULL
     hi_th <- NULL
@@ -217,7 +265,7 @@ lumos_fit <- function(spec, data, chunk = 1000L, maxit = 500L, callbacks = list(
         free[at + which(set)] <- FALSE
         cur <- as.numeric(par[[nm]]$reshape(-1L))
         cur[set] <- v[set]
-        par[[nm]] <- torch_tensor(cur, dtype = dt64())$reshape(par[[nm]]$shape)
+        par[[nm]] <- torch_tensor(cur, dtype = dt64())$clone()$reshape(par[[nm]]$shape)
       }
       at <- at + k
     }
@@ -265,7 +313,7 @@ lumos_fit <- function(spec, data, chunk = 1000L, maxit = 500L, callbacks = list(
   # 統一的介面：eval(par, grad) 回傳 f、g（外層參數，向量）、par（ψ 已更新）、H（ψ 的 Hessian）。hess(par) 只在沒有 ψ 時有
   make <- function(points = NULL, obj = spec$objective, be = backend, nd = NULL) {
     if (spec$d == 0L) {
-      eng <- um_engine_d0(lj = lj, data = data, prior = prior, n_unit = n)
+      eng <- um_engine_d0(lj = lj, data = data, prior = prior, n_unit = n, nz_pattern = spec$nz_pattern)
       if (length(psi)) return(c(um_psi(eng, psi, hess = "exact"), list(th = th, backend = "r")))
       return(list(th = th, psi = psi, backend = "r", hess = function(par) eng$hess(par),
         eval = function(par, grad = TRUE) {
@@ -279,13 +327,17 @@ lumos_fit <- function(spec, data, chunk = 1000L, maxit = 500L, callbacks = list(
       # 多執行緒時上限取小一點，Hessian 也比較快（TE307）
       ck <- chunk
       if (isTRUE(nd$per_unit)) ck <- max(1L, min(chunk, (if (threads > 1L) 32768L else 65536L) %/% as.integer(nd$K * nd$M)))
-      e <- tryCatch(lumos_um_engine(lj, data, spec$d, nd, par, psi = psi, chunk = ck, prior = prior, threads = threads), error = \(e) conditionMessage(e))
+      rows_opt <- if (length(psi) && identical(spec$hessian, "fixed") && identical(obj, "elbo")) "fixed" else TRUE
+      e <- tryCatch(lumos_um_engine(lj, data, spec$d, nd, par, psi = psi, chunk = ck, prior = prior, threads = threads, rows = rows_opt, n_class = spec$n_class %||% 1L), error = \(e) conditionMessage(e))
       if (!is.character(e)) return(c(e, list(th = th)))
       why <<- e
       backend <<- "r"
     }
     eng <- um_engine(lj, data, n, spec$d, nd, chunk = chunk, prior = prior)
-    if (length(psi)) return(c(um_psi(eng, psi), list(th = th, backend = "r")))
+    if (length(psi)) {
+      psi_hess <- if (identical(spec$hessian, "fixed")) "fixed" else "exact"
+      return(c(um_psi(eng, psi, hess = psi_hess), list(th = th, backend = "r")))
+    }
     list(th = th, psi = psi, backend = "r", state = eng$state, hess = function(par) eng$hess(par), unit_values = eng$unit_values,
       eval = function(par, grad = TRUE) {
         r <- eng$eval(par, grad = grad)
@@ -305,6 +357,10 @@ lumos_fit <- function(spec, data, chunk = 1000L, maxit = 500L, callbacks = list(
         # lumos 是一塊一塊決定的：全部的塊都用上才記 "fixed"，一塊都沒用上記 "exact"，其餘記 "mixed"
         u <- if (is.function(eng$hess_used)) eng$hess_used()
         ctx$records$hessian <- if (is.null(u) || u[1L] == u[2L]) "fixed" else if (u[1L] == 0) "exact" else "mixed"
+        if (!identical(ctx$records$hessian, "fixed") && is.function(eng$hess_why)) {
+          wh <- eng$hess_why()
+          if (length(wh)) ctx$records$hessian_why <- wh
+        }
         return(H)
       }
     }
@@ -330,6 +386,7 @@ lumos_fit <- function(spec, data, chunk = 1000L, maxit = 500L, callbacks = list(
   ctx$make_more <- function(extra) if (halton_mml) make(2L * K_now) else make(spec$points + extra)
   ctx$node_count <- function(extra = NULL) if (halton_mml) (if (is.null(extra)) K_now else 2L * K_now) else spec$points + (extra %||% 0L)
   ctx$records <- list()
+  ctx$se_asked <- isTRUE(se) || isTRUE(units)
   call_cb <- function(hook) for (cb in callbacks) if (is.function(cb$hooks[[hook]])) cb$hooks[[hook]](ctx)
   on_eval <- function(stage) function(f, k) {
     ctx$stage <- stage
@@ -339,7 +396,7 @@ lumos_fit <- function(spec, data, chunk = 1000L, maxit = 500L, callbacks = list(
   }
   call_cb("on_fit_begin")
   unit_out <- NULL
-  n_class <- if (is.null(lj)) 1L else if (is.function(lj)) 1L else length(lj)
+  n_class <- max(if (is.null(lj) || is.function(lj)) 1L else length(lj), as.integer(spec$n_class %||% 1L))
   if (spec$d == 0L && units) stop("lumos: units = TRUE requires unit-level latent variables (d >= 1)", call. = FALSE)
   if (n_class > 1L && units) stop("lumos: units = TRUE is not available with latent classes yet", call. = FALSE)
   # 學的 embedding 配潛在類別只有 R 引擎
@@ -349,7 +406,7 @@ lumos_fit <- function(spec, data, chunk = 1000L, maxit = 500L, callbacks = list(
   }
   if (spec$embedding == "solved") {
     eng <- make()
-    fit <- um_optim_cpp(eng, par, maxit = maxit, on_eval = on_eval("main"), lower = lo_th, upper = hi_th, free = free)
+    fit <- um_optim_cpp(eng, par, maxit = maxit, on_eval = on_eval("main"), lower = lo_th, upper = hi_th, free = free, optimizer = optimizer)
     # halton 而且使用者沒有給 K：自動加節點。在估計值上把 K 加倍，用梯度差 (g2 - g1) 估計「估計值會移動幾個 SE」（取逐參數最大值，
     # 與 3 維以下 quad_check 一致，並同步記錄聯合長度 shift_maha）。超過 k_tol 就用 2K 接著擬合，直到 k_max
     if (halton_mml && is.null(spec$K)) {
@@ -357,7 +414,7 @@ lumos_fit <- function(spec, data, chunk = 1000L, maxit = 500L, callbacks = list(
       V0 <- NULL
       while (K_now < spec$k_max) {
         if (is.null(V0)) {
-          V0 <- tryCatch(if (length(psi)) um_psi_se(eng, fit$par, th, psi, side = "forward", free = free)$vcov else solve(hess_free(eng, fit$par, k_eff = K_now)), error = \(e) NULL)
+          V0 <- tryCatch(if (length(psi)) um_psi_se(eng, fit$par, th, psi, side = "forward", free = free, threads = threads)$vcov else solve(hess_free(eng, fit$par, k_eff = K_now)), error = \(e) NULL)
           if (is.null(V0)) break
           V0 <- um_embed_vcov(V0[seq_along(i_free), seq_along(i_free), drop = FALSE], i_free, n_th)
         }
@@ -374,7 +431,7 @@ lumos_fit <- function(spec, data, chunk = 1000L, maxit = 500L, callbacks = list(
         if (!is.finite(sh_se) || sh_se <= spec$k_tol) break
         K_now <- 2L * K_now
         eng <- e2
-        fit <- um_optim_cpp(eng, fit$par, maxit = maxit, on_eval = on_eval("main"), lower = lo_th, upper = hi_th, free = free)
+        fit <- um_optim_cpp(eng, fit$par, maxit = maxit, on_eval = on_eval("main"), lower = lo_th, upper = hi_th, free = free, optimizer = optimizer)
       }
       ctx$records$nodes_auto <- list(K = K_now, path = path, reached_max = K_now >= spec$k_max)
       if (K_now >= spec$k_max && !is.null(path) && utils::tail(path$shift, 1L) > spec$k_tol) {
@@ -396,7 +453,7 @@ lumos_fit <- function(spec, data, chunk = 1000L, maxit = 500L, callbacks = list(
       }
       if (length(psi)) {
         kp <- new.env(parent = emptyenv())
-        s <- tryCatch(um_psi_se(eng, fit$par, th, psi, free = free, keep = kp), error = \(e) {
+        s <- tryCatch(um_psi_se(eng, fit$par, th, psi, free = free, keep = kp, threads = threads), error = \(e) {
           if (!grepl("not positive definite", conditionMessage(e), fixed = TRUE)) stop(e)
           warning(conditionMessage(e), "; no standard errors", call. = FALSE)
           NULL
@@ -413,14 +470,18 @@ lumos_fit <- function(spec, data, chunk = 1000L, maxit = 500L, callbacks = list(
       } else if (length(fixed)) {
         stop("lumos: fixed with a ", spec$objective, " objective needs the sandwich, which is not done yet", call. = FALSE)
       } else {
-        # 只算一次 Hessian，避免重複計算
-        H_eval <- eng$hess(fit$par)
+        # 只算一次 Hessian，避免重複計算；若顯式要求 hessian = "fixed"（例如 ELBO M > 1），優先走逐列節點固定 Hessian
+        H_eval <- if (identical(spec$hessian, "fixed") && identical(eng$backend, "lumos_cpp")) {
+          hess_mml(eng, fit$par)
+        } else {
+          eng$hess(fit$par)
+        }
         if (is.null(pd_inv(H_eval, spec$objective))) {
           ctx$vcov <- NULL
         } else {
           # 目標不是邊際概似：三明治（對抗審查 M5）。每個單位的值由 R 引擎給
           er <- if (identical(eng$backend, "r")) eng else make(be = "r")
-          ctx$vcov <- um_sandwich(er, fit$par, H_eval)$vcov
+          ctx$vcov <- um_sandwich(er, fit$par, H_eval, lower = lo_th, upper = hi_th)$vcov
           ctx$records$se_kind <- "sandwich"
         }
       }
@@ -440,7 +501,14 @@ lumos_fit <- function(spec, data, chunk = 1000L, maxit = 500L, callbacks = list(
     }
   } else {
     if (length(psi)) stop("lumos: the psi layer needs solved embeddings", call. = FALSE)
-    iwvi <- K_now > 1L && n_class == 1L
+    # the route follows the objective: iwae is fitted by IWVI (K draws per unit), elbo by the learned-embedding optimizer
+    if (spec$objective == "iwae" && K_now <= 1L && n_class == 1L) {
+      stop("lumos: learned embeddings with objective = \"iwae\" need K > 1 draws per unit (for example K = 16)", call. = FALSE)
+    }
+    if (spec$objective == "elbo" && !is.null(spec$K) && spec$K > 1L) {
+      warning("lumos: K is not used with objective = \"elbo\" (use objective = \"iwae\" for K importance draws)", call. = FALSE)
+    }
+    iwvi <- spec$objective == "iwae" && K_now > 1L && n_class == 1L
     if (iwvi) {
       # IWVI 直接從初始參數出發（不跑無正則化的解的 Laplace，避免短測驗二元模式在 Laplace 發生 Heywood 崩潰汙染起點；實驗記錄 TE313/TE317）
       hp <- spec$iwvi
@@ -461,10 +529,10 @@ lumos_fit <- function(spec, data, chunk = 1000L, maxit = 500L, callbacks = list(
         nd_eng <- if (node_kind == "grid") nodes("mml") else mk_nd(hp$k_mle)
         eng <- make(obj = "mml", nd = nd_eng)
         k_ref <- if (node_kind == "grid") spec$points else as.integer(hp$k_mle)
-        os <- tryCatch(um_one_step(eng, list(hess = function(par) hess_mml(eng, par, k_eff = k_ref)), tr$par), error = \(e) {
-          if (!grepl("not positive definite", conditionMessage(e), fixed = TRUE)) stop(e)
-          NULL
-        })
+        # any failure of the Newton steps (Hessian not positive definite, a step that cannot be evaluated or does not
+        # decrease): fall back to the outer optimizer below
+        os <- tryCatch(um_one_step(eng, list(hess = function(par) hess_mml(eng, par, k_eff = k_ref)), tr$par,
+          lower = lo_th, upper = hi_th), error = \(e) NULL)
         if (!is.null(os) && os$left <= 0.1) {
           fit$par <- os$par
           fit$value <- os$value
@@ -534,7 +602,7 @@ lumos_fit <- function(spec, data, chunk = 1000L, maxit = 500L, callbacks = list(
       backend <- "r"
       eng <- um_engine(lj, data, n, spec$d, nodes(spec$objective), embed = "learned", chunk = chunk, prior = prior)
     }
-    fit <- um_optim(eng, start_par, emb, maxit = maxit, on_eval = on_eval("main"), lower = lo_th, upper = hi_th)
+    fit <- um_optim(eng, start_par, emb, maxit = maxit, on_eval = on_eval("main"), lower = lo_th, upper = hi_th, optimizer = optimizer)
     ctx$fit <- fit
     if (fit$convergence != 0L) warning("lumos: the optimiser did not converge (code ", fit$convergence, ")", call. = FALSE)
     if (se) {
@@ -546,8 +614,10 @@ lumos_fit <- function(spec, data, chunk = 1000L, maxit = 500L, callbacks = list(
       })
       if (!is.null(Hl)) {
         Hl <- keep_H(Hl, "linear response")
-        ev <- eigen(Hl, symmetric = TRUE, only.values = TRUE)$values
-        if (min(ev) <= 1e-10 * max(abs(ev))) {
+        ev <- if (all(is.finite(Hl))) eigen(Hl, symmetric = TRUE, only.values = TRUE)$values else NA_real_
+        if (anyNA(ev)) {
+          warning("lumos: the information matrix has non-finite entries; no standard errors", call. = FALSE)
+        } else if (min(ev) <= 1e-10 * max(abs(ev))) {
           warning("lumos: the information matrix is not positive definite; no standard errors", call. = FALSE)
         } else {
           ctx$vcov <- solve(Hl)
@@ -564,6 +634,14 @@ lumos_fit <- function(spec, data, chunk = 1000L, maxit = 500L, callbacks = list(
     }
   }
   ctx$engine <- eng
+  if (!is.null(eng) && is.function(eng$colour_info)) {
+    ci <- eng$colour_info()
+    if (!is.null(ci)) ctx$records$psi_colour <- ci
+  }
+  if (!is.null(eng) && is.function(eng$rows_why)) {
+    rw <- eng$rows_why()
+    if (length(rw)) ctx$records$psi_rows_why <- rw
+  }
   call_cb("on_fit_end")
   # 把估計值寫回模組，之後可以照平常的 nn_module 使用
   if (!is.null(m)) with_no_grad(for (nm in names(fit$par)) m$parameters[[nm]]$copy_(fit$par[[nm]]))
@@ -576,7 +654,7 @@ lumos_fit <- function(spec, data, chunk = 1000L, maxit = 500L, callbacks = list(
     ctx$records$fixed <- nm_el[-i_free]
     ctx$records$fixed_mask <- !free
   }
-  structure(list(module = m, spec = spec, par = fit$par, emb = fit$emb, value = fit$value, convergence = fit$convergence, backend = backend,
+  structure(list(module = m, spec = spec, par = fit$par, emb = fit$emb, value = fit$value, convergence = fit$convergence, counts = fit$counts, backend = backend,
     backend_why = why, engine = eng, records = ctx$records, vcov = ctx$vcov, hessian = H_out,
     se = if (!is.null(ctx$vcov)) stats::setNames(sqrt(diag(ctx$vcov)), nm_all[seq_len(nrow(ctx$vcov))]), units = unit_out,
     data = data, chunk = chunk, chunk_orig = chunk_orig), class = "lumos_fit")
@@ -586,6 +664,7 @@ lumos_fit <- function(spec, data, chunk = 1000L, maxit = 500L, callbacks = list(
 # 外層參數（未受限尺度）→ 自然尺度的函數與它的標示。點估計只要這個函數，不需要 vcov（coef()、summary() 在 se = FALSE 時也用它）
 # 模式可以帶 natural(par)：回傳具名的張量 list（外層參數在自然尺度的值，加上算出來的量）。沒有就照參數本身報告
 um_nat_core <- function(fit) {
+  need_tensors(fit$par)
   md <- fit$spec$module
   psi <- fit$spec$psi
   th <- setdiff(names(fit$par), psi)
@@ -662,13 +741,14 @@ um_natural_est <- function(object) {
 }
 
 # 外層參數在自然尺度的值與共變數，加上 ψ 層變數（照原樣）。var 是每個元素所屬的變數名稱，shape 是每個變數的形狀。給 um_cut() 用
+# 沒有共變數（lumos_fit(se = FALSE)）時只給值，vcov 是 NULL
 lumos_natural <- function(fit) {
-  if (is.null(fit$vcov)) stop("lumos: lumos_natural() needs lumos_fit(se = TRUE)", call. = FALSE)
   nc <- um_nat_core(fit)
   psi <- nc$psi
   k <- nc$k
-  J <- if (k > 0L && length(nc$est) > 0L) um_jacobian(nc$at_x, nc$x0) else matrix(0, length(nc$est), k)
-  np <- nrow(fit$vcov) - k
+  has_v <- !is.null(fit$vcov)
+  J <- if (has_v && k > 0L && length(nc$est) > 0L) um_jacobian(nc$at_x, nc$x0) else matrix(0, length(nc$est), k)
+  np <- if (has_v) nrow(fit$vcov) - k else sum(vapply(fit$par[psi], \(t) as.numeric(t$numel()), 0))
   # ψ 層變數接在後面，Jacobian 是單位矩陣
   Jall <- rbind(cbind(J, matrix(0, nrow(J), np)), cbind(matrix(0, np, k), diag(np)))
   est <- c(nc$est, if (np > 0L) lumos_pack(fit$par[psi]))
@@ -681,7 +761,7 @@ lumos_natural <- function(fit) {
     for (nm in intersect(names(tr$shapes), names(shapes))) shapes[[nm]] <- tr$shapes[[nm]]
   }
   ord <- if (is.character(tr$order)) tr$order else "row"
-  list(est = est, vcov = Jall %*% fit$vcov %*% t(Jall), var = c(nc$var, unlist(lapply(psi, \(nm) rep(nm, fit$par[[nm]]$numel())))), shape = shapes, order = ord)
+  list(est = est, vcov = if (has_v) Jall %*% fit$vcov %*% t(Jall), var = c(nc$var, unlist(lapply(psi, \(nm) rep(nm, fit$par[[nm]]$numel())))), shape = shapes, order = ord)
 }
 
 # 自然尺度的報告：估計值、標準誤（delta method，Jacobian 用自動微分）、區間。需要 lumos_fit(se = TRUE)

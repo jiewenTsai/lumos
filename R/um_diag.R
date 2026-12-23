@@ -119,6 +119,8 @@ lumos_profile <- function(fit, par, index = 1L, grid = NULL, n_points = 7L, span
   # 準備單點擬合用的 spec 副本（不改動原本 fit$par）
   make_spec_from <- function(cur_par) {
     sp <- fit$spec
+    # the nodes the fit ended with: every grid point on the same K (no node doubling per point)
+    if (!is.null(fit$records$nodes_auto$K)) sp$K <- as.integer(fit$records$nodes_auto$K)
     if (um_is_fun_model(sp$module)) {
       sp$module <- fit$spec$module
       sp$module$par <- lapply(cur_par, \(t) t$detach()$clone())
@@ -139,7 +141,18 @@ lumos_profile <- function(fit, par, index = 1L, grid = NULL, n_points = 7L, span
     }
     u_val
   }
+  n_fixed_base <- sum(vapply(base_fixed, \(v) sum(!is.na(v)), 1L))
+  only_one <- length(x_mle) - n_fixed_base - (if (is.null(base_fixed[[par]]) || is.na(base_fixed[[par]][index])) 1L else 0L) == 0L
   run_pt <- function(u_val, warm_par) {
+    if (only_one && !is.null(fit$engine)) {
+      # nothing else to optimize: the profile is the objective itself at this value
+      cur <- fit$par
+      v <- as.numeric(cur[[par]]$reshape(-1L))
+      v[index] <- u_val
+      cur[[par]] <- torch_tensor(v, dtype = dt64())$clone()$reshape(cur[[par]]$shape)
+      r <- fit$engine$eval(cur, grad = FALSE)
+      return(list(par = r$par %||% cur, value = r$f, conv = if (is.finite(r$f)) 0L else 1L, nat = to_nat(cur, u_val)))
+    }
     fx_pt <- base_fixed
     v_nm <- if (!is.null(fx_pt[[par]])) fx_pt[[par]] else rep(NA_real_, k_par)
     v_nm[index] <- u_val
@@ -150,28 +163,43 @@ lumos_profile <- function(fit, par, index = 1L, grid = NULL, n_points = 7L, span
     list(par = f_pt$par, value = f_pt$value, conv = f_pt$convergence, nat = to_nat(f_pt$par, u_val))
   }
 
-  # 從 MLE 向右、向左依序暖啟動展開
+  # 從 MLE 向右、向左依序暖啟動展開；若僅單一自由參數且無需內層最佳化，直接以 lumos_eval_batch 一次求完所有格點
   m_len <- length(u_grid)
   vals <- rep(NA_real_, m_len)
   convs <- rep(NA_integer_, m_len)
   nats <- rep(NA_real_, m_len)
-  right_i <- which(u_grid >= est_u)
-  warm <- fit$par
-  for (ii in right_i) {
-    rp <- run_pt(u_grid[ii], warm)
-    vals[ii] <- rp$value
-    convs[ii] <- rp$conv
-    nats[ii] <- rp$nat
-    warm <- rp$par
-  }
-  left_i <- rev(which(u_grid < est_u))
-  warm <- fit$par
-  for (ii in left_i) {
-    rp <- run_pt(u_grid[ii], warm)
-    vals[ii] <- rp$value
-    convs[ii] <- rp$conv
-    nats[ii] <- rp$nat
-    warm <- rp$par
+  if (only_one && !is.null(fit$engine) && m_len > 1L) {
+    par_mat <- matrix(rep(x_mle, each = m_len), nrow = m_len, ncol = length(x_mle))
+    par_mat[, pos_u] <- u_grid
+    bt <- lumos_eval_batch(fit$engine, par_mat, grad = FALSE, threads = threads, par = fit$par)
+    vals <- bt$f
+    convs <- ifelse(bt$ok, 0L, 1L)
+    for (ii in seq_len(m_len)) {
+      cur <- fit$par
+      v <- as.numeric(cur[[par]]$reshape(-1L))
+      v[index] <- u_grid[ii]
+      cur[[par]] <- torch_tensor(v, dtype = dt64())$clone()$reshape(cur[[par]]$shape)
+      nats[ii] <- to_nat(cur, u_grid[ii])
+    }
+  } else {
+    right_i <- which(u_grid >= est_u)
+    warm <- fit$par
+    for (ii in right_i) {
+      rp <- run_pt(u_grid[ii], warm)
+      vals[ii] <- rp$value
+      convs[ii] <- rp$conv
+      nats[ii] <- rp$nat
+      warm <- rp$par
+    }
+    left_i <- rev(which(u_grid < est_u))
+    warm <- fit$par
+    for (ii in left_i) {
+      rp <- run_pt(u_grid[ii], warm)
+      vals[ii] <- rp$value
+      convs[ii] <- rp$conv
+      nats[ii] <- rp$nat
+      warm <- rp$par
+    }
   }
 
   delta <- 2 * (vals - fit$value)
@@ -256,7 +284,7 @@ lumos_units <- function(lj, par, data, d, nodes, chunk = 2000L) {
         w <- nnf_softmax(lj(par, x, dat) + lw, dim = 2L)$unsqueeze(3L)
         m <- (w * x)$sum(dim = 2L)
         mean[a:(a + len - 1L), ] <- m
-        sd[a:(a + len - 1L), ] <- ((w * x$pow(2))$sum(dim = 2L) - m$pow(2))$clamp(min = 0)$sqrt()
+        sd[a:(a + len - 1L), ] <- (w * (x - m$unsqueeze(2L))$pow(2))$sum(dim = 2L)$sqrt()   # centred: no cancellation
       }
     })
   }

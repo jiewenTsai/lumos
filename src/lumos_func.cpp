@@ -30,18 +30,25 @@ std::vector<void*> core_tape_run(void* h, const std::vector<void*>& inputs);
 void core_tape_free(void* h);
 int core_tape_is_dyn(void* x);
 std::vector<double> core_tape_info(void* h);
+std::vector<double> core_tape_scope_info(void* h, int hoist_mask);
 std::vector<std::string> core_tape_ops(void* h);
 void* core_um_new(void* extra, const std::vector<std::vector<void*>>& one, const std::vector<std::vector<void*>>& all,
                   const std::vector<void*>& nodes, const std::vector<void*>& logw);
 void* core_um_new_data(void* extra, const std::vector<void*>& tapes, const std::vector<void*>& data, int64_t n_unit,
-                       int64_t chunk, void* z, void* logw, void* wm, void* shift, double shift_scale);
+                       int64_t chunk, void* z, void* logw, void* wm, void* shift, double shift_scale, int64_t n_class);
 void core_um_free(void* h);
 void* core_um_clone(void* h);
+void core_pool_shutdown();
+void* core_index_select(void* x, int64_t dim, void* idx);
+void* core_gather(void* x, int64_t dim, void* idx);
+void* core_betainc(void* a, void* b, void* x);
+void* core_gammainc(void* a, void* x, bool upper);
 std::vector<void*> core_um_learned(void* h, void* p, void* m, void* s, int with_grad, int threads);
 std::vector<void*> core_um_eval(void* h, int mode, void* p, void* psi, void* m, int threads);
 std::vector<std::vector<void*>> core_um_eval_batch(const std::vector<void*>& hs, int mode,
                                                    const std::vector<void*>& ps, const std::vector<void*>& psis,
                                                    const std::vector<void*>& ms, int threads);
+std::vector<std::string> core_um_rows_why(void* h, int ip);
 std::vector<std::string> core_um_take_msgs();
 
 // C++ exceptions become R errors after the C++ frames have unwound.
@@ -100,6 +107,29 @@ SEXP lumos_depth() {
   int n = 0;
   LUMOS_BEGIN n = core_depth(); LUMOS_END
   return Rf_ScalarInteger(n);
+}
+// index counted from 1, never read in R (lumos_special.cpp); dim counted from 0 here
+SEXP lumos_index_select(SEXP x, SEXP dim, SEXP idx) {
+  void* r = nullptr;
+  LUMOS_BEGIN std::vector<XPtrTorchTensor> k;
+  r = core_index_select(raw(x, k), (int64_t)Rf_asInteger(dim), raw(idx, k)); LUMOS_END
+  return XPtrTorchTensor(r);
+}
+SEXP lumos_gather(SEXP x, SEXP dim, SEXP idx) {
+  void* r = nullptr;
+  LUMOS_BEGIN std::vector<XPtrTorchTensor> k;
+  r = core_gather(raw(x, k), (int64_t)Rf_asInteger(dim), raw(idx, k)); LUMOS_END
+  return XPtrTorchTensor(r);
+}
+SEXP lumos_betainc(SEXP a, SEXP b, SEXP x) {
+  void* r = nullptr;
+  LUMOS_BEGIN std::vector<XPtrTorchTensor> k; r = core_betainc(raw(a, k), raw(b, k), raw(x, k)); LUMOS_END
+  return XPtrTorchTensor(r);
+}
+SEXP lumos_gammainc(SEXP a, SEXP x, SEXP upper) {
+  void* r = nullptr;
+  LUMOS_BEGIN std::vector<XPtrTorchTensor> k; r = core_gammainc(raw(a, k), raw(x, k), Rf_asLogical(upper) == 1); LUMOS_END
+  return XPtrTorchTensor(r);
 }
 SEXP lumos_wrap(SEXP x, SEXP level) {
   void* r = nullptr;
@@ -174,6 +204,22 @@ static void tape_finalizer(SEXP x) {
     R_ClearExternalPtr(x);
   }
 }
+// handle of a unit marginal: NULL after saveRDS / readRDS (an error instead of a crash)
+static void* um_ptr(SEXP x) {
+  if (TYPEOF(x) != EXTPTRSXP || !R_ExternalPtrAddr(x))
+    Rf_error("lumos: the unit marginal is not live (saved with saveRDS()? use lumos_save() and lumos_load())");
+  return R_ExternalPtrAddr(x);
+}
+// 0 for an external pointer that was written to a file and read back (or anything that is not one)
+SEXP lumos_ptr_live(SEXP x) {
+  return Rf_ScalarLogical(TYPEOF(x) == EXTPTRSXP && R_ExternalPtrAddr(x) != nullptr);
+}
+// the address as text: the same R object gives the same key while it is alive
+SEXP lumos_ptr_key(SEXP x) {
+  char buf[40];
+  std::snprintf(buf, sizeof(buf), "%p", TYPEOF(x) == EXTPTRSXP ? R_ExternalPtrAddr(x) : nullptr);
+  return Rf_mkString(buf);
+}
 static void* tape_ptr(SEXP x) {
   if (TYPEOF(x) != EXTPTRSXP || !R_ExternalPtrAddr(x)) Rf_error("lumos: not a live tape");
   return R_ExternalPtrAddr(x);
@@ -245,6 +291,16 @@ SEXP lumos_tape_info(SEXP tape) {
   return out;
 }
 
+SEXP lumos_tape_scope_info(SEXP tape, SEXP hoist_mask) {
+  void* h = tape_ptr(tape);
+  std::vector<double> v;
+  LUMOS_BEGIN v = core_tape_scope_info(h, Rf_asInteger(hoist_mask)); LUMOS_END
+  SEXP num = PROTECT(Rf_allocVector(REALSXP, v.size()));
+  for (size_t j = 0; j < v.size(); ++j) REAL(num)[j] = v[j];
+  UNPROTECT(1);
+  return num;
+}
+
 SEXP lumos_torch_build() {
 #ifdef LUMOS_TORCH_BUILD
   return Rf_mkString(LUMOS_TORCH_BUILD);
@@ -254,6 +310,7 @@ SEXP lumos_torch_build() {
 }
 
 SEXP lumos_sobol_(SEXP, SEXP, SEXP, SEXP);       // lumos_sobol.cpp (plain C++, both builds)
+SEXP lumos_halton_(SEXP, SEXP);
 
 static void um_fin(SEXP x) {
   if (void* h = R_ExternalPtrAddr(x)) core_um_free(h);
@@ -286,7 +343,7 @@ SEXP lumos_um_new(SEXP extra, SEXP one, SEXP all, SEXP nodes, SEXP logw) {
   return out;
 }
 // one tape for all chunks, data as inputs (core_um_new_data). The tapes are protected by the result; the data tensors are held by the chunks.
-SEXP lumos_um_new_data(SEXP extra, SEXP tape, SEXP data, SEXP n_unit, SEXP chunk, SEXP z, SEXP logw, SEXP wm, SEXP shift, SEXP shift_scale) {
+SEXP lumos_um_new_data(SEXP extra, SEXP tape, SEXP data, SEXP n_unit, SEXP chunk, SEXP z, SEXP logw, SEXP wm, SEXP shift, SEXP shift_scale, SEXP n_class) {
   void* h = nullptr;
   LUMOS_BEGIN
   std::vector<XPtrTorchTensor> k;
@@ -302,7 +359,8 @@ SEXP lumos_um_new_data(SEXP extra, SEXP tape, SEXP data, SEXP n_unit, SEXP chunk
   }
   if (tp.empty()) throw std::runtime_error("unit marginal: no tape");
   h = core_um_new_data(Rf_isNull(extra) ? nullptr : R_ExternalPtrAddr(extra), tp, d,
-                       (int64_t)Rf_asReal(n_unit), (int64_t)Rf_asReal(chunk), zr, wr, mr, sr, Rf_asReal(shift_scale));
+                       (int64_t)Rf_asReal(n_unit), (int64_t)Rf_asReal(chunk), zr, wr, mr, sr, Rf_asReal(shift_scale),
+                       (int64_t)Rf_asReal(n_class));
   LUMOS_END
   SEXP prot = PROTECT(Rf_list2(extra, tape));
   SEXP out = PROTECT(R_MakeExternalPtr(h, R_NilValue, prot));
@@ -325,11 +383,12 @@ SEXP lumos_um_clone(SEXP h) {
   return out;
 }
 SEXP lumos_um_learned(SEXP h, SEXP p, SEXP m, SEXP s, SEXP with_grad, SEXP threads) {
+  void* hp = um_ptr(h);
   std::vector<void*> res;
   LUMOS_BEGIN
   std::vector<XPtrTorchTensor> k;
   void *pr = raw(p, k), *mr = raw(m, k), *sr = raw(s, k);
-  res = core_um_learned(R_ExternalPtrAddr(h), pr, mr, sr, Rf_asInteger(with_grad), Rf_asInteger(threads));
+  res = core_um_learned(hp, pr, mr, sr, Rf_asInteger(with_grad), Rf_asInteger(threads));
   LUMOS_END
   SEXP out = PROTECT(Rf_allocVector(VECSXP, res.size()));
   for (size_t j = 0; j < res.size(); ++j) SET_VECTOR_ELT(out, j, XPtrTorchTensor(res[j]));
@@ -337,11 +396,12 @@ SEXP lumos_um_learned(SEXP h, SEXP p, SEXP m, SEXP s, SEXP with_grad, SEXP threa
   return out;
 }
 SEXP lumos_um_eval(SEXP h, SEXP mode, SEXP p, SEXP psi, SEXP m, SEXP threads) {
+  void* hp = um_ptr(h);
   std::vector<void*> res;
   LUMOS_BEGIN
   std::vector<XPtrTorchTensor> k;
   void *pr = raw(p, k), *ur = raw(psi, k), *mr = Rf_isNull(m) ? nullptr : raw(m, k);
-  res = core_um_eval(R_ExternalPtrAddr(h), Rf_asInteger(mode), pr, ur, mr, Rf_asInteger(threads));
+  res = core_um_eval(hp, Rf_asInteger(mode), pr, ur, mr, Rf_asInteger(threads));
   LUMOS_END
   for (const auto& msg : core_um_take_msgs()) REprintf("%s", msg.c_str());
   SEXP out = PROTECT(Rf_allocVector(VECSXP, res.size()));
@@ -358,6 +418,7 @@ SEXP lumos_um_eval_batch(SEXP handles, SEXP mode, SEXP p_list, SEXP psi_list, SE
   if (has_m && Rf_xlength(m_list) != C) {
     Rf_error("lumos: lumos_um_eval_batch requires m_list of length %lld", (long long)C);
   }
+  for (R_xlen_t c = 0; c < C; ++c) um_ptr(VECTOR_ELT(handles, c));
   std::vector<std::vector<void*>> res;
   LUMOS_BEGIN
   std::vector<XPtrTorchTensor> k;
@@ -396,13 +457,28 @@ SEXP lumos_um_eval_batch(SEXP handles, SEXP mode, SEXP p_list, SEXP psi_list, SE
   return out;
 }
 
+SEXP lumos_um_rows_why(SEXP h, SEXP ip) {
+  void* hp = um_ptr(h);
+  std::vector<std::string> res;
+  LUMOS_BEGIN
+  res = core_um_rows_why(hp, Rf_asInteger(ip));
+  LUMOS_END
+  SEXP out = PROTECT(Rf_allocVector(STRSXP, res.size()));
+  for (size_t j = 0; j < res.size(); ++j) SET_STRING_ELT(out, j, Rf_mkChar(res[j].c_str()));
+  UNPROTECT(1);
+  return out;
+}
+
 static const R_CallMethodDef call_methods[] = {
+    {"lumos_ptr_live", (DL_FUNC)&lumos_ptr_live, 1},
+    {"lumos_ptr_key", (DL_FUNC)&lumos_ptr_key, 1},
     {"lumos_um_new", (DL_FUNC)&lumos_um_new, 5},
     {"lumos_um_eval", (DL_FUNC)&lumos_um_eval, 6},
     {"lumos_um_eval_batch", (DL_FUNC)&lumos_um_eval_batch, 6},
-    {"lumos_um_new_data", (DL_FUNC)&lumos_um_new_data, 10},
+    {"lumos_um_new_data", (DL_FUNC)&lumos_um_new_data, 11},
     {"lumos_um_clone", (DL_FUNC)&lumos_um_clone, 1},
     {"lumos_um_learned", (DL_FUNC)&lumos_um_learned, 6},
+    {"lumos_um_rows_why", (DL_FUNC)&lumos_um_rows_why, 2},
     {"lumos_fwad_enter", (DL_FUNC)&lumos_fwad_enter, 0},
     {"lumos_fwad_exit", (DL_FUNC)&lumos_fwad_exit, 1},
     {"lumos_fwd_grad_enabled", (DL_FUNC)&lumos_fwd_grad_enabled, 0},
@@ -422,12 +498,21 @@ static const R_CallMethodDef call_methods[] = {
     {"lumos_tape_end", (DL_FUNC)&lumos_tape_end, 2},
     {"lumos_tape_run", (DL_FUNC)&lumos_tape_run, 2},
     {"lumos_tape_info", (DL_FUNC)&lumos_tape_info, 1},
+    {"lumos_tape_scope_info", (DL_FUNC)&lumos_tape_scope_info, 2},
     {"lumos_tape_is_dyn", (DL_FUNC)&lumos_tape_is_dyn, 1},
     {"lumos_sobol_", (DL_FUNC)&lumos_sobol_, 4},
+    {"lumos_halton_", (DL_FUNC)&lumos_halton_, 2},
+    {"lumos_index_select", (DL_FUNC)&lumos_index_select, 3},
+    {"lumos_gather", (DL_FUNC)&lumos_gather, 3},
+    {"lumos_betainc", (DL_FUNC)&lumos_betainc, 3},
+    {"lumos_gammainc", (DL_FUNC)&lumos_gammainc, 3},
     {NULL, NULL, 0}};
 
 void R_init_lumos(DllInfo* dll) {
   R_registerRoutines(dll, NULL, call_methods, NULL, NULL);
   R_useDynamicSymbols(dll, FALSE);
 }
+
+// join the worker threads before the library is unloaded, so that none runs code that is gone
+void R_unload_lumos(DllInfo*) { core_pool_shutdown(); }
 }

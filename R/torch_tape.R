@@ -23,25 +23,40 @@
 #' @export
 lumos_tape <- function(f, inputs, check = TRUE, tol = 1e-10) {
   stopifnot(is.list(inputs), all(vapply(inputs, inherits, logical(1), "torch_tensor")))
-  tp <- .Call(C_lumos_tape_begin, inputs)
-  y <- tryCatch(do.call(f, inputs), error = function(e) {
-    .Call(C_lumos_tape_end, tp, NULL)
-    stop(e)
-  })
-  single <- inherits(y, "torch_tensor")
-  if (!single && !(is.list(y) && length(y) > 0L && all(vapply(y, inherits, logical(1), "torch_tensor")))) {
-    .Call(C_lumos_tape_end, tp, NULL)
-    stop("lumos_tape: f must return a tensor or a non-empty list of tensors", call. = FALSE)
+  single <- FALSE
+  nms <- NULL
+  record <- function() {
+    tp <- .Call(C_lumos_tape_begin, inputs)
+    # the recorder must come off on every way out of f: an error, an interrupt, or a jump to an outer handler
+    # (tryCatch(error =) alone left it installed, and every later lumos_tape() in the session failed)
+    ended <- FALSE
+    on.exit(if (!ended) .Call(C_lumos_tape_end, tp, NULL), add = TRUE)
+    y <- do.call(f, inputs)
+    single <<- inherits(y, "torch_tensor")
+    if (!single && !(is.list(y) && length(y) > 0L && all(vapply(y, inherits, logical(1), "torch_tensor")))) {
+      stop("lumos_tape: f must return a tensor or a non-empty list of tensors", call. = FALSE)
+    }
+    ended <- TRUE
+    why <- .Call(C_lumos_tape_end, tp, if (single) list(y) else unname(y))
+    if (nzchar(why)) stop("lumos_tape: cannot replay: ", why, call. = FALSE)
+    if (!single) nms <<- names(y)
+    tp
   }
-  why <- .Call(C_lumos_tape_end, tp, if (single) list(y) else unname(y))
-  if (nzchar(why)) stop("lumos_tape: cannot replay: ", why, call. = FALSE)
+  tp <- record()
   info <- .Call(C_lumos_tape_info, tp)
-  nms <- if (single) NULL else names(y)
+  # after lumos_save() / lumos_load() the pointer is NULL: record again (f and inputs came back with the closure)
+  live <- function() {
+    if (!ptr_live(tp)) {
+      need_tensors(inputs)
+      tp <<- torch::with_enable_grad(record())
+    }
+    tp
+  }
   g <- if (single) {
-    function(...) .Call(C_lumos_tape_run, tp, list(...))[[1]]
+    function(...) .Call(C_lumos_tape_run, live(), list(...))[[1]]
   } else {
     function(...) {
-      r <- .Call(C_lumos_tape_run, tp, list(...))
+      r <- .Call(C_lumos_tape_run, live(), list(...))
       names(r) <- nms
       r
     }
@@ -82,4 +97,13 @@ print.lumos_tape <- function(x, ...) {
   cat(sprintf("<lumos_tape: %d operators replayed (%d recorded, %d folded, %d dropped), %d constants>\n",
     attr(x, "n_ops"), attr(x, "n_recorded"), attr(x, "n_folded"), attr(x, "n_dead"), attr(x, "n_consts")))
   invisible(x)
+}
+
+# Report how many operators in a recorded tape are hoisted into the outer-invariant prefix for `hoist_mask`
+# (bitmask of 0-based input indices; default 3L = inputs 0 and 1, i.e. p and psi in unit-marginal tapes).
+lumos_tape_scope_info <- function(tape, hoist_mask = 3L) {
+  if (!inherits(tape, "lumos_tape")) stop("lumos_tape_scope_info: `tape` must come from lumos_tape()", call. = FALSE)
+  tp <- environment(tape)$live()
+  v <- as.integer(.Call(C_lumos_tape_scope_info, tp, as.integer(hoist_mask)))
+  stats::setNames(v, c("n_pre", "n_suf", "n_bridge"))
 }

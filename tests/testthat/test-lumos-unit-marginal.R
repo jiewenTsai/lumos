@@ -223,6 +223,7 @@ test_that("modes laplace_psi and laplace_psi_f match manual R Newton single and 
       H <- 0.5 * (r[[3L]] + r[[3L]]$t())
       ch <- torch::linalg_cholesky_ex(H)
       step <- -torch::torch_cholesky_solve(r[[2L]]$unsqueeze(2L), ch$L)$squeeze(2L)
+      if (max(abs(num(step))) < 1e-8) break   # as the C++ solve (0.8.5): no evaluation for a negligible step
       al <- 1
       repeat {
         rc <- fn("fgh", p, s + al * step)
@@ -274,7 +275,8 @@ test_that("lumos_unit_marginal_clone shares the recording and keeps its own mode
   f1 <- lumos_unit_marginal_data(lj, list(y), z, lw, f64(c(0, 0)), chunk = 10L, threads = 2L)
   f2 <- lumos_unit_marginal_clone(f1)
   f3 <- lumos_unit_marginal_clone(f2, threads = 1L)
-  expect_false(identical(attr(f1, "um_handle"), attr(f2, "um_handle")))
+  key <- \(f) .Call(lumos:::C_lumos_ptr_key, attr(f, "um_live")())
+  expect_false(identical(key(f1), key(f2)))
   expect_identical(attr(f2, "um_threads"), 2L)
   expect_identical(attr(f3, "um_threads"), 1L)
   pa <- f64(c(0.2, -0.1))

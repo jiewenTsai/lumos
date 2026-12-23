@@ -14,11 +14,10 @@
 #   這是 lumos 的 fixed_hess 的做法。lumos 的 rows_hess 另外利用「一列資料只讀少數幾個 ψ」，那要切計算圖，這裡沒有
 um_psi <- function(eng, psi, hess = c("exact", "fixed")) {
   hess <- match.arg(hess)
-  if (hess == "fixed" && eng$nodes$M != 1L) stop("lumos: hess = \"fixed\" needs one node set (M = 1)", call. = FALSE)
   flat <- function(g) torch_cat(lapply(g, \(t) t$reshape(-1L)))
   rows <- function(g, x, graph) torch_stack(lapply(seq_len(g$shape[1L]), \(i) flat(um_grad(g[i], x, graph = graph))))
   # 固定節點的 H（一塊）。x：節點 [n, S, d]。graph = TRUE 時結果留在圖裡
-  # 用一個全零的 δ 加在 ψ 上：對 δ 微分只會穿過 lj，不會穿過後驗權重與節點
+  # 支援單組節點（M = 1，MML）、多組單點（M > 1, K = 1，ELBO：各節點無跨節點 logsumexp 共變異）與多組多點（IWAE）
   fixed_h <- function(p, cx, x, graph) {
     ps <- p[psi]
     q <- sum(vapply(ps, \(t) t$numel(), 0))
@@ -30,14 +29,38 @@ um_psi <- function(eng, psi, hess = c("exact", "fixed")) {
       pd[[nm]] <- ps[[nm]] + dl$narrow(1L, at + 1L, k)$reshape(ps[[nm]]$shape)
       at <- at + k
     }
-    pk <- nnf_softmax(cx$ell(p, x) + cx$lw, dim = 2L)
-    if (!graph) pk <- pk$detach()
+    nd <- eng$nodes
+    M_sets <- as.integer(nd$M %||% 1L)
+    K_set <- as.integer(nd$K %||% 1L)
     ell <- cx$ell(pd, x)
+    n_c <- ell$shape[1L]
+    if (M_sets > 1L && K_set == 1L) {
+      # ELBO (K = 1, M > 1)：目標是對 M 個節點的線性加權平均，跨節點共變異項恆為 0
+      pk <- nd$wm$unsqueeze(1L)$expand(c(n_c, M_sets))
+      gs <- um_grad((ell * pk)$sum(), list(dl), graph = TRUE)[[1L]]
+      return(-rows(gs, list(dl), graph))
+    }
     w <- torch_ones_like(ell)$requires_grad_(TRUE)
     g <- um_grad((ell * w)$sum(), list(dl), graph = TRUE)[[1L]]
     G <- torch_stack(lapply(seq_len(q), \(i) um_grad(g[i], list(w), graph = graph)[[1L]]), dim = 3L)
-    gb <- (pk$unsqueeze(3L) * G)$sum(dim = 2L)
-    cov <- torch_einsum("ns,nsa,nsb->ab", list(pk, G, G)) - torch_matmul(gb$t(), gb)
+    if (M_sets == 1L) {
+      pk <- nnf_softmax(cx$ell(p, x) + cx$lw, dim = 2L)
+      if (!graph) pk <- pk$detach()
+      gb <- (pk$unsqueeze(3L) * G)$sum(dim = 2L)
+      cov <- torch_einsum("ns,nsa,nsb->ab", list(pk, G, G)) - torch_matmul(gb$t(), gb)
+      gs <- um_grad((ell * pk)$sum(), list(dl), graph = TRUE)[[1L]]
+      return(-(rows(gs, list(dl), graph) + cov))
+    }
+    # 多組 IWAE (M > 1, K > 1)：各組內做 softmax，再以 wm 加權
+    S3 <- (cx$ell(p, x) + cx$lw)$view(c(n_c, M_sets, K_set))
+    pi3 <- nnf_softmax(S3, dim = 3L)
+    if (!graph) pi3 <- pi3$detach()
+    wm_v <- nd$wm$view(c(1L, M_sets, 1L))
+    pk <- (pi3 * wm_v)$reshape(c(n_c, M_sets * K_set))
+    G4 <- G$view(c(n_c, M_sets, K_set, q))
+    gb3 <- (pi3$unsqueeze(4L) * G4)$sum(dim = 3L)
+    cov <- torch_einsum("nmk,nmka,nmkb->ab", list(pi3 * wm_v, G4, G4)) -
+      torch_einsum("nma,nmb->ab", list(gb3 * wm_v, gb3))
     gs <- um_grad((ell * pk)$sum(), list(dl), graph = TRUE)[[1L]]
     -(rows(gs, list(dl), graph) + cov)
   }
@@ -74,7 +97,7 @@ um_psi <- function(eng, psi, hess = c("exact", "fixed")) {
       repeat {
         cand <- put(par, x + al * step)
         rc <- tryCatch(gh(cand), error = \(e) NULL)
-        if (!is.null(rc) && is.finite(as.numeric(rc$f$item())) && as.numeric(rc$f$item()) <= as.numeric(r$f$item()) + 1e-10) break
+        if (!is.null(rc) && is.finite(as.numeric(rc$f$item())) && as.numeric(rc$f$item()) <= as.numeric(r$f$item()) + 1e-10 * max(1, abs(as.numeric(r$f$item())))) break
         al <- al * 0.5
         if (al < 1e-6) stop("lumos: the inner solve for psi could not decrease the objective", call. = FALSE)
       }
@@ -112,8 +135,13 @@ um_psi <- function(eng, psi, hess = c("exact", "fixed")) {
     a <- eng$pass(par, function(y, p, cx) {
       ps <- unname(p[psi])
       Hc <- if (hess == "exact" || is.null(cx)) rows(flat(um_grad(y, ps, graph = TRUE)), ps, TRUE) else fixed_h(p, cx, cx$x(), TRUE)
-      tot <- y + 0.5 * (W * Hc)$sum()
-      list(th = flat(um_grad(tot, unname(p[th]))), ps = flat(um_grad(0.5 * (W * Hc)$sum(), ps)))
+      ht <- (W * Hc)$sum() * 0.5
+      # one backward pass over the Hessian graph for both blocks (the psi block of y is subtracted: its gradient is 0
+      # at the inner optimum only up to the solve tolerance)
+      gy <- um_grad(y, ps)
+      a2 <- um_grad(y + ht, c(unname(p[th]), ps))
+      nt <- length(th)
+      list(th = flat(a2[seq_len(nt)]), ps = flat(Map(`-`, a2[nt + seq_along(ps)], gy)))
     })
     v <- torch_matmul(W, a$ps)
     b <- eng$pass(par, function(y, p, cx) {
@@ -123,7 +151,7 @@ um_psi <- function(eng, psi, hess = c("exact", "fixed")) {
     out$g <- as.numeric(a$th - b$th)
     out
   }
-  list(eval = eval, inner = inner, gh = gh, psi = psi, hess = hess)
+  list(eval = eval, inner = inner, gh = gh, psi = psi, hess = hess, colour_info = eng$colour_info)
 }
 
 
@@ -136,35 +164,66 @@ um_psi <- function(eng, psi, hess = c("exact", "fixed")) {
 # 回傳的 vcov 是 (θ, ψ) 的聯合共變數，順序是 lumos_pack(par[c(th, psi)])
 # side："forward"（預設，使用者 2026-12-19 決定）是前向差分，P + 1 次求值，誤差是步長的一次方。"central" 是中央差分，2P + 1 次求值。實驗記錄 TE284：兩者的標準誤相差約 1e-4，前向的時間是一半
 # free：只對自由的外層元素差分（剖面概似用）。keep：給一個 environment 時把外層 Hessian 存在 keep$H，不是正定也存（弱識別診斷用）
-um_psi_se <- function(lay, par, th, psi, h = 1e-4, side = c("forward", "central"), free = NULL, keep = NULL) {
+um_psi_se <- function(lay, par, th, psi, h = 1e-4, side = c("forward", "central"), free = NULL, keep = NULL, threads = NULL) {
   side <- match.arg(side)
   # 引擎內部外層參數的順序是 setdiff(names(par), psi)。th 的順序不同時差分出來的矩陣列與行對不上（對抗審查 M5）
   if (!identical(th, setdiff(names(par), psi))) stop("lumos: th must be setdiff(names(par), psi), in that order", call. = FALSE)
   x <- lumos_pack(par[th])
   r0 <- lay$eval(par)
   par <- r0$par
-  at <- function(xx) {
-    cur <- par
-    cur[th] <- lumos_unpack(xx, par[th])
-    r <- lay$eval(cur)
-    list(g = r$g, s = lumos_pack(r$par[psi]))
-  }
   base <- if (side == "forward") list(g = r0$g, s = lumos_pack(par[psi]))
   if (is.null(free)) free <- rep(TRUE, length(x))
   P <- length(x)
+  q_psi <- length(lumos_pack(par[psi]))
   Hh <- matrix(0, P, P)
-  J <- matrix(0, length(lumos_pack(par[psi])), P)
-  for (i in which(free)) {
-    hi <- h * (1 + abs(x[i]))
-    up <- at(replace(x, i, x[i] + hi))
+  J <- matrix(0, q_psi, P)
+  idx_f <- which(free)
+  thr <- as.integer(threads %||% 1L)
+  use_batch <- length(idx_f) >= 2L && thr > 1L && is.function(lay$um_fn) && is.function(lay$clone)
+  if (use_batch) {
+    hi_v <- h * (1 + abs(x[idx_f]))
     if (side == "forward") {
-      Hh[, i] <- (up$g - base$g) / hi
-      J[, i] <- (up$s - base$s) / hi
-      next
+      par_mat <- matrix(rep(x, each = length(idx_f)), nrow = length(idx_f), ncol = P)
+      par_mat[cbind(seq_along(idx_f), idx_f)] <- x[idx_f] + hi_v
+      bt <- lumos_eval_batch(lay, par_mat, grad = TRUE, threads = thr, par = par)
+      if (!all(bt$ok)) stop("lumos: um_psi_se batch evaluation failed at a perturbed parameter point", call. = FALSE)
+      for (k in seq_along(idx_f)) {
+        i <- idx_f[k]
+        Hh[, i] <- (bt$g[k, ] - base$g) / hi_v[k]
+        J[, i] <- (bt$psi[k, ] - base$s) / hi_v[k]
+      }
+    } else {
+      m <- length(idx_f)
+      par_mat <- matrix(rep(x, each = 2L * m), nrow = 2L * m, ncol = P)
+      par_mat[cbind(seq_len(m), idx_f)] <- x[idx_f] + hi_v
+      par_mat[cbind(m + seq_len(m), idx_f)] <- x[idx_f] - hi_v
+      bt <- lumos_eval_batch(lay, par_mat, grad = TRUE, threads = thr, par = par)
+      if (!all(bt$ok)) stop("lumos: um_psi_se batch evaluation failed at a perturbed parameter point", call. = FALSE)
+      for (k in seq_along(idx_f)) {
+        i <- idx_f[k]
+        Hh[, i] <- (bt$g[k, ] - bt$g[m + k, ]) / (2 * hi_v[k])
+        J[, i] <- (bt$psi[k, ] - bt$psi[m + k, ]) / (2 * hi_v[k])
+      }
     }
-    dn <- at(replace(x, i, x[i] - hi))
-    Hh[, i] <- (up$g - dn$g) / (2 * hi)
-    J[, i] <- (up$s - dn$s) / (2 * hi)
+  } else {
+    at <- function(xx) {
+      cur <- par
+      cur[th] <- lumos_unpack(xx, par[th])
+      r <- lay$eval(cur)
+      list(g = r$g, s = lumos_pack(r$par[psi]))
+    }
+    for (i in idx_f) {
+      hi <- h * (1 + abs(x[i]))
+      up <- at(replace(x, i, x[i] + hi))
+      if (side == "forward") {
+        Hh[, i] <- (up$g - base$g) / hi
+        J[, i] <- (up$s - base$s) / hi
+        next
+      }
+      dn <- at(replace(x, i, x[i] - hi))
+      Hh[, i] <- (up$g - dn$g) / (2 * hi)
+      J[, i] <- (up$s - dn$s) / (2 * hi)
+    }
   }
   Hh <- Hh[free, free, drop = FALSE]
   J <- J[, free, drop = FALSE]

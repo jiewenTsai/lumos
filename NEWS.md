@@ -1,3 +1,226 @@
+# lumos 0.8.9
+
+- Installation: when the installed torch has no `build-version` file (seen on macOS), `configure` no longer falls back to
+  the build without the function transforms; it reads the libtorch version from `torch/version.h`, and so does the check
+  at run time.
+- Installation with Apple clang 21: `configure` adds `-Wno-invalid-specialization` when a libtorch header does not
+  compile without it, and the two C++ files without libtorch no longer let R's `length()` macro reach the standard
+  headers.
+- lumos' own C++ is compiled with `-ffp-contract=off` when the compiler takes it, so the Halton points are the same bit
+  for bit on arm64 (no fused multiply-add). libtorch is not affected.
+- `lumos_local_threads()` does not register a restore when the thread count could not be set (libtorch on macOS lets it
+  be set only once). Three tests no longer fail on macOS for reasons of platform: the comparison with stored results uses
+  a tolerance of 1e-10 off Linux x86-64, the thread test is skipped, the R-hat bound of the 8-schools check is 1.05.
+- Installation: the environment variable `LUMOS_CXXFLAGS` adds compiler flags, for a compiler that needs some to compile
+  the libtorch headers. `LUMOS_TORCH_HOME` points `configure` to another torch installation.
+
+# lumos 0.8.8
+
+- In R torch a number on the left of a 0-dim double tensor gives a float32 result (`0.5 * x$sum()`), and a number on the left of
+  any double tensor is rounded to float32 first (`0.1 * x`). The engine, the importance-weighted optimizer and the samplers
+  now write the tensor first. Fits do not change beyond rounding.
+- Draws change slightly for the same seed, because the step constants of the samplers are no longer rounded to float32
+  and a chain amplifies that: in a 2PL check with 70 iterations the largest change of a draw was 7e-4 (MALA, one chain;
+  the draws have SD 0.76) and 2e-6 (ChEES-HMC). Means agreed to 5 decimals. Estimates and scores did not change.
+- A `prior` or `log_prior()` that returns a float32 tensor is converted to double, with a warning that says how to write
+  it. Before, it made the reported objective float32 (gradients were still double).
+- Tensors made from R matrices with one row or one column are copied in the remaining places (`torch_tensor()` borrows
+  the memory of such a matrix, and the values change when R frees it): sampling with one chain or one parameter.
+- Two guards for the code of the package (`R/aaa_tensor.R`): every tensor made from R data goes through one function that
+  copies it and makes doubles float64, and `+ - * / ^` give an R number or vector the dtype of the tensor it meets. Code
+  outside the package is not changed. A test fails when a function calls `torch::torch_tensor()` directly. Both can go
+  when R torch fixes the two traps (mlverse/torch pull requests 1471 and 1496).
+- New `lumos_tensor()`: the same copying, float64-by-default way to make a tensor, for code outside the package. Use it
+  instead of `torch::torch_tensor()` for anything passed to lumos: a tensor made by `torch_tensor()` from a matrix or
+  array with a single column or row (n x 1, 1 x n, n x 1 x 1) shares the memory of the R object, and lumos cannot tell.
+
+# lumos 0.8.7
+
+- `lumos_save()` / `lumos_load()`: write a fit to a file and read it back in another session. Tensors, dtypes and devices
+  are written beside the object (through the `refhook` of `serialize()`); tapes and C++ handles are recorded again at
+  their first use, so summaries, evaluations, profiles and sampling work on the loaded fit. After `saveRDS()` /
+  `readRDS()`, which cannot write torch tensors, `summary()` and evaluations now say to use these functions.
+- The checks of the sparse psi Hessians take Hessian-vector products with 3 fixed pseudo-random vectors instead of the
+  dense Hessian (one pass per element of psi). In the d = 0 engine the first evaluation needed 3 dense Hessians and 2
+  dense third-order passes, and needs 1 dense Hessian now (at a moved point, where no element is 0 by chance; if the
+  check at the current point fails, its non-zeros are added to the pattern). The first gradient is checked the same way,
+  with W = R R'. Crossed random effects, 1000 persons x 30 items: first evaluation 4.5 s to 1.2 s, whole fit 7.9 s to
+  4.4 s, same objective.
+- Unit marginal: the first psi Hessian of a chunk is computed once, not twice; which operators of a tape are cut for the
+  row-by-row Hessian is worked out once per tape; the last backward pass of a dense Hessian frees the graph.
+
+# lumos 0.8.6
+
+The rest of the external review (each reproduced first, a regression test for each in test-review-1222b.R):
+
+- Gradients at the edges of the special functions: `t_betainc()` in x at 0 and 1 (and outside [0, 1]) and
+  `t_gammainc()` / `t_gammaincc()` in x at 0 and Inf gave Inf or NaN, and NaN through a chain rule with a zero factor.
+  The gradient is now 0 where the density is infinite or the value is constant, and finite edge values are kept (a = 1
+  at x = 0). d/da and d/db of `t_betainc()` come from one pass of the continued fraction instead of two.
+- `dzipois()` at zi = 0 or 1, `stukel()` far out in the branch not taken, `cloglog()` at p = 1: NaN gradients
+  (0 times Inf) are gone. `td_norm_cens()` can be recorded with x and status as tape inputs (it read them back to R).
+- ChEES-HMC: one diverging chain (a huge proposal, rejected) moved log T by a gradient 1e5 to 1e26 times too large, and a
+  non-finite one skipped the adaptation of every chain. Chains with a non-finite proposal or accept probability 0 now
+  get weight 0, and proposals are centred on their accept-weighted mean (as TFP's `chees_criterion`).
+- `lumos_optimize()` dispatches on the embedding: a learned C++ engine goes to the learned optimizer (it failed on
+  `emb =`), and an R psi-layer engine (`um_psi()`) to the solved one (it failed with "argument is of length zero").
+- `lumos_fit(embedding = "learned")`: the route follows the objective. `iwae` is fitted by IWVI and needs K > 1 (it ended
+  in a confusing bound error); `elbo` with K > 1 warns that K is not used (it took the IWVI route before).
+- The one-step refinement after IWVI stays inside the bounds and halves its step until the objective decreases; any
+  failure falls back to the optimizer (only a Hessian that is not positive definite did before).
+- A unit-marginal handle from a saved and reloaded fit gives an error instead of a crash.
+- Inner solves: NaN in a unit's gradient or Hessian stops at once (it ran 80 x 30 useless trials first); the psi line
+  searches accept with a relative tolerance 1e-10 (1 + |f|), not an absolute 1e-10.
+- Smaller: `um_engine_d0()` infers n_unit before checking the data; `lumos_nodes(scale = )` errors where the scale is not
+  used; `um_sandwich()` works with one unit and takes one-sided steps at the bounds; the posterior SD of units is
+  centred (no cancellation); a non-finite linear-response Hessian warns instead of stopping the fit; the
+  quadrature check uses the change of the gradient; `lumos_natural()` works without a covariance (values only).
+
+Speed (engineering, same objective):
+
+- R engines: the gradient takes one graph Newton step (first derivatives need one, as in the C++ engine), the
+  linear-response Hessian builds no graph it does not use, and `gc()` runs every 10 chunks across calls (it ran on every
+  call when there was one chunk).
+- One backward pass instead of two over the third-order graph in the Laplace gradient of the psi layer (R and d = 0).
+- `lumos_draws(units = TRUE)` draws the units on an engine with all threads (it used the one-thread chain engine).
+
+# lumos 0.8.5
+
+Speed (engineering, same objective):
+
+- Row by row Hessian in psi with several elements per unit and node that couple (partial credit steps): the places of
+  a cell are coloured so that places of one colour never couple with the same place of any tensor, and one backward
+  pass per colour replaces one per place. Random-item TPPCM 1000 x 15 (30 places in 2 colours): 70.1 s / 3.15 GB peak to
+  18.7 s / 0.64 GB, same objective (14068.79288). The pass for the whole of g[b] is skipped when nothing uses it.
+- The inner Newton solve for psi (C++) stops when the next step is below 1e-8, before evaluating there (that evaluation
+  only confirmed a step it would not take). Random-item TPPCM 1000 x 15: 18.7 to 14.9 s, same objective.
+- `LUMOS_UM_TIME=1` prints the wall time of each unit marginal call and the CPU time of its stages (measurement only).
+
+Fixes from an external review (each reproduced first):
+
+- `lumos_tape()`: the recorder came off only on an error. An interrupt or a jump to an outer handler (for example
+  `tryCatch(warning = )`) left it on, every later `lumos_tape()` in the session failed, and the freed tape could be
+  read. It now comes off on every exit (`on.exit`), and freeing a tape that is still recording removes the callback.
+- `lumos_draws()` sampled with the module's data instead of the data the fit used (`lumos_fit(spec, data = )`).
+- `lumos_draws(units = TRUE)` with `objective = "laplace"` returned the mode for every unit draw (one node, weight 1).
+  It now draws u = mode + A eps from the Gaussian approximation.
+- `lumos_unit_marginal()`: the chunks had no start and size, so with more than 16 chunks `unit_post` put the values on
+  the wrong units and `unit_sir` returned no rows.
+- `lumos_bfgs()` never tried the full quasi-Newton step (0.95 of it at most, also far from the bounds), so a quadratic
+  took 7 iterations instead of 1 or 2. After a restart, a failed line search away from a stationary point now reports
+  failure, and `lumos_outer_optimize()` hands over to nlminb.
+- `mcmc_diagnostics()`: chains that are each constant at different values gave rhat = 1; now Inf (NA when all equal).
+- `lumos_profile()`: each grid point uses the K the fit ended with (no node doubling per point), and a model with one
+  outer parameter evaluates the objective instead of stopping with "fixed leaves no free outer parameter".
+- `t_stdtr()` (Student t CDF): gradient NaN at t = 0 and relative error near 1e-4 at |t| ~ 1e-6. Now accurate to about
+  1e-15 in value and gradient (checked against `pt`, `dt` for df 1, 3.5, 30).
+- Tapes: `_standard_gamma` is a random op (it was folded into a constant, so a Gamma draw repeated at every replay).
+
+# lumos 0.8.4
+
+- Units without a latent of their own (d = 0, crossed random effects): the psi Hessian inside the inner Newton
+  steps is now built from the sparse colouring (nc Hessian-vector products in one batched backward pass) instead
+  of a dense pass per element of psi. The dense Hessian, still used for the plan and the checks, is taken in blocks
+  of `getOption("lumos.hess_block", 64)` directions, so its memory no longer grows with q. The coloured trace
+  term of the Laplace gradient runs as one batched backward pass. The coloured Hessian is checked against the dense
+  one at first use (start and a moved point); on a mismatch the dense one is used.
+  CCREM 1000 x 30 (q = 1030): 26.2 s / 3.9 GB peak to 5.4 s / 1.2 GB, same optimization path and objective.
+- Fix (found by an external review): with a cut tensor nonlinear in psi, every cut tensor's d/dpsi was taken again
+  as one column, so a linear tensor whose elements read two elements of psi stopped with "index out of range".
+  Only the nonlinear tensors are redone now.
+- The rows check at the moved point keeps the nodes of the start (the identity holds for any fixed nodes); finding
+  a new mode there could fail on models that fit fine.
+- `LUMOS_DEBUG_MEM=1` prints resident memory at the stages of the d = 0 engine (Linux).
+
+# lumos 0.8.3
+
+- Fix: the row by row Hessian in psi (0.8.1) stopped at the first evaluation when a tensor linear in psi sat beside
+  one that is a nonlinear function of psi (a random-item TPPCM: intercepts `b[i, ]` and slopes `exp(la[i, ])`),
+  with "element 0 of tensors does not require grad". The curvature term of a linear tensor is now 0. The TPPCM
+  400 x 10 fit takes 11.4 s (32.9 s with 0.8.0, which did not use the rows here).
+- The row by row Hessian is checked against the one taken element by element at the start and at a fixed moved
+  point: the start is often psi = 0, where exp(psi) and its derivatives are all 1.
+
+# lumos 0.8.2
+
+- `lumos_fit()` results keep the outer optimizer's `counts` (function and gradient evaluations), which were computed
+  but dropped.
+- `lumos_fit(optimizer = "nlminb")` runs the main outer fit with `stats::nlminb()` (PORT) instead of `optim()`
+  L-BFGS-B (still the default). Both honour the module's bounds. In our timings nlminb needed fewer evaluations on
+  DSEM and the longitudinal CCREM (19 to 33 percent faster) and more on 2PL, GRM and MNLFA; the optimum was the same.
+- Learned embeddings (`embedding = "learned"`, ELBO): the outer parameters get the typical scale `1 / sqrt(N)` in the
+  optimizer (`parscale`), the embeddings scale 1. Their gradients and curvatures grow with the number of units, the
+  embeddings' do not, and without the scaling L-BFGS-B stopped at a wrong point for N = 20000 (one item slope at 0,
+  reported as converged) in 2PL and GRM. Where the old run converged the optimum is the same with 2 to 4 times fewer
+  evaluations.
+
+# lumos 0.8.1
+
+- The row by row Hessian in `psi` (modes `"fgh"` and `"outer"`) now also takes tensors that are a nonlinear elementwise
+  function of `psi`, such as an item slope `exp(la)[item]`, where each element reads one element of `psi`. Their
+  derivative in `psi` is taken again with automatic differentiation at every call (in the graph for third
+  derivatives), and the curvature term `sum dF/dh * h''` is added the same way. Before, such models fell back to one
+  backward pass per element of `psi`. On a 2PL with item-side empirical Bayes (400 persons, 40 items, `la` Laplace) the
+  fit with standard errors goes from 50.8 s to 4.2 s with the same estimates and standard errors (to 4e-9).
+- The row by row Hessian in `p` (`hess_fixed`, used for MML standard errors) now also takes tensors with several
+  elements per unit and node whose second derivatives couple, such as the categories of a `categorical()` or
+  `partial_credit()` response under a softmax. One pass with fixed pseudo-random weights tells whether the elements of a
+  cell couple; only then is there one pass per place in the cell, so that each cross term goes to its own pair (before,
+  they were all put on the element's own pair, the check found a relative error of 0.07 to 0.5, and the general
+  algorithm was used). Tensors without coupling (one bernoulli per item) keep the single pass. On the four golden
+  polytomous models the estimates are unchanged and the standard errors now come from the fixed-node Hessian like
+  the other MML models (they move by at most 1e-3 relative). `LUMOS_UM_ROWS_FULLCHECK=1` compares every row by row
+  Hessian in `p` with the element by element one and logs the difference (diagnostic, slow).
+- The d = 0 engine's outer gradient of the Laplace objective (`laplace_grad`) uses the sparsity pattern of the Hessian
+  in `psi`: columns are coloured so that columns of one colour share no row, and one Hessian-vector product per colour
+  replaces the dense Hessian with a graph. Columns read by every row (a shared `psi`) get a colour each. The pattern is
+  taken at the current point and at a fixed perturbed one, and the first use is compared with the dense algorithm at
+  both; it falls back to the dense way when they differ or when there are more than `q / 2` colours. Set
+  `LUMOS_NO_COLOUR=1` to turn it off. On the 87 golden pure-Laplace models the results are unchanged (objective to
+  2e-14, standard errors to 2e-7) and the 20 slowest fits are 1.6 times faster (median).
+
+# lumos 0.8.0
+
+- `lumos_callback_quad_check()` no longer skips silently when there are no standard errors. It records the change of
+  the objective, warns when the information matrix is not positive definite (the move cannot be measured in SE then),
+  and warns when the estimates would move by more than `warn_se` SE or, without SE, the objective by more than `warn_f`.
+
+* New functions for what libtorch lacks, all with gradients and recorded by `lumos_tape()`: `t_betainc()` (regularized
+  incomplete beta, which libtorch does not have), `t_stdtr()` (Student t distribution function), and `t_gammainc()` /
+  `t_gammaincc()` now also have the gradient in the shape `a` (libtorch's has none) and agree with `pgamma()` to
+  about 1e-12 instead of 2e-9 (relative; they no longer call libtorch's). They are registered as libtorch
+  operators (`lumos::betainc`, `lumos::gammainc`). Values match `pbeta()`, `pt()` and `pgamma()` to about 1e-12, the
+  gradients match finite differences to 1e-7; a second derivative in a shape parameter stops with an error.
+* New `lumos_index_select()` and `lumos_gather()`: indexing counted from 1 whose index values never go back to R, so a
+  tape can take the index as an input. jaba.torch uses it for designs where units read different items, which were
+  3 to 12 times slower with a one-hot product.
+* New `lumos_halton()` in C++: any dimension (the R version stopped at 10) and 60 to 90 times faster, same points.
+* The effective sample size in `lumos_draws()` summaries computes all autocovariances by FFT (exact, zero-padded):
+  25 s to 0.9 s for 16 chains of 4000 draws and 100 parameters, same ESS to 1e-10.
+* The unit-marginal engine keeps one pool of worker threads instead of starting threads on every call, and the
+  batched samplers turn each step's results into R numbers in two calls: `lumos_draws()` takes 2 to 3 times less
+  time on small models (2PL 27.9 s to 10.7 s), with the same draws.
+
+# lumos 0.7.2
+
+* Two outer samplers are kept: `lumos_chees_hmc()` (the default of `lumos_draws()`) and `lumos_batched_mala()`.
+  `lumos_ghmc()` from 0.7.1 (with its `"meads"` adaptation and `persistent` option) is removed, and
+  `lumos_draws(sampler = "ghmc")` / `"meads"` stop with a message. On four benchmark models (categorical DSEM,
+  three-level categorical DSEM, 2PL, a three-layer flagship model; 3-5 seeds each) ChEES-HMC had the smallest
+  seconds per 400 effective draws on every model and the smallest spread across seeds on the two large ones. GHMC
+  was faster than MALA at the median but less stable on the hardest model (worst seed 1435 s vs 1100 s, largest
+  R-hat 1.18 vs 1.12, mean error 0.21 vs 0.09 posterior SD) and on a target with a hard wall; MEADS was 2-4 times
+  slower than ChEES-HMC. Memory was the same for all four.
+
+# lumos 0.7.1
+
+* New sampler `lumos_ghmc()`: generalized HMC (Horowitz 1991), one leapfrog step per iteration with a partial momentum
+  refresh, so it costs about as much as MALA per iteration but keeps its direction across iterations. Two ways to tune
+  it: `adapt = "dual_averaging"` (one step size for a target acceptance rate) and `adapt = "meads"` (Hoffman and
+  Sountsov 2022: chains in folds, each fold tuned from a neighboring fold). The accept/reject step uses a fresh uniform
+  value each iteration; `persistent = TRUE` uses Neal's (2020) persistent uniform value as in the MEADS paper.
+* `lumos_draws(sampler = )` takes `"ghmc"` and `"meads"` besides `"chees_hmc"` and `"mala"`.
+
 # lumos 0.7.0
 
 * The estimation engines moved here from jaba.torch 0.4.6: `lumos_setup()`, `lumos_fit()` (`objective = "mml"`,

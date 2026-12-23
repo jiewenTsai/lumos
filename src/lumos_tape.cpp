@@ -33,7 +33,9 @@
 
 #include <R_ext/Print.h>
 #include <cstdlib>
+#include <map>
 #include <memory>
+#include <mutex>
 #include <stdexcept>
 #include <string>
 #include <unordered_map>
@@ -73,7 +75,27 @@ struct Op {
   explicit Op(c10::OperatorHandle h) : handle(std::move(h)) {}
 };
 
+// Which argument of each operator is cut (see TapeCut), worked out once per (parameter input, latent input)
+struct CutPlan {
+  std::vector<int> arg;   // per operator: index of the argument to expand/cut, or -1
+  std::vector<int> kind;  // per operator: 0 = none, 1 = elementwise, 2 = matmul/mm/bmm
+  std::string why;        // non-empty: the tape cannot be cut there (arg is then all -1)
+};
+
+// Partition of Tape::ops into outer-invariant prefix ops (depending only on inputs in hoist_mask + constants)
+// and remaining suffix ops, worked out once per hoist_mask.
+struct ScopePlan {
+  int hoist_mask = 0;
+  std::vector<size_t> pre_ops;
+  std::vector<size_t> suf_ops;
+  std::vector<int> bridge_slots;  // slots produced by pre_ops and read by suf_ops or out_slots
+  bool suf_writes = false;        // any suf_op mutates a tensor in-place (clone bridge slots on replay)
+};
+
 struct Tape {
+  std::mutex cut_mu;  // guards cut_plans and scope_plans (several threads replay one tape)
+  std::map<std::pair<int, int>, std::shared_ptr<const CutPlan>> cut_plans;
+  std::map<int, std::shared_ptr<const ScopePlan>> scope_plans;
   int n_inputs = 0;
   int n_slots = 0;
   // constants: static slots that replayed operators read, or static outputs (folded values)
@@ -135,7 +157,8 @@ void capture(Tape* t, int s) {
 
 bool is_random(const std::string& nm) {
   static const char* pats[] = {"rand", "bernoulli", "normal", "multinomial", "poisson", "uniform",
-                               "exponential", "cauchy", "geometric", "dropout", "binomial", "_sample"};
+                               "exponential", "cauchy", "geometric", "dropout", "binomial", "_sample",
+                               "_standard_gamma"};  // not "gamma": lgamma, polygamma are deterministic
   for (const char* p : pats)
     if (nm.find(p) != std::string::npos) return true;
   return false;
@@ -358,19 +381,194 @@ struct TapeCut {
   std::vector<at::Tensor> pre, wide;
   std::string why;
 };
-std::vector<at::Tensor> tape_replay_cut(void* h, const std::vector<at::Tensor>& inputs, TapeCut* cut);
-std::vector<at::Tensor> tape_replay(void* h, const std::vector<at::Tensor>& inputs) {
-  return tape_replay_cut(h, inputs, nullptr);
-}
+struct TapeHoist {
+  int hoist_mask = 0;
+  std::shared_ptr<const void> plan;
+  std::vector<at::Tensor> bridge;
+};
+std::vector<at::Tensor> tape_replay_hoisted(void* h, const std::vector<at::Tensor>& inputs, const TapeHoist* hoist, TapeCut* cut);
 std::vector<at::Tensor> tape_replay_cut(void* h, const std::vector<at::Tensor>& inputs, TapeCut* cut) {
-  auto* t = static_cast<Tape*>(h);
-  std::vector<int> dep;
-  if (cut) {
-    dep.assign(t->n_slots, 0);
-    for (int i = 0; i < t->n_inputs && i < 30; ++i) dep[i] = 1 << i;
+  return tape_replay_hoisted(h, inputs, nullptr, cut);
+}
+std::vector<at::Tensor> tape_replay(void* h, const std::vector<at::Tensor>& inputs) {
+  return tape_replay_hoisted(h, inputs, nullptr, nullptr);
+}
+static std::shared_ptr<const ScopePlan> scope_plan(Tape* t, int hoist_mask) {
+  std::lock_guard<std::mutex> lk(t->cut_mu);
+  auto& at_key = t->scope_plans[hoist_mask];
+  if (at_key) return at_key;
+  auto pl = std::make_shared<ScopePlan>();
+  pl->hoist_mask = hoist_mask;
+  std::vector<int> dep(t->n_slots, 0);
+  for (int i = 0; i < t->n_inputs; ++i) dep[i] = i < 30 ? (1 << i) : (1 << 30);
+  std::vector<char> by_pre(t->n_slots, 0);
+  for (size_t k = 0; k < t->ops.size(); ++k) {
+    const Op& op = t->ops[k];
+    int all = is_random(op.handle.operator_name().name) ? (1 << 30) : 0;
+    for (const Arg& a : op.args) {
+      for (int sl : a.slots) {
+        if (sl >= 0) {
+          all |= dep[sl];
+          if (a.written && sl < t->n_inputs) all |= (1 << 30);
+        }
+      }
+    }
+    bool pre = (all & ~hoist_mask) == 0;
+    if (pre) {
+      pl->pre_ops.push_back(k);
+      for (const Out& o : op.outs)
+        for (int sl : o.slots)
+          if (sl >= 0) by_pre[sl] = 1;
+    } else {
+      pl->suf_ops.push_back(k);
+      for (const Arg& a : op.args)
+        if (a.written) pl->suf_writes = true;
+    }
+    for (const Arg& a : op.args)
+      if (a.written)
+        for (int sl : a.slots)
+          if (sl >= 0) dep[sl] |= all;
+    for (const Out& o : op.outs)
+      for (int sl : o.slots)
+        if (sl >= 0) dep[sl] |= all;
   }
+  if (!pl->pre_ops.empty()) {
+    std::vector<char> used_suf(t->n_slots, 0);
+    for (int s : t->out_slots)
+      if (s >= 0) used_suf[s] = 1;
+    for (size_t k : pl->suf_ops) {
+      for (const Arg& a : t->ops[k].args)
+        for (int sl : a.slots)
+          if (sl >= 0) used_suf[sl] = 1;
+    }
+    for (int s = 0; s < t->n_slots; ++s)
+      if (by_pre[s] && used_suf[s]) pl->bridge_slots.push_back(s);
+  }
+  at_key = pl;
+  return pl;
+}
+TapeHoist tape_eval_pre(void* h, int hoist_mask, const std::vector<at::Tensor>& hoist_inputs) {
+  TapeHoist out;
+  if (!h || hoist_mask == 0) return out;
+  auto* t = static_cast<Tape*>(h);
+  if (!t->error.empty()) throw std::runtime_error("tape cannot be replayed: " + t->error);
+  auto pl = scope_plan(t, hoist_mask);
+  out.hoist_mask = hoist_mask;
+  out.plan = pl;
+  if (pl->pre_ops.empty()) return out;
+  std::vector<at::Tensor> slots(t->n_slots);
+  for (int i = 0; i < t->n_inputs && i < (int)hoist_inputs.size(); ++i)
+    if (i < 30 && (hoist_mask & (1 << i))) slots[i] = hoist_inputs[i];
+  for (size_t k = 0; k < t->consts.size(); ++k) {
+    const auto& c = t->consts[k];
+    slots[c.first] = t->const_written[k] ? c.second.clone(at::MemoryFormat::Preserve) : c.second;
+  }
+  torch::jit::Stack stack;
+  for (size_t op_idx : pl->pre_ops) {
+    const Op& op = t->ops[op_idx];
+    stack.clear();
+    stack.reserve(op.args.size());
+    for (const Arg& a : op.args) stack.push_back(build_arg(a, slots));
+    try {
+      if (op.no_grad) {
+        c10::NoGradGuard ng;
+        op.handle.callBoxed(&stack);
+      } else {
+        op.handle.callBoxed(&stack);
+      }
+    } catch (const std::exception& e) {
+      std::string msg = e.what();
+      size_t pos = msg.find("\nException raised");
+      if (pos != std::string::npos) msg.resize(pos);
+      throw std::runtime_error(msg + " [tape pre operator " + std::to_string(op_idx + 1) + ": " +
+                               c10::toString(op.handle.operator_name()) + "]");
+    }
+    size_t n = std::min(stack.size(), op.outs.size());
+    for (size_t k = 0; k < n; ++k) {
+      const Out& o = op.outs[k];
+      if (o.kind == A_TENSOR) {
+        slots[o.slots[0]] = stack[k].toTensor();
+      } else if (o.kind == A_TENSOR_LIST) {
+        auto l = stack[k].toTensorList();
+        for (size_t j = 0; j < o.slots.size() && j < l.size(); ++j) slots[o.slots[j]] = l.get(j);
+      }
+    }
+  }
+  out.bridge.reserve(pl->bridge_slots.size());
+  for (int s : pl->bridge_slots) out.bridge.push_back(slots[s]);
+  return out;
+}
+std::vector<double> core_tape_scope_info(void* h, int hoist_mask) {
+  auto* t = static_cast<Tape*>(h);
+  auto pl = scope_plan(t, hoist_mask);
+  return {(double)pl->pre_ops.size(), (double)pl->suf_ops.size(), (double)pl->bridge_slots.size()};
+}
+static std::shared_ptr<const CutPlan> cut_plan(Tape* t, int i_par, int i_lat) {
+  std::lock_guard<std::mutex> lk(t->cut_mu);
+  auto& at_key = t->cut_plans[{i_par, i_lat}];
+  if (at_key) return at_key;
+  auto pl = std::make_shared<CutPlan>();
+  pl->arg.assign(t->ops.size(), -1);
+  pl->kind.assign(t->ops.size(), 0);
+  std::vector<int> dep(t->n_slots, 0);
+  for (int i = 0; i < t->n_inputs && i < 30; ++i) dep[i] = 1 << i;
+  const int P = 1 << i_par, U = 1 << i_lat;
+  for (size_t k = 0; k < t->ops.size() && pl->why.empty(); ++k) {
+    const Op& op = t->ops[k];
+    int all = 0, n_site = 0, cut_arg = -1;
+    for (const Arg& a : op.args)
+      for (int sl : a.slots)
+        if (sl >= 0) all |= dep[sl];
+    if (all & U)
+      for (size_t j = 0; j < op.args.size(); ++j)
+        for (int sl : op.args[j].slots)
+          if (sl >= 0 && (dep[sl] & P) && !(dep[sl] & U)) {
+            ++n_site;
+            cut_arg = (int)j;
+          }
+    if (n_site > 0) {
+      std::string nm = c10::toString(op.handle.operator_name());
+      bool base_ok = n_site == 1 && cut_arg < 2 && op.args.size() >= 2 && op.args[0].kind == A_TENSOR &&
+                     op.args[1].kind == A_TENSOR && !op.args[0].written && !op.args[1].written;
+      bool is_ew = base_ok &&
+                   (nm == "aten::sub.Tensor" || nm == "aten::add.Tensor" || nm == "aten::mul.Tensor" || nm == "aten::div.Tensor");
+      bool is_mm = base_ok && op.args.size() == 2 && op.outs.size() == 1 && op.outs[0].kind == A_TENSOR &&
+                   (nm == "aten::matmul" || nm == "aten::mm" || nm == "aten::bmm");
+      if (!is_ew && !is_mm) {
+        pl->why = "operator " + nm + " is not an elementwise or matmul operator of two tensors";
+      } else {
+        pl->arg[k] = cut_arg;
+        pl->kind[k] = is_ew ? 1 : 2;
+      }
+    }
+    for (const Arg& a : op.args)
+      if (a.written)
+        for (int sl : a.slots)
+          if (sl >= 0) dep[sl] |= all;
+    for (const Out& o : op.outs)
+      for (int sl : o.slots) dep[sl] |= all;
+  }
+  if (!pl->why.empty()) {
+    pl->arg.assign(t->ops.size(), -1);
+    pl->kind.assign(t->ops.size(), 0);
+  }
+  at_key = pl;
+  return pl;
+}
+std::vector<at::Tensor> tape_replay_hoisted(void* h, const std::vector<at::Tensor>& inputs, const TapeHoist* hoist, TapeCut* cut) {
+  auto* t = static_cast<Tape*>(h);
   if (!t->error.empty()) throw std::runtime_error("tape cannot be replayed: " + t->error);
   if ((int)inputs.size() != t->n_inputs) throw std::runtime_error("tape: wrong number of inputs");
+  std::shared_ptr<const CutPlan> plan;
+  if (cut) {
+    plan = cut_plan(t, cut->i_par, cut->i_lat);
+    cut->why = plan->why;
+  }
+  std::shared_ptr<const ScopePlan> spl;
+  if (hoist && hoist->plan) {
+    spl = std::static_pointer_cast<const ScopePlan>(hoist->plan);
+    if (spl->pre_ops.empty()) spl.reset();
+  }
   std::vector<at::Tensor> slots(t->n_slots);
   for (int i = 0; i < t->n_inputs; ++i) slots[i] = inputs[i];
   for (size_t k = 0; k < t->consts.size(); ++k) {
@@ -378,37 +576,98 @@ std::vector<at::Tensor> tape_replay_cut(void* h, const std::vector<at::Tensor>& 
     // a constant that a replayed operator writes into gets a fresh copy, so replays do not see each other
     slots[c.first] = t->const_written[k] ? c.second.clone(at::MemoryFormat::Preserve) : c.second;
   }
+  if (spl) {
+    for (size_t j = 0; j < spl->bridge_slots.size(); ++j) {
+      int s = spl->bridge_slots[j];
+      slots[s] = spl->suf_writes ? hoist->bridge[j].clone(at::MemoryFormat::Preserve) : hoist->bridge[j];
+    }
+  }
   torch::jit::Stack stack;
-  for (const Op& op : t->ops) {
+  const size_t n_run = spl ? spl->suf_ops.size() : t->ops.size();
+  for (size_t run_i = 0; run_i < n_run; ++run_i) {
+    const size_t op_idx = spl ? spl->suf_ops[run_i] : run_i;
+    const Op& op = t->ops[op_idx];
     stack.clear();
     stack.reserve(op.args.size());
-    int cut_arg = -1;
-    if (cut) {
-      int all = 0, P = 1 << cut->i_par, U = 1 << cut->i_lat, n_site = 0;
-      for (const Arg& a : op.args)
-        for (int sl : a.slots)
-          if (sl >= 0) all |= dep[sl];
-      if (all & U)
-        for (size_t j = 0; j < op.args.size(); ++j)
-          for (int sl : op.args[j].slots)
-            if (sl >= 0 && (dep[sl] & P) && !(dep[sl] & U)) {
-              ++n_site;
-              cut_arg = (int)j;
-            }
-      if (n_site > 0 && cut->why.empty()) {
-        std::string nm = c10::toString(op.handle.operator_name());
-        bool ok = n_site == 1 && cut_arg < 2 && op.args.size() >= 2 && op.args[0].kind == A_TENSOR &&
-                  op.args[1].kind == A_TENSOR && !op.args[0].written && !op.args[1].written &&
-                  (nm == "aten::sub.Tensor" || nm == "aten::add.Tensor" || nm == "aten::mul.Tensor" || nm == "aten::div.Tensor");
-        if (!ok) cut->why = "operator " + nm + " is not an elementwise operator of two tensors";
+    const int cut_arg = plan ? plan->arg[op_idx] : -1;
+    const int cut_kind = plan ? plan->kind[op_idx] : 0;
+    if (cut_arg >= 0 && cut_kind == 2) {
+      // Matrix product cut (aten::matmul / aten::mm / aten::bmm): expand the P-only factor per (unit, node, ...)
+      // while keeping pre broadcast-compatible with wide so rows_setup can map wide back to pre.
+      const at::Tensor& a0 = slots[op.args[cut_arg].slots[0]];
+      const at::Tensor& b0 = slots[op.args[1 - cut_arg].slots[0]];
+      auto run_mm_cut = [&]() -> at::Tensor {
+        at::Tensor pre_v, w, out;
+        if (cut_arg == 1) {
+          // b0 @ a0
+          if (b0.dim() >= 2 && a0.dim() >= 2) {
+            auto b_batch = b0.sizes().slice(0, b0.dim() - 2);
+            auto a_batch = a0.sizes().slice(0, a0.dim() - 2);
+            auto out_batch = at::infer_size(a_batch, b_batch);
+            std::vector<int64_t> wide_sz(out_batch.begin(), out_batch.end());
+            wide_sz.push_back(b0.size(-2));
+            wide_sz.push_back(b0.size(-1));
+            wide_sz.push_back(a0.size(-1));
+            pre_v = a0.unsqueeze(-3);
+            w = pre_v.expand(wide_sz);
+            out = at::matmul(b0.unsqueeze(-2), w).squeeze(-2);
+          } else if (b0.dim() >= 1 && a0.dim() == 1) {
+            pre_v = a0;
+            w = pre_v.expand(b0.sizes());
+            out = (b0 * w).sum(-1);
+          } else {
+            // b0.dim() == 1 && a0.dim() >= 2
+            pre_v = a0;
+            w = pre_v.expand(a0.sizes());
+            out = at::matmul(b0, w);
+          }
+        } else {
+          // cut_arg == 0: a0 @ b0
+          if (a0.dim() >= 2 && b0.dim() >= 2) {
+            auto a_batch = a0.sizes().slice(0, a0.dim() - 2);
+            auto b_batch = b0.sizes().slice(0, b0.dim() - 2);
+            auto out_batch = at::infer_size(a_batch, b_batch);
+            std::vector<int64_t> wide_sz(out_batch.begin(), out_batch.end());
+            wide_sz.push_back(b0.size(-1));
+            wide_sz.push_back(a0.size(-2));
+            wide_sz.push_back(a0.size(-1));
+            pre_v = a0.unsqueeze(-3);
+            w = pre_v.expand(wide_sz);
+            out = at::matmul(w, b0.transpose(-2, -1).unsqueeze(-1)).squeeze(-1).transpose(-2, -1);
+          } else if (a0.dim() == 1 && b0.dim() >= 2) {
+            pre_v = a0.unsqueeze(-1);
+            w = pre_v.expand(b0.sizes());
+            out = (w * b0).sum(-2);
+          } else if (a0.dim() >= 2 && b0.dim() == 1) {
+            pre_v = a0;
+            w = pre_v.expand(a0.sizes());
+            out = at::matmul(w, b0);
+          } else {
+            // 1D @ 1D
+            pre_v = a0;
+            w = pre_v.expand(b0.sizes());
+            out = (w * b0).sum(-1);
+          }
+        }
+        cut->pre.push_back(pre_v);
+        cut->wide.push_back(w);
+        return out;
+      };
+      try {
+        if (op.no_grad) {
+          c10::NoGradGuard ng;
+          slots[op.outs[0].slots[0]] = run_mm_cut();
+        } else {
+          slots[op.outs[0].slots[0]] = run_mm_cut();
+        }
+      } catch (const std::exception& e) {
+        std::string msg = e.what();
+        size_t pos = msg.find("\nException raised");
+        if (pos != std::string::npos) msg.resize(pos);
+        throw std::runtime_error(msg + " [tape operator " + std::to_string(op_idx + 1) + ": " +
+                                 c10::toString(op.handle.operator_name()) + "]");
       }
-      if (!cut->why.empty()) cut_arg = -1;
-      for (const Arg& a : op.args)
-        if (a.written)
-          for (int sl : a.slots)
-            if (sl >= 0) dep[sl] |= all;
-      for (const Out& o : op.outs)
-        for (int sl : o.slots) dep[sl] |= all;
+      continue;
     }
     for (const Arg& a : op.args) stack.push_back(build_arg(a, slots));
     if (cut_arg >= 0) {
@@ -444,10 +703,6 @@ std::vector<at::Tensor> tape_replay_cut(void* h, const std::vector<at::Tensor>& 
       }
     }
   }
-  if (cut && !cut->why.empty()) {
-    cut->pre.clear();
-    cut->wide.clear();
-  }
   std::vector<at::Tensor> res;
   for (int s : t->out_slots) res.push_back(slots[s]);
   return res;
@@ -469,7 +724,16 @@ int core_tape_is_dyn(void* x) {
   return it != t->slot_of.end() && t->dyn[it->second] ? 1 : 0;
 }
 
-void core_tape_free(void* h) { delete static_cast<Tape*>(h); }
+void core_tape_free(void* h) {
+  auto* t = static_cast<Tape*>(h);
+  // freed while still recording on this thread (should not happen after lumos_tape's on.exit): take the callback off
+  // first, or it would read freed memory on every later op
+  if (g_rec == t) {
+    at::removeCallback(g_handle);
+    g_rec = nullptr;
+  }
+  delete t;
+}
 
 std::vector<double> core_tape_info(void* h) {
   auto* t = static_cast<Tape*>(h);

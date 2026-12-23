@@ -70,12 +70,56 @@ t_entr <- function(x) {
   torch_internal_fn("torch_special_entr")(x)
 }
 
+# 不完全 gamma／beta：lumos 自己註冊的 libtorch 運算子（src/lumos_special.cpp），對每個引數都有梯度。
+# libtorch 沒有 betainc，它的 gammainc 對形狀 a 沒有梯度。對 a、b 的二階導數沒有實作（會報錯，不會回傳 0）
+lumos_as_tensor <- function(x) if (inherits(x, "torch_tensor")) x else torch_tensor(x, dtype = torch::torch_float64())
+
 t_gammainc <- function(a, x) {
-  torch_internal_fn("torch_special_gammainc")(a, x)
+  .Call(C_lumos_gammainc, lumos_as_tensor(a), lumos_as_tensor(x), FALSE)
 }
 
 t_gammaincc <- function(a, x) {
-  torch_internal_fn("torch_special_gammaincc")(a, x)
+  .Call(C_lumos_gammainc, lumos_as_tensor(a), lumos_as_tensor(x), TRUE)
+}
+
+t_betainc <- function(a, b, x) {
+  .Call(C_lumos_betainc, lumos_as_tensor(a), lumos_as_tensor(b), lumos_as_tensor(x))
+}
+
+# Student t 的 CDF：P(T <= t)，自由度 df。I_{df/(df+t^2)}(df/2, 1/2) 是兩尾的機率
+t_stdtr <- function(df, t) {
+  df <- lumos_as_tensor(df)
+  t <- lumos_as_tensor(t)
+  # t^2 >= df: the tail I_{df / (df + t^2)}(df / 2, 1 / 2). t^2 < df: 1/2 + sign(t) / 2 * I_{t^2 / (df + t^2)}(1 / 2, df / 2),
+  # accurate near 0 (the first form is 1 minus a number near 1 there). |t| < 1e-5: 1/2 + t f(0) (error O(t^3)). The inputs
+  # of the branches not taken are replaced by safe values, so that their gradients (Inf at t = 0) do not give 0 * Inf = NaN
+  tiny <- t$abs() < 1e-5
+  ts <- torch::torch_where(tiny, torch::torch_ones_like(t), t)
+  t2 <- ts * ts
+  big <- t2 >= df
+  tb <- torch::torch_where(big, ts, torch::torch_ones_like(ts) * (df + 1)$sqrt())
+  tail <- 0.5 * t_betainc(df / 2, 0.5, df / (df + tb * tb))
+  f_big <- torch::torch_where(tb > 0, 1 - tail, tail)
+  tm <- torch::torch_where(big, torch::torch_ones_like(ts) * (0.5 * df)$sqrt(), ts)
+  f_mid <- 0.5 + 0.5 * tm$sign() * t_betainc(torch::torch_ones_like(df) * 0.5, df / 2, tm * tm / (df + tm * tm))
+  f0 <- (torch::torch_lgamma((df + 1) / 2) - torch::torch_lgamma(df / 2) - 0.5 * (df * pi)$log())$exp()
+  torch::torch_where(tiny, 0.5 + t * f0, torch::torch_where(big, f_big, f_mid))
+}
+
+# 索引從 1 起算，和 R torch 一樣，但索引的值不回到 R：可以是 lumos_tape() 的輸入（資料）
+lumos_index_select <- function(x, dim, index) {
+  dim <- as.integer(dim)
+  .Call(C_lumos_index_select, x, if (dim > 0L) dim - 1L else dim, lumos_as_long(index))
+}
+
+lumos_gather <- function(x, dim, index) {
+  dim <- as.integer(dim)
+  .Call(C_lumos_gather, x, if (dim > 0L) dim - 1L else dim, lumos_as_long(index))
+}
+lumos_as_long <- function(i) {
+  if (inherits(i, "torch_tensor")) return(i)
+  storage.mode(i) <- "integer"  # keeps the dimensions of a matrix or array
+  torch_tensor(i, dtype = torch::torch_long())
 }
 
 # ---- 線性代數分解封裝 ----
@@ -248,10 +292,10 @@ torch_internal_check <- function(test_inherit = TRUE) {
         )
       )
 
-      loc <- torch::torch_tensor(matrix(c(-1, 1, 0, 2), nrow = 2L, ncol = 2L), dtype = dt)$clone()
-      sc <- torch::torch_tensor(matrix(c(0.5, 1.0, 1.0, 0.5), nrow = 2L, ncol = 2L), dtype = dt)$clone()
-      pr <- torch::torch_tensor(matrix(c(0.4, 0.6, 0.3, 0.7), nrow = 2L, ncol = 2L, byrow = TRUE), dtype = dt)$clone()
-      x0 <- torch::torch_tensor(c(0, 0.5), dtype = dt)$clone()
+      loc <- torch_tensor(matrix(c(-1, 1, 0, 2), nrow = 2L, ncol = 2L), dtype = dt)$clone()
+      sc <- torch_tensor(matrix(c(0.5, 1.0, 1.0, 0.5), nrow = 2L, ncol = 2L), dtype = dt)$clone()
+      pr <- torch_tensor(matrix(c(0.4, 0.6, 0.3, 0.7), nrow = 2L, ncol = 2L, byrow = TRUE), dtype = dt)$clone()
+      x0 <- torch_tensor(c(0, 0.5), dtype = dt)$clone()
 
       sd_obj <- sub_dist_cls$new(loc, sc)
       comp_msf <- torch::distr_mixture_same_family(

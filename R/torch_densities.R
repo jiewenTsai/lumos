@@ -35,9 +35,9 @@ td_as_f64 <- function(x, device = NULL) {
       storage.mode(x) <- "double"
     }
     if (is.null(device)) {
-      torch::torch_tensor(x, dtype = dt)$clone()
+      torch_tensor(x, dtype = dt)$clone()
     } else {
-      torch::torch_tensor(x, dtype = dt, device = device)$clone()
+      torch_tensor(x, dtype = dt, device = device)$clone()
     }
   }
 }
@@ -54,9 +54,9 @@ td_as_long <- function(x, device = NULL) {
     }
   } else {
     if (is.null(device)) {
-      torch::torch_tensor(as.integer(x), dtype = dt)$clone()
+      torch_tensor(as.integer(x), dtype = dt)$clone()
     } else {
-      torch::torch_tensor(as.integer(x), dtype = dt, device = device)$clone()
+      torch_tensor(as.integer(x), dtype = dt, device = device)$clone()
     }
   }
 }
@@ -292,7 +292,11 @@ td_norm_cens <- function(x, mean, sd, lo = -Inf, hi = Inf, status) {
   hiv <- td_as_f64(hi, device = dev)
   stv <- td_as_long(status, device = dev)
 
-  if (!identical(stv$device$type, "meta")) {
+  # 錄製中（lumos_tape）而且資料是錄製的輸入時，值在重播時才知道：不讀回 R 檢查（讀了會被 tape 拒收）
+  recording_dyn <- function(t) identical(.Call(C_lumos_tape_is_dyn, t), 1L)
+  st_dyn <- inherits(status, "torch_tensor") && recording_dyn(status)
+  x_dyn <- inherits(x, "torch_tensor") && recording_dyn(x)
+  if (!identical(stv$device$type, "meta") && !st_dyn) {
     st_vals <- as.integer(as.array(stv$to(device = "cpu")))
     if (any(is.na(st_vals) | !(st_vals %in% c(-1L, 0L, 1L, 2L)))) {
       stop("lumos: td_norm_cens() `status` must contain only -1, 0, 1, or 2", call. = FALSE)
@@ -309,7 +313,7 @@ td_norm_cens <- function(x, mean, sd, lo = -Inf, hi = Inf, status) {
   is_int <- stv == 2L
 
   x_fin <- torch::torch_isfinite(xv)
-  if (!identical(xv$device$type, "meta") && isTRUE(as.logical((is_obs & (!x_fin))$any()$item()))) {
+  if (!identical(xv$device$type, "meta") && !x_dyn && !st_dyn && isTRUE(as.logical((is_obs & (!x_fin))$any()$item()))) {
     stop("lumos: td_norm_cens() observed rows (status == 0) must have finite x", call. = FALSE)
   }
   anchor <- meanv$detach()

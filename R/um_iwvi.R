@@ -39,16 +39,16 @@ um_iwvi <- function(lj, par, data, d, K = 16L, batch = 500L, steps = 1000L, lr =
     g_ph <- torch_cat(autograd_grad(-(wt$pow(2) * lw)$sum(), list(mb, lsb)), dim = 2L)
     with_no_grad({
       for (i in seq_along(th)) {
-        st[[i]]$m <- 0.9 * st[[i]]$m + 0.1 * g_th[[i]]
-        st[[i]]$v <- 0.999 * st[[i]]$v + 0.001 * g_th[[i]]$pow(2)
-        th[[i]] <- th[[i]] - lr_t * (st[[i]]$m / (1 - 0.9^it)) / ((st[[i]]$v / (1 - 0.999^it))$sqrt() + 1e-8)
+        st[[i]]$m <- st[[i]]$m * 0.9 + g_th[[i]] * 0.1
+        st[[i]]$v <- st[[i]]$v * 0.999 + g_th[[i]]$pow(2) * 0.001
+        th[[i]] <- th[[i]] - (st[[i]]$m / (1 - 0.9^it)) / ((st[[i]]$v / (1 - 0.999^it))$sqrt() + 1e-8) * lr_t
         if (!is.null(lo_t)) th[[i]] <- torch_maximum(th[[i]], lo_t[[i]])
         if (!is.null(hi_t)) th[[i]] <- torch_minimum(th[[i]], hi_t[[i]])
       }
       cn <- pm$cnt$index_select(1L, ix) + 1
-      mm <- 0.9 * pm$m$index_select(1L, ix) + 0.1 * g_ph
-      vv <- 0.999 * pm$v$index_select(1L, ix) + 0.001 * g_ph$pow(2)
-      up <- 2 * lr_t * (mm / (1 - (cn * log(0.9))$exp())) / ((vv / (1 - (cn * log(0.999))$exp()))$sqrt() + 1e-8)
+      mm <- pm$m$index_select(1L, ix) * 0.9 + g_ph * 0.1
+      vv <- pm$v$index_select(1L, ix) * 0.999 + g_ph$pow(2) * 0.001
+      up <- (mm / (1 - (cn * log(0.9))$exp())) / ((vv / (1 - (cn * log(0.999))$exp()))$sqrt() + 1e-8) * (2 * lr_t)
       pm$cnt$index_copy_(1L, ix, cn)
       pm$m$index_copy_(1L, ix, mm)
       pm$v$index_copy_(1L, ix, vv)
@@ -78,7 +78,7 @@ um_iwvi_logw <- function(lj, par, mb, lsb, eps, dat) {
 }
 # 往 MLE 走 Newton 步（Westling & McCormick 2019 的一步修正）。eng：解的 MML 引擎，給梯度。eng_h：算 Hessian 的引擎（節點可以較少）。
 # Hessian 只算一次。走完一步後再算一次梯度，估還會再走多遠（以標準誤為單位）。超過 tol 就用同一個 Hessian 再走，最多 max_steps 步
-um_one_step <- function(eng, eng_h, par, tol = 0.05, max_steps = 3L) {
+um_one_step <- function(eng, eng_h, par, tol = 0.05, max_steps = 3L, lower = -Inf, upper = Inf) {
   H <- as.matrix(eng_h$hess(par))
   H <- 0.5 * (H + t(H))
   ev <- eigen(H, symmetric = TRUE, only.values = TRUE)$values
@@ -87,12 +87,27 @@ um_one_step <- function(eng, eng_h, par, tol = 0.05, max_steps = 3L) {
   x <- lumos_pack(par)
   r <- eng$eval(par)
   path <- NULL
+  lo <- if (length(lower)) rep_len(as.numeric(lower), length(x)) else rep(-Inf, length(x))
+  hi <- if (length(upper)) rep_len(as.numeric(upper), length(x)) else rep(Inf, length(x))
   for (k in seq_len(max_steps)) {
     dx <- -as.numeric(V %*% r$g)
     path <- c(path, max(abs(dx) / sqrt(diag(V))))
-    x <- x + dx
-    par <- lumos_unpack(x, par)
-    r <- eng$eval(par)
+    # stay inside the bounds, and halve the step until the objective can be evaluated and does not go up
+    ok <- FALSE
+    for (h in 1:20) {
+      x_try <- pmin(pmax(x + dx, lo), hi)
+      p_try <- lumos_unpack(x_try, par)
+      r_try <- tryCatch(eng$eval(p_try), error = \(e) NULL)
+      if (!is.null(r_try) && is.finite(r_try$f) && all(is.finite(r_try$g)) && r_try$f <= r$f + 1e-8 * (1 + abs(r$f))) {
+        ok <- TRUE
+        break
+      }
+      dx <- dx / 2
+    }
+    if (!ok) stop("lumos: the Newton step from the IWVI estimate cannot decrease the objective", call. = FALSE)
+    x <- x_try
+    par <- p_try
+    r <- r_try
     left <- max(abs(as.numeric(V %*% r$g)) / sqrt(diag(V)))
     if (left < tol) break
   }

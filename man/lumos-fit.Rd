@@ -52,7 +52,8 @@ lumos_setup(module, embedding = c("solved", "learned"),
 lumos_set_hparams(spec, ...)
 
 lumos_fit(spec, data, chunk = 1000L, maxit = 500L, callbacks = list(),
-  se = FALSE, units = FALSE, threads = NULL, fixed = NULL)
+  se = FALSE, units = FALSE, threads = NULL, fixed = NULL,
+  optimizer = c("lbfgsb", "nlminb"))
 
 lumos_draws(fit, sampler = c("chees_hmc", "mala"), n_chains = 16L, n_warmup = 100L,
   n_samples = 100L, step_size = 0.25, target_accept = NULL, precond = NULL,
@@ -74,7 +75,7 @@ lumos_callback(name, ...)
 
 lumos_callback_log(every = 10L)
 
-lumos_callback_quad_check(extra = 2L)
+lumos_callback_quad_check(extra = 2L, warn_se = 0.5, warn_f = 0.05, warn = TRUE)
 
 lumos_callback_mode_check(spread = 2, mass = 1e-3, chunk = 1000L)
 
@@ -120,6 +121,7 @@ lumos_callback_mode_check(spread = 2, mass = 1e-3, chunk = 1000L)
 \item{spec}{Model specification returned by \code{lumos_setup()}.}
 \item{chunk}{Maximum number of units per chunk.}
 \item{maxit}{Maximum optimizer iterations.}
+\item{optimizer}{Outer optimizer of \code{lumos_fit()}: \code{"lbfgsb"} (default, \code{optim()} L-BFGS-B) or \code{"nlminb"} (PORT). Both honour the module's bounds. nlminb needed fewer evaluations on the larger models we timed (DSEM, longitudinal CCREM) and more on small ones; the end points agreed. The result keeps the optimizer's \code{counts}.}
 \item{callbacks}{List of callback objects from \code{lumos_callback()}.}
 \item{se}{Logical: compute standard errors.}
 \item{units}{Logical: compute unit-level posterior summaries / SIR draws.}
@@ -134,7 +136,7 @@ lumos_callback_mode_check(spread = 2, mass = 1e-3, chunk = 1000L)
 \item{grid}{Optional numeric vector of grid values.}
 \item{n_points}{Number of profile grid points when \code{grid} is \code{NULL}.}
 \item{span}{Half-width in unconstrained SEs when \code{grid} is \code{NULL}.}
-\item{sampler}{Outer MCMC sampler: \code{"chees_hmc"} (default) or \code{"mala"}.}
+\item{sampler}{Outer MCMC sampler: \code{"chees_hmc"} (default; \code{\link{lumos_chees_hmc}()}) or \code{"mala"} (\code{\link{lumos_batched_mala}()}). \code{"ghmc"} and \code{"meads"} (lumos 0.7.1) were removed in 0.7.2.}
 \item{n_chains}{Number of parallel chains.}
 \item{n_warmup}{Number of warmup iterations.}
 \item{n_samples}{Number of post-warmup draws per chain.}
@@ -149,6 +151,15 @@ lumos_callback_mode_check(spread = 2, mass = 1e-3, chunk = 1000L)
 \item{name}{Callback name.}
 \item{every}{Logging interval in evaluations.}
 \item{extra}{Extra quadrature points per dimension for \code{lumos_callback_quad_check()}.}
+
+\item{warn_se}{\code{lumos_callback_quad_check()} warns when the estimates would move by more than this many standard errors.}
+
+\item{warn_f}{Without standard errors, \code{lumos_callback_quad_check()} warns when the objective changes by more than this.
+It always warns when the information matrix is not positive definite, since the move cannot be measured in SE then.}
+
+\item{warn}{\code{FALSE}: only record, never warn. The record \code{fit$records$quad_check} holds \code{value_change},
+\code{se} (\code{"ok"}, \code{"not positive definite"} or \code{"not computed (se = FALSE)"}), \code{shift_se},
+\code{shift_maha} and \code{warned}.}
 \item{spread}{Mode-search perturbation distance for \code{lumos_callback_mode_check()}.}
 \item{mass}{Relative Laplace mass threshold for flagging secondary modes.}
 \item{per_unit, kind, scale}{Node layout for \code{lumos_nodes()}: per-unit node sets, \code{"rnorm"} or \code{"halton"} nodes, and the node scale.}

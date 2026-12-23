@@ -70,8 +70,10 @@ lumos_lpdf <- function() {
       pos <- lambda > 0
       ls <- w(pos, lambda, k(1))
       log_p <- w(pos, x * ln(ls) - ls - lg(x + 1), k(-Inf))
-      rest <- ln(zi * (-1) + 1)
-      w(x == 0, torch::torch_logaddexp(ln(zi) + lambda * 0, rest - lambda), rest + log_p)
+      # zi = 0 or 1: the log is taken at a safe value and -Inf put back by where (else 0 * Inf = NaN in the gradient)
+      lz <- w(zi > 0, ln(w(zi > 0, zi, k(0.5))), k(-Inf))
+      rest <- w(zi < 1, ln(w(zi < 1, zi * (-1) + 1, k(0.5))), k(-Inf))
+      w(x == 0, torch::torch_logaddexp(lz + lambda * 0, rest - lambda), rest + log_p)
     },
     dnegbin = function(x, prob, size) {
       ps <- p_in(prob)
@@ -144,7 +146,7 @@ lumos_links <- function() {
     phi = function(x) t_ndtr(x), iprobit = function(x) t_ndtr(x),
     probit = function(p) torch::torch_erfinv(clamp01(p) * 2 - 1) * sqrt(2),
     icloglog = function(x) torch::torch_expm1(torch::torch_exp(x)$neg())$neg(),
-    cloglog = function(p) torch::torch_log(torch::torch_log1p(p$neg())$neg()),
+    cloglog = function(p) torch::torch_log(torch::torch_log1p(clamp01(p)$neg())$neg()),
     step = function(x) f64(x >= 0), nimStep = function(x) f64(x >= 0),
     log_mix = function(p, lp1, lp2) {
       pt <- clamp01(p)
@@ -164,10 +166,14 @@ lumos_links <- function() {
       nz2 <- torch::torch_abs(a2) > 1e-6
       s1 <- w(nz1, a1, k(1))
       s2 <- w(nz2, a2, k(1))
-      pos <- w(nz1, w(a1 > 0, torch::torch_expm1(s1 * x) / s1,
-        torch::torch_log(torch::torch_clamp((s1 * x) * (-1) + 1, min = 1e-12))$neg() / s1), x)
-      neg <- w(nz2, w(a2 > 0, torch::torch_expm1((s2 * x)$neg())$neg() / s2,
-        torch::torch_log(torch::torch_clamp(s2 * x + 1, min = 1e-12)) / s2), x)
+      # each half sees only its own side of x (0 on the other): the branch not taken cannot overflow, so its gradient
+      # stays 0 and not 0 * Inf = NaN
+      xp <- w(x >= 0, x, k(0))
+      xn <- w(x >= 0, k(0), x)
+      pos <- w(nz1, w(a1 > 0, torch::torch_expm1(s1 * xp) / s1,
+        torch::torch_log(torch::torch_clamp((s1 * xp) * (-1) + 1, min = 1e-12))$neg() / s1), xp)
+      neg <- w(nz2, w(a2 > 0, torch::torch_expm1((s2 * xn)$neg())$neg() / s2,
+        torch::torch_log(torch::torch_clamp(s2 * xn + 1, min = 1e-12)) / s2), xn)
       w(x >= 0, pos, neg)
     }
   )

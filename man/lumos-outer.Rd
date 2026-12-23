@@ -50,6 +50,8 @@ shift and the parameter change are below \code{tol}.
 \code{lumos_mem_budget()} returns a memory budget in bytes: \code{override} when given, otherwise a quarter of
 the available memory (respecting the address-space limit), at least 2.5e8, and 4e9 when it cannot be read.
 
+On macOS the libtorch of R torch lets the thread count be set only once, before any parallel work: there
+\code{lumos_local_threads()} may have no effect, or the count may not be restored on exit.
 \code{lumos_local_threads()} sets the torch thread count for the calling function and restores it on exit;
 it does nothing when \code{n} is \code{NULL} or already in effect.
 }

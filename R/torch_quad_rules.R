@@ -96,6 +96,10 @@ lumos_ghq_nd <- function(d, points = 7L, rule = c("auto", "tensor"),
 #' @export
 # documented in the hand-written group page; @noRd keeps roxygen from adding a duplicate Rd
 #' @noRd
+lumos_halton <- function(n, d) {
+  .Call(C_lumos_halton_, as.integer(n), as.integer(d))
+}
+
 lumos_sobol <- function(n, d, scramble = TRUE, seed = 0L) {
   .Call(C_lumos_sobol_, as.integer(n), as.integer(d), isTRUE(scramble), as.integer(seed))
 }

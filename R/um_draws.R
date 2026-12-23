@@ -1,6 +1,6 @@
 # exp-advb：外層參數的 Preconditioned Batched MALA / ChEES-HMC 抽樣（2026-12-20）
 #
-# 接 lumos_batched_mala() 或 lumos_chees_hmc()：
+# 接 lumos_chees_hmc()（預設）或 lumos_batched_mala()。只留這兩種（TE339，2026-12-21）：GHMC 與 MEADS 試過後移除。
 #   1. 以 lumos_fit(se = TRUE) 的外層參數估計值為起點、vcov 為預條件矩陣（Cholesky 白化）。
 #   2. 每條鏈各自維護獨立的眾數快取（避免多條鏈互相覆蓋 Comp::u 與 ψ 層暖啟動起點）。C++ 引擎只錄一次帶：
 #      第 1 條鏈建引擎，其餘用 lumos_unit_marginal_clone() 複製（共用步驟與資料，各自一份快取）。
@@ -12,8 +12,11 @@ lumos_draws <- function(fit, sampler = c("chees_hmc", "mala"), n_chains = 16L, n
                       step_size = 0.25, target_accept = NULL, precond = NULL, init_sd = 0.2,
                       seed = 1L, threads = NULL, natural = TRUE, units = FALSE, unit_draws = 100L, trace = FALSE, ...) {
   if (!inherits(fit, "lumos_fit")) stop("lumos_draws: `fit` must be an lumos_fit object from lumos_fit()", call. = FALSE)
+  if (identical(sampler, "ghmc") || identical(sampler, "meads")) {
+    stop("lumos_draws: sampler = \"", sampler, "\" was removed in lumos 0.7.2; use \"chees_hmc\" (default) or \"mala\"", call. = FALSE)
+  }
   sampler <- match.arg(sampler)
-  sampler_fn <- if (sampler == "mala") lumos_batched_mala else lumos_chees_hmc
+  sampler_fn <- switch(sampler, mala = lumos_batched_mala, chees_hmc = lumos_chees_hmc)
   spec <- fit$spec
   psi <- spec$psi
   th <- setdiff(names(fit$par), psi)
@@ -33,14 +36,14 @@ lumos_draws <- function(fit, sampler = c("chees_hmc", "mala"), n_chains = 16L, n
   # 取出模式與資料，並重建與 fit 相同節點設定的獨立每鏈引擎
   if (um_is_fun_model(spec$module)) {
     lj <- spec$module$lj
-    prior <- spec$module$prior
-    data <- spec$module$data
+    prior <- um_prior_f64(spec$module$prior)
+    data <- fit$data %||% spec$module$data   # the data the fit used (lumos_fit(spec, data = ) may differ from the module's)
     lo <- spec$module$lower
     hi <- spec$module$upper
   } else {
     m <- fit$module
     lj <- um_functional(m)
-    prior <- um_functional_prior(m)
+    prior <- um_prior_f64(um_functional_prior(m))
     data <- fit$data
     lo <- NULL
     hi <- NULL
@@ -86,7 +89,8 @@ lumos_draws <- function(fit, sampler = c("chees_hmc", "mala"), n_chains = 16L, n
   use_batch <- spec$d > 0L && identical(fit$backend, "cpp") && n_chains > 1L && threads > 1L &&
     n_chains >= max(2L, as.integer(ceiling(threads / 2))) &&
     exists("lumos_unit_marginal_batch", envir = asNamespace("lumos"), inherits = FALSE)
-  make_one <- function() {
+  make_one <- function(batch = NULL) {
+    ub <- batch %||% use_batch
     if (spec$d == 0L) {
       eng <- um_engine_d0(lj = lj, data = data, prior = prior, n_unit = n)
       if (length(psi)) return(um_psi(eng, psi, hess = "exact"))
@@ -97,8 +101,8 @@ lumos_draws <- function(fit, sampler = c("chees_hmc", "mala"), n_chains = 16L, n
     }
     if (identical(fit$backend, "cpp")) {
       # 跨鏈平行時，每條鏈內部用單執行緒與連續大塊（用未被 threads 切碎的 chunk_orig），並對所有 d >= 1 套用單位×節點記憶體上限
-      ck <- if (use_batch) min(max(fit$chunk_orig %||% 2000L, 1L), n) else chunk
-      thr_one <- if (use_batch) 1L else threads
+      ck <- if (ub) min(max(fit$chunk_orig %||% 2000L, 1L), n) else chunk
+      thr_one <- if (ub) 1L else threads
       if (spec$d > 0L && !is.null(nd$K) && !is.null(nd$M)) {
         cell_cap <- if (isTRUE(nd$per_unit)) {
           if (thr_one > 1L) 32768L else 65536L
@@ -107,7 +111,7 @@ lumos_draws <- function(fit, sampler = c("chees_hmc", "mala"), n_chains = 16L, n
         }
         ck <- max(1L, min(ck, as.integer(cell_cap %/% max(1L, as.integer(nd$K * nd$M)))))
       }
-      e <- tryCatch(lumos_um_engine(lj, data, spec$d, nd, fit$par, psi = psi, chunk = ck, prior = prior, threads = thr_one), error = \(e) NULL)
+      e <- tryCatch(lumos_um_engine(lj, data, spec$d, nd, fit$par, psi = psi, chunk = ck, prior = prior, threads = thr_one, n_class = spec$n_class %||% 1L), error = \(e) NULL)
       if (!is.null(e)) return(e)
     }
     eng <- um_engine(lj, data, n, spec$d, nd, chunk = chunk, prior = prior)
@@ -136,8 +140,18 @@ lumos_draws <- function(fit, sampler = c("chees_hmc", "mala"), n_chains = 16L, n
       s0_t <- vec_fn(fit$par[psi])$detach()
       lapply(seq_len(n_chains), \(c) s0_t)
     }
-    p_fixed_t <- if (D < n_full) torch_tensor(x0_full, dtype = dt64()) else NULL
-    num_t <- function(t) as.numeric(t$detach())
+    p_fixed_t <- if (D < n_full) torch_tensor(x0_full, dtype = dt64())$clone() else NULL
+    # values and gradients of all chains in two conversions to R instead of two per chain (TE344)
+    take_fg <- function(res_b, n_min) {
+      ok <- vapply(res_b, \(rk) !is.null(rk) && length(rk) >= n_min, logical(1))
+      if (!any(ok)) return(list(ok = ok))
+      f <- rep(NA_real_, length(ok))
+      f[ok] <- as.numeric(torch_stack(lapply(res_b[ok], \(rk) rk[[1L]]$reshape(-1L)[1L]))$detach())
+      gm <- as.matrix(torch_stack(lapply(res_b[ok], \(rk) rk[[2L]]$reshape(-1L)))$detach())
+      g <- matrix(NA_real_, length(ok), ncol(gm))
+      g[ok, ] <- gm
+      list(ok = ok, f = f, g = g)
+    }
     val_grad_fn <- function(z_mat) {
       C <- nrow(z_mat)
       lp <- rep(-Inf, C)
@@ -152,23 +166,22 @@ lumos_draws <- function(fit, sampler = c("chees_hmc", "mala"), n_chains = 16L, n
       if (length(idx) == 0L) return(list(lp = lp, grad = gr))
 
       if (is.null(p_fixed_t)) {
-        z_t <- torch_tensor(z_mat, dtype = dt64())$clone()
-        p_list <- lapply(idx, \(c) z_t[c, ])
+        z_t <- torch_tensor(if (length(idx) == C) z_mat else z_mat[idx, , drop = FALSE], dtype = dt64())$clone()   # 1 chain or 1 parameter: an n x 1 matrix is borrowed, not copied
+        p_list <- torch::torch_unbind(z_t, 1L)
       } else {
         p_list <- lapply(idx, \(c) torch_tensor(full_x(z_mat[c, ]), dtype = dt64())$clone())
       }
 
       if (q_psi == 0L) {
         res_b <- lumos_unit_marginal_batch(um_fns[idx], "fgp", p_list, threads = threads)
-        for (k in seq_along(idx)) {
+        fg <- take_fg(res_b, 2L)
+        for (k in which(fg$ok)) {
           c <- idx[k]
-          rk <- res_b[[k]]
-          if (is.null(rk) || length(rk) < 2L) next
-          fv <- num_t(rk[[1L]])
-          gv <- num_t(rk[[2L]])
-          if (!is.finite(fv) || any(!is.finite(gv[i_free]))) next
+          fv <- fg$f[k]
+          gv <- fg$g[k, i_free]
+          if (!is.finite(fv) || any(!is.finite(gv))) next
           lp[c] <- -fv
-          gr[c, ] <- -gv[i_free]
+          gr[c, ] <- -gv
         }
         return(list(lp = lp, grad = gr))
       }
@@ -176,16 +189,15 @@ lumos_draws <- function(fit, sampler = c("chees_hmc", "mala"), n_chains = 16L, n
       # ψ 層：每條鏈在 C++ 獨立完成阻尼 Newton + 回溯線搜尋 + outer + cross（零解包、無 R 鎖步等待）
       s_list <- s_cache[idx]
       res_b <- lumos_unit_marginal_batch(um_fns[idx], "laplace_psi", p_list, s_list, threads = threads)
-      for (k in seq_along(idx)) {
+      fg <- take_fg(res_b, 3L)
+      for (k in which(fg$ok)) {
         c <- idx[k]
-        rk <- res_b[[k]]
-        if (is.null(rk) || length(rk) < 3L) next
-        fv <- num_t(rk[[1L]])
-        gv <- num_t(rk[[2L]])
-        if (!is.finite(fv) || any(!is.finite(gv[i_free]))) next
+        fv <- fg$f[k]
+        gv <- fg$g[k, i_free]
+        if (!is.finite(fv) || any(!is.finite(gv))) next
         lp[c] <- -fv
-        gr[c, ] <- -gv[i_free]
-        s_cache[[c]] <- rk[[3L]]$detach()
+        gr[c, ] <- -gv
+        s_cache[[c]] <- res_b[[k]][[3L]]$detach()
       }
       list(lp = lp, grad = gr)
     }
@@ -255,7 +267,7 @@ lumos_draws <- function(fit, sampler = c("chees_hmc", "mala"), n_chains = 16L, n
       at <- 0L
       for (nm in th) {
         k <- cur[[nm]]$numel()
-        cur[[nm]] <- xv$narrow(1L, at + 1L, k)$reshape(cur[[nm]]$shape)
+        cur[[nm]] <- xv[(at + 1L):(at + k)]$reshape(cur[[nm]]$shape)  # a slice: vmap has no batching rule for narrow(Tensor start)
         at <- at + k
       }
       torch_cat(lapply(unname(nat_fn(cur)), \(t) t$reshape(-1L)))
@@ -295,7 +307,12 @@ lumos_draws <- function(fit, sampler = c("chees_hmc", "mala"), n_chains = 16L, n
     psi_draws <- if (has_psi) matrix(NA_real_, nrow = M_u, ncol = q_psi_u) else NULL
     pu <- isTRUE(nd$per_unit)
     e1 <- chain_eng[[1L]]
-    sir_cpp <- if (identical(e1$backend, "lumos_cpp") && is.function(e1$um_fn) && is.function(e1$vec) && "unit_sir" %in% names(um_modes) &&
+    # the chains ran one thread each (cross-chain batch); the unit loop is one engine at a time, so it gets the threads
+    if (use_batch && identical(e1$backend, "lumos_cpp")) e1 <- make_one(batch = FALSE)
+    # Laplace (one node at the mode): resampling one node would give the mode itself. Draw from the Gaussian
+    # approximation instead, u = mode + A eps (the R path below)
+    lap_draw <- !pu && nd$K == 1L && spec$d > 0L
+    sir_cpp <- if (!lap_draw && identical(e1$backend, "lumos_cpp") && is.function(e1$um_fn) && is.function(e1$vec) && "unit_sir" %in% names(um_modes) &&
       isTRUE(getOption("lumos.unit_cpp", TRUE))) {
       function(cur, U) e1$um_fn("unit_sir", e1$vec(cur[e1$th]), if (length(e1$psi)) e1$vec(cur[e1$psi]), U)[[1L]]
     }
@@ -312,7 +329,7 @@ lumos_draws <- function(fit, sampler = c("chees_hmc", "mala"), n_chains = 16L, n
           # ψ | φ ~ N(ψ̂(φ), H^{-1})：H 是 ψ 的條件負對數 Hessian，H = L Lᵀ，ψ = ψ̂ + L^{-T} ε。
           # 解不出 ψ̂ 或 H 不正定的那一抽記 NA（不沿用上一抽）；psi_cur 只當下一次 Newton 的暖啟動起點
           cur[psi] <- psi_cur
-          r_psi <- tryCatch(chain_eng[[1L]]$eval(cur, grad = FALSE), error = \(e) NULL)
+          r_psi <- tryCatch(e1$eval(cur, grad = FALSE), error = \(e) NULL)
           ok <- !is.null(r_psi) && !is.null(r_psi$par) && is.finite(r_psi$f) && !is.null(r_psi$H)
           if (ok) {
             psi_cur <- lapply(r_psi$par[psi], \(t) t$detach()$clone())
@@ -352,6 +369,11 @@ lumos_draws <- function(fit, sampler = c("chees_hmc", "mala"), n_chains = 16L, n
           len <- min(chunk, n - a + 1L)
           dat_c <- lapply(data, \(t) t$narrow(1L, a, len))
           e <- with_enable_grad(um_solve(lj, cur, torch_zeros(c(len, spec$d), dtype = dt64()), dat_c, k = 0L))
+          if (lap_draw) {
+            eps <- torch_randn(c(len, spec$d), dtype = dt64())
+            u_draws[idx_m, a:(a + len - 1L), ] <- as.matrix((e$c$detach() + torch_einsum("nj,nkj->nk", list(eps, e$A$detach())))$cpu())
+            next
+          }
           torch::with_no_grad({
             if (pu) {
               ndc <- if (isTRUE(nd$lazy)) um_nodes_at(nd, a:(a + len - 1L)) else list(z = nd$z$narrow(1L, a, len), logw = nd$logw$narrow(1L, a, len))
