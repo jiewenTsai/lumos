@@ -4,22 +4,28 @@
 \alias{lumos_tape}
 \title{Record a function once and replay it from C++}
 \usage{
-lumos_tape(f, inputs, check = TRUE, tol = 1e-10)
+lumos_tape(f, inputs, check = TRUE, tol = 1e-10, check_inputs = NULL)
 }
 \arguments{
 \item{f}{An R function of tensors returning one tensor or an unnamed list of tensors.}
 
 \item{inputs}{A list of tensors: the arguments of `f`.}
 
-\item{check}{Compare the replay with `f` at `inputs` (value, and the gradient
-with respect to inputs that require grad) to a relative `tol`.}
+\item{check}{Compare the replay with `f` (value, and the gradient with respect to inputs that require grad) to a
+relative `tol`: at `inputs`, at a second point of the same shapes (the floating-point inputs moved by about
+0.1 percent; skipped when `f` itself fails there), at every element of `check_inputs`, and later at the first
+replay with input shapes or dtypes not compared before (values only).}
 
 \item{tol}{Relative tolerance of the check.}
+
+\item{check_inputs}{`NULL`, or a list of further input lists (each like `inputs`, possibly of other shapes) at
+which the replay is compared with `f` when `check` is `TRUE`.}
 }
 \value{
 A function of the same arguments as `f` that replays the tape (returning a tensor or a list, as `f`
-  does), with attributes `n_ops` (operators replayed), `n_recorded`, `n_folded`, `n_dead` and `ops`. An error
-  says why when the recording cannot be replayed or the check fails.
+  does), with attributes `n_ops` (operators replayed), `n_recorded`, `n_folded`, `n_dead`, `ops` and `checked`
+  (the comparisons made at the recording). An error says why when the recording cannot be replayed or a check
+  fails.
 }
 \description{
 `lumos_tape(f, inputs)` evaluates `f(inputs[[1]], inputs[[2]], ...)` once in
@@ -30,8 +36,41 @@ in the eager run, so gradients and higher derivatives of the replay work as
 usual.
 }
 \details{
-Like any trace, the tape keeps the control flow and every scalar read in R
-(for example with `$item()`) of the recording run, and tensors that are not
-inputs are kept as constants. Check the replay against `f` (values and
-gradients) before relying on it; `check` does that at the recording inputs.
+Like any trace, the tape keeps the control flow of the recording run, and
+tensors that are not inputs are kept as constants. A failure is an error,
+not a wrong number, as far as the tape can tell:
+\itemize{
+  \item Reading the value of a tensor that depends on the inputs back into R
+    stops the recording, since R code may branch on it: `$item()`,
+    `as.numeric()`, `as.double()`, `as.integer()`, `as.logical()`,
+    `as.array()`, `as.matrix()` and `as_array()`. Values of constants may be
+    read. A read made inside the R code of torch itself is not seen.
+  \item An input-dependent operator that writes into a constant sharing
+    memory with another constant that was read stops the recording
+    (`clone()` the constant first).
+  \item Random operators (`torch_randn()`, `torch_rand_like()`, ...) are
+    replayed, so every replay draws again from the torch generator, as `f`
+    does.
+  \item The unary minus `-x`, `torch_zeros_like(x)`, `torch_ones_like(x)`
+    and the other `_like` functions follow the shape of `x` in the replay.
+}
+
+What the tape cannot see is a \emph{size} read in R. `length(x)`, `dim(x)`,
+`x$shape`, `x$size()`, `nrow(x)` and a tensor created from them
+(`torch_zeros(length(x))`, `x$view(c(dim(x)[1], -1))`) put the number of the
+recording run into the tape: `x$sum() / length(x)` divides by the recorded
+length for ever. At the recorded shapes that is correct. At other shapes it
+is not, and nothing may fail. So with `check = TRUE` the replay is compared
+with `f` the first time it is called with input shapes (or dtypes) it has
+not been compared at, and an error says so when they differ; that call runs
+`f` once. Write `x$mean()`, `x$sum(dim)`, `torch_zeros_like(x)`,
+`x$new_zeros()`, `x$flatten(start_dim = 2)` and the like for a tape that is
+to be replayed at several shapes, and give such shapes in `check_inputs`.
+
+Also not supported: control flow that depends on the inputs in any way the
+list above does not catch (an `if` on a size, a loop whose length is a size,
+`tryCatch()` around a torch error), R side effects, and a function whose
+result depends on state outside its arguments that changes between calls.
+With `check = FALSE` none of the comparisons is made, at the recording or
+later.
 }

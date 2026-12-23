@@ -17,9 +17,23 @@
 //
 // Like any trace, the tape fixes the control flow of the recording run. As
 // RTMB refuses `if` on an advector, the recording fails when the value of an
-// input-dependent tensor goes back to R (e.g. $item()), since R code may branch
-// on it. Values read from constants are safe and are folded. The caller should
-// still check the replay against the eager function.
+// input-dependent tensor goes back to R, since R code may branch on it:
+// $item() is seen here (aten::item returns a number); as.numeric(), as_array()
+// and the other R conversions call no operator, so lumos_tape() guards them on
+// the R side with core_tape_is_dyn(). Values read from constants are safe and
+// are folded. What cannot be seen at all is a size read in R (length(x),
+// dim(x), x$shape): the tape keeps the number. lumos_tape() therefore compares
+// the replay with the function at a second point, and again the first time it
+// is replayed at input shapes it has not seen (core_tape_run(guard)).
+//
+// A tensor is recognised by its TensorImpl, and failing that by its storage
+// and geometry. The second rule is needed because the factory wrappers that R
+// torch calls (torch::zeros_like, ones_like, randn, ...; the unary minus of R
+// torch is zeros_like(x) - x) hand back a shallow copy of the operator's
+// result whenever something else still holds it, and the recorder does: the
+// copy has a new TensorImpl on the same storage. Without the rule the copy was
+// taken for a constant (its shape and values frozen) and the operator that
+// made it was dropped as unused.
 
 // libtorch is a release build: RecordFunction has debug-only members under
 // !NDEBUG, so this file must see the same layout.
@@ -107,9 +121,14 @@ struct Tape {
   std::vector<int> out_slots;
   std::vector<char> const_written;  // per const index: a replayed operator writes into it (clone before use)
   std::string error;  // non-empty: the recording cannot be replayed
+  // input shapes and dtypes at which the replay has been compared with the function (the first is the recording).
+  // Only read and written by core_tape_run / core_tape_seen, which R calls from one thread.
+  std::vector<std::vector<std::vector<int64_t>>> seen;
   // recording state
   std::unordered_map<c10::TensorImpl*, int> slot_of;
   std::vector<at::Tensor> keep;  // keep[s] is the tensor of slot s; keeps TensorImpl addresses from being reused
+  std::vector<at::Tensor> alias_keep;  // shallow copies recognised by storage: kept for the same reason
+  std::unordered_map<const void*, std::vector<int>> slots_of_storage;  // per StorageImpl: the slots on it, oldest first
   std::vector<char> dyn;         // per slot
   std::vector<char> captured;    // per slot: already in consts
   std::unordered_set<const void*> written_storage;  // storages of static tensors that dynamic operators write into
@@ -121,23 +140,52 @@ struct Tape {
 thread_local Tape* g_rec = nullptr;
 thread_local at::CallbackHandle g_handle = 0;
 
+const void* storage_of(const at::Tensor& x) {
+  return x.has_storage() ? static_cast<const void*>(x.storage().unsafeGetStorageImpl()) : nullptr;
+}
+
 int new_slot(Tape* t, const at::Tensor& x, bool dyn) {
   int s = t->n_slots++;
   t->slot_of[x.unsafeGetTensorImpl()] = s;
   t->keep.push_back(x);
   t->dyn.push_back(dyn ? 1 : 0);
   t->captured.push_back(0);
+  if (const void* st = storage_of(x)) t->slots_of_storage[st].push_back(s);
   return s;
+}
+
+// the same elements of the same storage, read the same way
+bool same_view(const at::Tensor& a, const at::Tensor& b) {
+  return a.layout() == at::kStrided && b.layout() == at::kStrided && a.scalar_type() == b.scalar_type() &&
+         a.storage_offset() == b.storage_offset() && a.sizes() == b.sizes() && a.strides() == b.strides();
 }
 
 int slot_for_input(Tape* t, const at::Tensor& x) {
   auto it = t->slot_of.find(x.unsafeGetTensorImpl());
   if (it != t->slot_of.end()) return it->second;
+  // A TensorImpl the recorder has not seen. If it is a shallow copy of a tensor it has seen (same storage, same
+  // geometry: see the note at the top), it is that tensor: take the newest slot on the storage with that geometry,
+  // which holds the value after any in-place operator.
+  if (const void* st = storage_of(x)) {
+    auto f = t->slots_of_storage.find(st);
+    if (f != t->slots_of_storage.end()) {
+      bool any_dyn = false;
+      for (auto r = f->second.rbegin(); r != f->second.rend(); ++r) {
+        if (same_view(t->keep[*r], x)) {
+          t->slot_of[x.unsafeGetTensorImpl()] = *r;
+          t->alias_keep.push_back(x);
+          return *r;
+        }
+        any_dyn = any_dyn || t->dyn[*r];
+      }
+      // shares memory with an input-dependent tensor, but no recorded operator made this view of it: as a constant
+      // it would freeze values that depend on the inputs
+      if (any_dyn && t->error.empty()) {
+        t->error = "an operator read a view of an input-dependent tensor that no recorded operator made";
+      }
+    }
+  }
   return new_slot(t, x, false);  // a constant: data or a tensor made outside the recorded operators
-}
-
-const void* storage_of(const at::Tensor& x) {
-  return x.has_storage() ? static_cast<const void*>(x.storage().unsafeGetStorageImpl()) : nullptr;
 }
 
 // Copy the current value of static slot s into the constants. Called when a dynamic operator first reads it
@@ -221,7 +269,18 @@ std::unique_ptr<at::ObserverContext> on_start(const at::RecordFunction& fn) {
         capture(t, s);
         if (a.written) {
           const void* st = storage_of(t->keep[s]);
-          if (st) t->written_storage.insert(st);
+          if (st) {
+            // A constant that was read earlier through another tensor on this storage is already in the constants
+            // with the value before the write: the replay would not see the write through it (capture() refuses the
+            // other order, a read after the write).
+            for (int o : t->slots_of_storage[st]) {
+              if (o != s && t->captured[o] && t->error.empty()) {
+                t->error = "an input-dependent operator writes into a constant that shares memory with a constant "
+                           "read earlier (" + c10::toString(*name) + "); clone() the constant before writing into it";
+              }
+            }
+            t->written_storage.insert(st);
+          }
         }
       }
     }
@@ -289,7 +348,9 @@ void compile(Tape* t) {
       op.live = false;
       continue;
     }
-    bool any_write = false;
+    // a random operator is kept even when nothing uses its result: it moves the generator, and the replay must leave
+    // the generator where the function leaves it
+    bool any_write = is_random(op.handle.operator_name().name);
     for (const Arg& a : op.args) any_write = any_write || a.written;
     bool used = any_write;
     for (const Out& o : op.outs)
@@ -324,6 +385,32 @@ void compile(Tape* t) {
   t->rec.clear();
 }
 
+// The sizes and dtype of each input, as kept in Tape::seen.
+std::vector<std::vector<int64_t>> shape_sig(const std::vector<at::Tensor>& in) {
+  std::vector<std::vector<int64_t>> sg;
+  sg.reserve(in.size());
+  for (const at::Tensor& x : in) {
+    std::vector<int64_t> one(x.sizes().begin(), x.sizes().end());
+    one.push_back(-1 - (int64_t)x.scalar_type());
+    sg.push_back(std::move(one));
+  }
+  return sg;
+}
+// the same test without building the signature (every guarded replay makes it)
+bool shape_seen(const Tape* t, const std::vector<at::Tensor>& in) {
+  for (const auto& k : t->seen) {
+    if (k.size() != in.size()) continue;
+    bool same = true;
+    for (size_t i = 0; i < in.size() && same; ++i) {
+      const auto sz = in[i].sizes();
+      const auto& one = k[i];
+      same = one.size() == sz.size() + 1 && one.back() == -1 - (int64_t)in[i].scalar_type();
+      for (size_t j = 0; j < sz.size() && same; ++j) same = one[j] == sz[j];
+    }
+    if (same) return true;
+  }
+  return false;
+}
 }  // namespace
 
 void* core_tape_begin(const std::vector<void*>& inputs) {
@@ -331,6 +418,11 @@ void* core_tape_begin(const std::vector<void*>& inputs) {
   auto* t = new Tape();
   t->n_inputs = (int)inputs.size();
   for (void* p : inputs) new_slot(t, from_raw::Tensor(p), true);
+  {
+    std::vector<at::Tensor> in;
+    for (void* p : inputs) in.push_back(from_raw::Tensor(p));
+    t->seen.push_back(shape_sig(in));
+  }
   t->grad_at_begin = c10::GradMode::is_enabled();
   g_rec = t;
   g_handle = at::addThreadLocalCallback(at::RecordFunctionCallback(&on_start, &on_end)
@@ -366,6 +458,9 @@ std::string core_tape_end(void* h, const std::vector<void*>& outputs) {
   t->slot_of.clear();
   t->keep.clear();
   t->keep.shrink_to_fit();
+  t->alias_keep.clear();
+  t->alias_keep.shrink_to_fit();
+  t->slots_of_storage.clear();
   t->rec.clear();
   t->written_storage.clear();
   return t->error;
@@ -708,10 +803,30 @@ std::vector<at::Tensor> tape_replay_hoisted(void* h, const std::vector<at::Tenso
   return res;
 }
 
-std::vector<void*> core_tape_run(void* h, const std::vector<void*>& inputs) {
+// Has the replay been compared with the function at the shapes and dtypes of these inputs? mark: now it has.
+bool core_tape_seen(void* h, const std::vector<void*>& inputs, bool mark) {
+  auto* t = static_cast<Tape*>(h);
+  std::vector<at::Tensor> in;
+  for (void* p : inputs) in.push_back(from_raw::Tensor(p));
+  if (shape_seen(t, in)) return true;
+  if (mark) t->seen.push_back(shape_sig(in));
+  return false;
+}
+
+// guard: when the inputs have shapes or dtypes at which the replay has not been compared with the function, nothing is
+// run and *unseen is set (lumos_tape() then makes the comparison; a size read in R during the recording is a number in
+// the tape, and a replay at another size can be wrong without an error).
+std::vector<void*> core_tape_run(void* h, const std::vector<void*>& inputs, bool guard, bool* unseen) {
   std::vector<at::Tensor> in;
   for (void* p : inputs) in.push_back(from_raw::Tensor(p));
   std::vector<void*> res;
+  if (unseen) *unseen = false;
+  if (guard) {
+    if (!shape_seen(static_cast<Tape*>(h), in)) {
+      if (unseen) *unseen = true;
+      return res;
+    }
+  }
   for (const at::Tensor& y : tape_replay(h, in)) res.push_back(make_raw::Tensor(y));
   return res;
 }
@@ -720,8 +835,18 @@ std::vector<void*> core_tape_run(void* h, const std::vector<void*>& inputs) {
 int core_tape_is_dyn(void* x) {
   Tape* t = g_rec;
   if (!t) return -1;
-  auto it = t->slot_of.find(from_raw::Tensor(x).unsafeGetTensorImpl());
-  return it != t->slot_of.end() && t->dyn[it->second] ? 1 : 0;
+  const at::Tensor& v = from_raw::Tensor(x);
+  auto it = t->slot_of.find(v.unsafeGetTensorImpl());
+  if (it != t->slot_of.end()) return t->dyn[it->second] ? 1 : 0;
+  // not a tensor the recorder has seen: it still depends on the inputs when it shares memory with one that does
+  // (a shallow copy, see slot_for_input)
+  if (const void* st = storage_of(v)) {
+    auto f = t->slots_of_storage.find(st);
+    if (f != t->slots_of_storage.end())
+      for (int s : f->second)
+        if (t->dyn[s]) return 1;
+  }
+  return 0;
 }
 
 void core_tape_free(void* h) {

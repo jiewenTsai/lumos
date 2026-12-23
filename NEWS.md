@@ -9,8 +9,31 @@
   `torch::install_torch()`.
 
 - The regularized incomplete beta and gamma functions (`t_betainc()`, `t_gammainc()`, `t_gammaincc()`) are
-  rewritten from the formulas of the DLMF (8.17.22, 8.9.2, 8.11.4) around one continued fraction routine. Values
-  and gradients agree with the previous code to 1e-14.
+  rewritten from the formulas of the DLMF (8.17.22, 8.9.2, 5.11.1) around one continued fraction routine, and are
+  now accurate for large shape parameters. The previous code lost accuracy there without a message: `gammainc` at
+  a = x = 1e8 was off by 2.5e-8 and at a = x = 1e10 gave 0.34 for 0.50; `betainc` at a = b = 1e9 was off by 7.2e-6.
+  Against `pbeta()` and `pgamma()` of R 4.5 on a grid of shapes from 1e-3 to 1e10, the largest relative error at
+  well-conditioned points (condition number below 450) is 3.9e-13. In the far tails of large shapes the result moves
+  by more than that when x moves by one unit in the last place; see `?t_betainc`. A point where the continued
+  fraction does not converge gives `NaN` with a warning (none was found up to shapes of 1e15).
+- `t_betainc()`, `t_gammainc()`, `t_gammaincc()` and `t_stdtr()` stop with a clear error for a tensor that is not on
+  the CPU. They read CPU memory directly, and used to fail with an unrelated message (MPS) or were not safe.
+- `lumos_tape()` no longer gives wrong numbers silently in the cases found by a review:
+  - reading a value that depends on the inputs back into R (`as.numeric()`, `$item()`, `as_array()` and the like)
+    stops the recording, since R code may branch on it;
+  - random operators are replayed, so each replay draws again (they used to be frozen at the recorded draw);
+  - the unary minus and the `_like` factories follow the shape of the input in the replay;
+  - a size read in R (`length(x)`, `dim(x)`) cannot be seen by the tape, so with `check = TRUE` the first replay at
+    input shapes not seen before is compared with `f`, and an error says so when they differ.
+  New argument `check_inputs` (further inputs, possibly of other shapes, to compare at) and attribute `checked`.
+  `?lumos_tape` lists what is not supported.
+- `backend = "cpp"` now stops with the reason when the C++ engine cannot run the model. With the default
+  `backend = "auto"` the R engine is still used, with one warning that gives the reason. The fit used to fall back
+  silently, several times slower.
+- With `threads` above 1 on macOS a fit no longer prints "Cannot set number of intraop threads" (35 lines for one
+  fit). The libtorch of R torch on macOS lets the number be set only once, so lumos does not touch it there.
+- `lumos_tape_mermaid()` and `lumos_tape_dot()` draw the edges (their pattern did not match the lines of the tape)
+  and have a help page.
 - `inst/COPYRIGHTS` lists the work of other authors that lumos includes (JSON for Modern C++, the Sobol direction
   numbers of Joe and Kuo), with their licences. `src/lumos_sobol.cpp` carries the licence of the direction numbers.
 
@@ -56,7 +79,7 @@
   headers.
 - lumos' own C++ is compiled with `-ffp-contract=off` when the compiler takes it, so the Halton points are the same bit
   for bit on arm64 (no fused multiply-add). libtorch is not affected.
-- `lumos_local_threads()` does not register a restore when the thread count could not be set (libtorch on macOS lets it
+- `lumos_local_threads()` does not set the thread count where it could not be set back (libtorch on macOS lets it
   be set only once). Three tests no longer fail on macOS for reasons of platform: the comparison with stored results uses
   a tolerance of 1e-10 off Linux x86-64, the thread test is skipped, the R-hat bound of the 8-schools check is 1.05.
 - Installation: the environment variable `LUMOS_CXXFLAGS` adds compiler flags, for a compiler that needs some to compile

@@ -32,7 +32,10 @@ SEXP lumos_add_batch_dim(SEXP, SEXP, SEXP) { return lumos_unavailable(); }
 SEXP lumos_remove_batch_dim(SEXP, SEXP, SEXP, SEXP) { return lumos_unavailable(); }
 SEXP lumos_tape_begin(SEXP) { return lumos_unavailable(); }
 SEXP lumos_tape_end(SEXP, SEXP) { return lumos_unavailable(); }
-SEXP lumos_tape_run(SEXP, SEXP) { return lumos_unavailable(); }
+SEXP lumos_tape_run(SEXP, SEXP, SEXP) { return lumos_unavailable(); }
+SEXP lumos_tape_seen(SEXP, SEXP, SEXP) { return lumos_unavailable(); }
+SEXP lumos_special_max_steps(SEXP) { return lumos_unavailable(); }
+SEXP lumos_threads_settable() { return lumos_unavailable(); }
 SEXP lumos_tape_info(SEXP) { return lumos_unavailable(); }
 SEXP lumos_tape_scope_info(SEXP, SEXP) { return lumos_unavailable(); }
 SEXP lumos_tape_is_dyn(SEXP) { return lumos_unavailable(); }
@@ -89,7 +92,10 @@ static const R_CallMethodDef call_methods[] = {
     {"lumos_remove_batch_dim", (DL_FUNC)&lumos_remove_batch_dim, 4},
     {"lumos_tape_begin", (DL_FUNC)&lumos_tape_begin, 1},
     {"lumos_tape_end", (DL_FUNC)&lumos_tape_end, 2},
-    {"lumos_tape_run", (DL_FUNC)&lumos_tape_run, 2},
+    {"lumos_tape_run", (DL_FUNC)&lumos_tape_run, 3},
+    {"lumos_tape_seen", (DL_FUNC)&lumos_tape_seen, 3},
+    {"lumos_special_max_steps", (DL_FUNC)&lumos_special_max_steps, 1},
+    {"lumos_threads_settable", (DL_FUNC)&lumos_threads_settable, 0},
     {"lumos_tape_info", (DL_FUNC)&lumos_tape_info, 1},
     {"lumos_tape_scope_info", (DL_FUNC)&lumos_tape_scope_info, 2},
     {"lumos_tape_is_dyn", (DL_FUNC)&lumos_tape_is_dyn, 1},

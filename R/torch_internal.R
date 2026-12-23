@@ -90,6 +90,16 @@ t_betainc <- function(a, b, x) {
 t_stdtr <- function(df, t) {
   df <- lumos_as_tensor(df)
   t <- lumos_as_tensor(t)
+  # t_betainc() 只支援 CPU；這裡先檢查，不然下面的 torch 運算會先丟出和裝置混用有關、看不出原因的錯誤
+  for (nm in c("df", "t")) {
+    dev <- get(nm)$device
+    if (!identical(dev$type, "cpu")) {
+      stop("lumos: t_betainc() and t_stdtr() currently support CPU float64 tensors only (other real CPU types are ",
+           "computed in float64): argument `", nm, "` is on device '", dev$type,
+           if (!is.null(dev$index) && !is.na(dev$index)) paste0(":", dev$index), "'. Move the arguments to the CPU first ($cpu()).",
+           call. = FALSE)
+    }
+  }
   # t^2 >= df: the tail I_{df / (df + t^2)}(df / 2, 1 / 2). t^2 < df: 1/2 + sign(t) / 2 * I_{t^2 / (df + t^2)}(1 / 2, df / 2),
   # accurate near 0 (the first form is 1 minus a number near 1 there). |t| < 1e-5: 1/2 + t f(0) (error O(t^3)). The inputs
   # of the branches not taken are replaced by safe values, so that their gradients (Inf at t = 0) do not give 0 * Inf = NaN

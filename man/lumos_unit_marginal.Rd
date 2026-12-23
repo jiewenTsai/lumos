@@ -23,7 +23,8 @@ lumos_unit_marginal_data(
   tol = 1e-09,
   wm = NULL,
   shift = NULL,
-  shift_scale = 1
+  shift_scale = 1,
+  n_class = 1L
 )
 
 lumos_unit_marginal_batch(fns, mode, p_list, psi_list = NULL, M_list = NULL, threads = 1L)
@@ -78,6 +79,8 @@ and keeps the general way if either differs; with one node, or few, the second a
 \item{shift}{Optional \code{[N, d]} per-unit random shift tensor in \code{(0, 1)} for lazy shifted-Halton node generation.}
 
 \item{shift_scale}{Positive scalar multiplier applied to standard-normal shifted Halton nodes (default \code{1.0}); the log proposal density weight is adjusted accordingly.}
+
+\item{n_class}{Number of latent classes (default 1). Above 1, \code{lj} must be one function vectorized over the classes: it gets nodes with a class dimension and returns one value per unit, class and node. A list of class functions is not taken together with \code{n_class > 1}.}
 
 \item{fns}{List of independent closures returned by \code{lumos_unit_marginal_data()} (or \code{lumos_unit_marginal_clone()}) to evaluate in parallel.}
 

@@ -12,6 +12,8 @@ Status: under development. The interface may still change, the package is not on
   - Special functions missing or fragile in default bindings: `t_ndtr()`, `t_log_ndtr()`, `t_ndtri()`, `t_erfcx()`, `t_logit()`, `t_xlog1py()`, `t_multigammaln()`.
   - Linear algebra helpers: `t_lu_factor()` and `t_lu_solve()` (differentiable), `t_ldl_factor()` and `t_ldl_solve()` (values only: libtorch has no derivative for the LDL solve).
   - The `t_*()` special functions call the libtorch function and keep the dtype of their input (a `float32` tensor gives `float32`). The `td_*()` densities and the bijectors convert to `float64`.
+  - `t_betainc()`, `t_gammainc()`, `t_gammaincc()` and `t_stdtr()` are lumos' own operators (libtorch has no incomplete beta, and no gradient in the shape of the incomplete gamma). They work on CPU tensors only and stop with an error for MPS, CUDA or meta tensors. `?t_betainc` gives the measured accuracy.
+  - `lumos_tape()` records a function of tensors and replays it in C++. Like any trace it keeps the control flow of the recording run; `?lumos_tape` lists what stops a recording and what the tape cannot see.
   - Safe conversion and device-propagation helpers: `td_as_f64()`, `td_as_long()`, `td_scalar()`, `td_device_of()`.
 - **Numerically Guarded Log-Densities (`torch_densities.R`)**
   - Tail-stable implementations for `td_bern_probit()`, `td_bern_cloglog()`, `td_norm_core()`, `td_norm_trunc()`, `td_norm_cens()`, `td_log_ndtr_diff_safe()`, `td_log1mexp()`, `td_pois_log()`, `td_nbinom_log()`, and row-wise multivariate normal `td_mnorm_rows()`.

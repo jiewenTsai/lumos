@@ -35,7 +35,8 @@ lumos_nodes(d, objective = c("mml", "laplace", "elbo", "iwae"), points = 9L, K =
   M = 1L, seed = 1L, per_unit = NULL, kind = c("rnorm", "halton"), scale = 1)
 
 lumos_um_engine(lj, data, d, nodes, par, psi = character(), chunk = 2000L, prior = NULL,
-  threads = 1L, rows = TRUE, embed = c("solved", "learned"), allow_unbounded = FALSE)
+  threads = 1L, rows = TRUE, embed = c("solved", "learned"), allow_unbounded = FALSE,
+  n_class = 1L)
 
 lumos_optimize(eng, par, ...)
 
@@ -48,7 +49,9 @@ lumos_setup(module, embedding = c("solved", "learned"),
   K = NULL, M = 1L, seed = 1L, psi = NULL, backend = c("auto", "r", "cpp"),
   nodes = c("auto", "grid", "halton"), k_tol = 0.05, k_max = 4096L,
   k_units = 4096L, refine = c("one_step", "none"), iwvi = list(),
-  hessian = c("auto", "fixed", "exact"), node_scale = 1.3)
+  hessian = c("auto", "fixed", "exact"), node_scale = 1.3, nz_pattern = NULL,
+  n_class = NULL, psi_method = c("laplace", "cvi"), cvi = list(),
+  chol_pattern = NULL)
 
 lumos_set_hparams(spec, ...)
 
@@ -121,6 +124,11 @@ lumos_callback_mode_check(spread = 2, mass = 1e-3, chunk = 1000L)
 \item{iwvi}{Named list of IWVI hyperparameters (\code{batch}, \code{steps}, \code{lr}, \code{k_mle}).}
 \item{hessian}{Outer Hessian method: \code{"auto"} (default), \code{"fixed"}, or \code{"exact"}.}
 \item{node_scale}{Positive scalar scale for shifted-Halton normal nodes (default \code{1.3}).}
+\item{nz_pattern}{Sparsity pattern of the Hessian with respect to the shared latent vector \code{psi}: a list with 1-based index vectors \code{i} and \code{j} (and optionally \code{q}), as in \code{\link{lumos_unit_marginal_sparse_hess}}. \code{NULL} takes \code{psi_nz_pattern} of a functional model, or a dense Hessian.}
+\item{n_class}{Number of latent classes. For \code{lumos_setup()}: \code{NULL} takes \code{n_class} of a functional model, or 1. Above 1 with one function \code{lj}, that function is vectorized over the classes: it gets nodes with a class dimension and returns one value per unit, class and node.}
+\item{psi_method}{How the shared latent vector \code{psi} is integrated out: \code{"laplace"} (its mode and curvature) or \code{"cvi"} (a Gaussian fitted by conjugate-computation variational inference; see \code{\link{lumos_cvi}}).}
+\item{cvi}{Named list of settings for \code{psi_method = "cvi"}, such as \code{S} and \code{max_rounds}; the arguments of \code{\link{lumos_cvi}} give the names. Only what is given is stored, the rest takes the defaults at fitting time.}
+\item{chol_pattern}{For \code{psi_method = "cvi"}: the pattern of the Cholesky factor of the precision of \code{psi}, when it is already known. \code{NULL} takes \code{psi_chol_pattern} of a functional model, or works it out from \code{nz_pattern}.}
 \item{spec}{Model specification returned by \code{lumos_setup()}.}
 \item{chunk}{Maximum number of units per chunk.}
 \item{maxit}{Maximum optimizer iterations.}

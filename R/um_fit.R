@@ -317,7 +317,11 @@ lumos_fit <- function(spec, data, chunk = 1000L, maxit = 500L, callbacks = list(
   can_cpp <- spec$d > 0L && has_um && (has_family || (spec$embedding == "solved" && nodes(spec$objective)$M == 1L))
   if (spec$d > 0L && spec$backend == "cpp" && !can_cpp) stop("lumos: the C++ backend needs a lumos with lumos_unit_marginal_data() (and its wm argument for several node sets or learned embeddings)", call. = FALSE)
   backend <- if (spec$d == 0L) "r" else if (spec$backend == "auto") (if (can_cpp) "cpp" else "r") else spec$backend
-  why <- if (spec$d == 0L) "no unit-level latent variable (d = 0)"
+  why <- if (spec$d == 0L) {
+    "no unit-level latent variable (d = 0)"
+  } else if (spec$backend == "auto" && !can_cpp) {
+    if (has_um) "this lumos has no C++ engine for several node sets or learned embeddings" else "this build of lumos has no C++ engine"
+  }
   # 統一的介面：eval(par, grad) 回傳 f、g（外層參數，向量）、par（ψ 已更新）、H（ψ 的 Hessian）。hess(par) 只在沒有 ψ 時有
   make <- function(points = NULL, obj = spec$objective, be = backend, nd = NULL) {
     if (spec$d == 0L) {
@@ -338,6 +342,8 @@ lumos_fit <- function(spec, data, chunk = 1000L, maxit = 500L, callbacks = list(
       rows_opt <- if (length(psi) && identical(spec$hessian, "fixed") && identical(obj, "elbo")) "fixed" else TRUE
       e <- tryCatch(lumos_um_engine(lj, data, spec$d, nd, par, psi = psi, chunk = ck, prior = prior, threads = threads, rows = rows_opt, n_class = spec$n_class %||% 1L), error = \(e) conditionMessage(e))
       if (!is.character(e)) return(c(e, list(th = th)))
+      # 明確要 C++ 而做不到：報錯。"auto"：警告一次並說原因（以前安靜改用 R 引擎，慢好幾倍而使用者不知道）
+      um_backend_fallback(spec$backend, e)
       why <<- e
       backend <<- "r"
     }
@@ -411,6 +417,7 @@ lumos_fit <- function(spec, data, chunk = 1000L, maxit = 500L, callbacks = list(
   if (n_class > 1L && spec$embedding == "learned") {
     if (spec$backend == "cpp") stop("lumos: learned embeddings with latent classes run on the R engine only", call. = FALSE)
     backend <- "r"
+    why <- "learned embeddings with latent classes run on the R engine only"
   }
   if (spec$embedding == "solved") {
     eng <- make()
@@ -643,6 +650,7 @@ lumos_fit <- function(spec, data, chunk = 1000L, maxit = 500L, callbacks = list(
         NULL
       })
     if (is.null(eng)) {
+      if (backend == "cpp") um_backend_fallback(spec$backend, why)
       backend <- "r"
       eng <- um_engine(lj, data, n, spec$d, nodes(spec$objective), embed = "learned", chunk = chunk, prior = prior)
     }
@@ -991,4 +999,13 @@ logLik.lumos_fit <- function(object, ...) {
   val <- -as.numeric(object$value)
   df <- length(lumos_pack(object$par[setdiff(names(object$par), object$spec$psi)])) - length(object$records$fixed)
   structure(val, df = df, nobs = nobs(object), class = "logLik")
+}
+
+# C++ 引擎跑不了這個模型（通常是 tape 錄不下來）。asked 是使用者給的 backend
+um_backend_fallback <- function(asked, reason) {
+  if (identical(asked, "cpp")) {
+    stop("lumos: backend = \"cpp\" was asked for, but the C++ engine cannot run this model: ", reason, call. = FALSE)
+  }
+  warning("lumos: the C++ engine cannot run this model, so the R engine is used instead (slower): ", reason,
+    "\n  Set backend = \"r\" to choose the R engine without this warning.", call. = FALSE)
 }

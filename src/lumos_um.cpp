@@ -197,7 +197,8 @@ Vec in3(const Comp& c, const Tensor& p, const Tensor& psi, const Tensor& u) {
   return v;
 }
 
-// Runs `work` on n threads (the calling thread is one of them) with libtorch intra-op threads set to 1 meanwhile.
+// Runs `work` on n threads (the calling thread is one of them) with libtorch intra-op threads set to 1 meanwhile,
+// where libtorch lets that be done (ThreadCountGuard below).
 //
 // The other n - 1 threads come from a pool that lives as long as the library and sleeps on a condition variable
 // between jobs. Making threads anew for every call cost about as much as the call itself when a sampler calls here
@@ -277,10 +278,48 @@ Pool* pool_get() {
   return g_pool;
 }
 
+// Can the number of libtorch intra-op threads be changed and changed back?
+// With the OpenMP backend (Linux, Windows) yes. With the native thread pool (the libtorch of R torch on macOS) the
+// number is fixed by the first at::set_num_threads() call or the first parallel operator, whichever comes first:
+// every later call with another number only prints "Cannot set number of intraop threads ..." to stderr (35 lines
+// for one fit with threads = 4), and a call that does come first cannot be undone, which would leave the whole
+// session on one thread. So with the native pool the number is never touched. The backend is read from
+// at::get_parallel_info(), which sets nothing. An unknown backend is tried once, and the answer is kept.
+int threads_settable() {
+  static std::atomic<int> state{-1};
+  int s = state.load(std::memory_order_acquire);
+  if (s >= 0) return s;
+  const std::string info = at::get_parallel_info();
+  if (info.find("ATen parallel backend: OpenMP") != std::string::npos) {
+    s = 1;
+  } else if (info.find("ATen parallel backend: native thread pool") != std::string::npos) {
+    s = 0;
+  } else {
+    const int prev = at::get_num_threads(), want = prev == 1 ? 2 : 1;
+    at::set_num_threads(want);
+    s = at::get_num_threads() == want ? 1 : 0;
+    if (s) at::set_num_threads(prev);
+  }
+  state.store(s, std::memory_order_release);
+  return s;
+}
+
+// libtorch intra-op threads set to 1 while lumos's own threads run, where that can be done (threads_settable()).
+// Where it cannot (macOS), the operators inside the workers may still use the intra-op pool; the results do not
+// depend on that, since they are added in chunk order.
 struct ThreadCountGuard {
-  int prev;
-  ThreadCountGuard() : prev(at::get_num_threads()) { at::set_num_threads(1); }
-  ~ThreadCountGuard() { at::set_num_threads(prev); }
+  int prev = 1;
+  bool active = false;
+  ThreadCountGuard() {
+    if (!threads_settable()) return;
+    prev = at::get_num_threads();
+    if (prev == 1) return;
+    at::set_num_threads(1);
+    active = true;
+  }
+  ~ThreadCountGuard() {
+    if (active) at::set_num_threads(prev);
+  }
 };
 
 // fresh threads per call (nested calls)
@@ -1455,6 +1494,9 @@ Vec um_learned(Marginal* mg, const Tensor& p_in, const Tensor& m_in, const Tenso
   }
   return out;
 }
+
+// for lumos_func.cpp and the R side (lumos_local_threads())
+int core_threads_settable() { return threads_settable(); }
 
 std::vector<void*> core_um_learned(void* h, void* p_, void* m_, void* s_, int with_grad, int threads) {
   Vec r = um_learned(static_cast<Marginal*>(h), from_raw::Tensor(p_), from_raw::Tensor(m_), from_raw::Tensor(s_), with_grad, threads);

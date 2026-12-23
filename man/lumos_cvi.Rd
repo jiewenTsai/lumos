@@ -24,7 +24,7 @@ lumos_unit_marginal_sparse_hess(fn, p, psi, nz_pattern, fixed = TRUE,
 \arguments{
 \item{spec}{A functional model (a list with \code{lj}, \code{par}, \code{data}, \code{psi} and \code{d >= 1}) or a
   specification from \code{lumos_setup()}.}
-\item{data, chunk, threads, fixed, callbacks, se}{As in \code{\link{lumos_fit}}.}
+\item{data, chunk, threads, callbacks, se}{As in \code{\link{lumos_fit}}.}
 \item{S}{Number of draws for the expectation over \code{psi} (antithetic scrambled Sobol points, fixed during the
   fit). Default 16. In \code{lumos_callback_psi_check()}: the draws used when the callback is attached to a
   Laplace fit.}
@@ -49,7 +49,7 @@ lumos_unit_marginal_sparse_hess(fn, p, psi, nz_pattern, fixed = TRUE,
 \item{fn}{A unit-marginal function from \code{\link{lumos_unit_marginal_data}}.}
 \item{p, psi}{Outer parameters and shared layer (float64 tensors).}
 \item{nz_pattern}{List with \code{i} and \code{j}: the pairs of elements of \code{psi} that meet in one unit.}
-\item{fixed}{Hold the quadrature nodes fixed (\code{TRUE}) or take the exact Hessian with moving nodes.}
+\item{fixed}{For \code{lumos_cvi()}: as in \code{\link{lumos_fit}}. For \code{lumos_unit_marginal_sparse_hess()}: hold the quadrature nodes fixed (\code{TRUE}) or take the exact Hessian with moving nodes.}
 \item{verify}{Check the result against three Hessian-vector products; on failure the dense Hessian is used.}
 }
 \details{
