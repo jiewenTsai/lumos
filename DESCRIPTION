@@ -20,6 +20,7 @@ Imports:
     stats,
     utils
 Suggests:
+    Matrix,
     parallelly,
     testthat (>= 3.0.0)
 License: MIT + file LICENSE

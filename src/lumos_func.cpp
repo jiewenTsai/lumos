@@ -50,6 +50,21 @@ std::vector<std::vector<void*>> core_um_eval_batch(const std::vector<void*>& hs,
                                                    const std::vector<void*>& ms, int threads);
 std::vector<std::string> core_um_rows_why(void* h, int ip);
 std::vector<std::string> core_um_take_msgs();
+void core_cvi_tri_fwd(const int* col_ptr, const int* row_idx, const double* L_val,
+                      const double* Z, double* delta, int q, int S);
+void core_cvi_tri_bwd(const int* col_ptr, const int* row_idx, const double* L_val,
+                      const double* delta, const double* G_psi, double* gL, int q, int S, int nnz);
+struct CviBatchOut {
+  double f_mean = 0.0;
+  std::vector<double> gp_mean;
+  std::vector<double> gmu_mean;
+  std::vector<double> H_mean;
+  int n_ok = 0;
+};
+CviBatchOut core_cvi_batch(const std::vector<void*>& hs, const double* p_data, int P,
+                           const double* mu_perm, const int* col_ptr, const int* row_idx, const double* L_val,
+                           const int* perm, const int* inv_perm, const double* Z, int q, int S,
+                           int want_H, int rflag, const int* sparse_i, const int* sparse_j, int M_nz, int threads);
 
 // C++ exceptions become R errors after the C++ frames have unwound.
 #define LUMOS_BEGIN \
@@ -469,6 +484,92 @@ SEXP lumos_um_rows_why(SEXP h, SEXP ip) {
   return out;
 }
 
+SEXP lumos_cvi_tri_fwd(SEXP col_ptr, SEXP row_idx, SEXP L_val, SEXP Z) {
+  SEXP dim = Rf_getAttrib(Z, R_DimSymbol);
+  if (Rf_length(dim) != 2) Rf_error("lumos: Z must be a q x S matrix");
+  int q = INTEGER(dim)[0], S = INTEGER(dim)[1];
+  if (Rf_length(col_ptr) != q + 1) Rf_error("lumos: col_ptr must have length q + 1");
+  SEXP out = PROTECT(Rf_allocMatrix(REALSXP, q, S));
+  core_cvi_tri_fwd(INTEGER(col_ptr), INTEGER(row_idx), REAL(L_val), REAL(Z), REAL(out), q, S);
+  UNPROTECT(1);
+  return out;
+}
+
+SEXP lumos_cvi_tri_bwd(SEXP col_ptr, SEXP row_idx, SEXP L_val, SEXP delta, SEXP G_psi) {
+  SEXP dim = Rf_getAttrib(delta, R_DimSymbol);
+  if (Rf_length(dim) != 2) Rf_error("lumos: delta must be a q x S matrix");
+  int q = INTEGER(dim)[0], S = INTEGER(dim)[1];
+  int nnz = Rf_length(L_val);
+  SEXP out = PROTECT(Rf_allocVector(REALSXP, nnz));
+  core_cvi_tri_bwd(INTEGER(col_ptr), INTEGER(row_idx), REAL(L_val), REAL(delta), REAL(G_psi), REAL(out), q, S, nnz);
+  UNPROTECT(1);
+  return out;
+}
+
+SEXP lumos_cvi_batch(SEXP handles, SEXP p_sexp, SEXP mu_perm_sexp, SEXP col_ptr, SEXP row_idx, SEXP L_val,
+                     SEXP perm_sexp, SEXP inv_perm_sexp, SEXP Z_sexp, SEXP want_H_sexp, SEXP rflag_sexp,
+                     SEXP sparse_i_sexp, SEXP sparse_j_sexp, SEXP threads_sexp) {
+  R_xlen_t S = Rf_xlength(handles);
+  SEXP zdim = Rf_getAttrib(Z_sexp, R_DimSymbol);
+  if (Rf_length(zdim) != 2 || INTEGER(zdim)[1] != (int)S) {
+    Rf_error("lumos: Z must be a q x S matrix matching length(handles)");
+  }
+  int q = INTEGER(zdim)[0];
+  int P = Rf_length(p_sexp);
+  if (Rf_length(mu_perm_sexp) != q || Rf_length(perm_sexp) != q || Rf_length(inv_perm_sexp) != q) {
+    Rf_error("lumos: mu_perm, perm, inv_perm must have length q");
+  }
+  for (R_xlen_t s = 0; s < S; ++s) um_ptr(VECTOR_ELT(handles, s));
+  std::vector<void*> hs;
+  hs.reserve((size_t)S);
+  for (R_xlen_t s = 0; s < S; ++s) hs.push_back(R_ExternalPtrAddr(VECTOR_ELT(handles, s)));
+  int want_H = Rf_asInteger(want_H_sexp);
+  int rflag = Rf_asInteger(rflag_sexp);
+  int M_nz = Rf_isNull(sparse_i_sexp) ? 0 : Rf_length(sparse_i_sexp);
+  const int* si = M_nz > 0 ? INTEGER(sparse_i_sexp) : nullptr;
+  const int* sj = M_nz > 0 ? INTEGER(sparse_j_sexp) : nullptr;
+  CviBatchOut res;
+  LUMOS_BEGIN
+  res = core_cvi_batch(hs, REAL(p_sexp), P, REAL(mu_perm_sexp),
+                       INTEGER(col_ptr), INTEGER(row_idx), REAL(L_val),
+                       INTEGER(perm_sexp), INTEGER(inv_perm_sexp), REAL(Z_sexp), q, (int)S,
+                       want_H, rflag, si, sj, M_nz, Rf_asInteger(threads_sexp));
+  LUMOS_END
+  for (const auto& msg : core_um_take_msgs()) REprintf("%s", msg.c_str());
+  if (res.n_ok != (int)S) {
+    SEXP out = PROTECT(Rf_allocVector(VECSXP, 1));
+    SET_VECTOR_ELT(out, 0, Rf_ScalarInteger(res.n_ok));
+    UNPROTECT(1);
+    return out;
+  }
+  if (want_H == 0) {
+    SEXP out = PROTECT(Rf_allocVector(VECSXP, 3));
+    SET_VECTOR_ELT(out, 0, Rf_ScalarReal(res.f_mean));
+    SEXP gp = PROTECT(Rf_allocVector(REALSXP, P));
+    if (P > 0) std::copy(res.gp_mean.begin(), res.gp_mean.end(), REAL(gp));
+    SET_VECTOR_ELT(out, 1, gp);
+    SEXP gmu = PROTECT(Rf_allocVector(REALSXP, q));
+    std::copy(res.gmu_mean.begin(), res.gmu_mean.end(), REAL(gmu));
+    SET_VECTOR_ELT(out, 2, gmu);
+    UNPROTECT(3);
+    return out;
+  } else {
+    SEXP out = PROTECT(Rf_allocVector(VECSXP, 2));
+    SET_VECTOR_ELT(out, 0, Rf_ScalarReal(res.f_mean));
+    SEXP H;
+    if (M_nz > 0) {
+      H = PROTECT(Rf_allocVector(REALSXP, M_nz));
+      std::copy(res.H_mean.begin(), res.H_mean.end(), REAL(H));
+    } else {
+      H = PROTECT(Rf_allocMatrix(REALSXP, q, q));
+      std::copy(res.H_mean.begin(), res.H_mean.end(), REAL(H));
+    }
+    SET_VECTOR_ELT(out, 1, H);
+    UNPROTECT(2);
+    return out;
+  }
+}
+
 static const R_CallMethodDef call_methods[] = {
     {"lumos_ptr_live", (DL_FUNC)&lumos_ptr_live, 1},
     {"lumos_ptr_key", (DL_FUNC)&lumos_ptr_key, 1},
@@ -479,6 +580,9 @@ static const R_CallMethodDef call_methods[] = {
     {"lumos_um_clone", (DL_FUNC)&lumos_um_clone, 1},
     {"lumos_um_learned", (DL_FUNC)&lumos_um_learned, 6},
     {"lumos_um_rows_why", (DL_FUNC)&lumos_um_rows_why, 2},
+    {"lumos_cvi_tri_fwd", (DL_FUNC)&lumos_cvi_tri_fwd, 4},
+    {"lumos_cvi_tri_bwd", (DL_FUNC)&lumos_cvi_tri_bwd, 5},
+    {"lumos_cvi_batch", (DL_FUNC)&lumos_cvi_batch, 14},
     {"lumos_fwad_enter", (DL_FUNC)&lumos_fwad_enter, 0},
     {"lumos_fwad_exit", (DL_FUNC)&lumos_fwad_exit, 1},
     {"lumos_fwd_grad_enabled", (DL_FUNC)&lumos_fwd_grad_enabled, 0},

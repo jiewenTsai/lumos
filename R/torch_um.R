@@ -93,7 +93,7 @@ lumos_unit_marginal <- function(chunks, p, psi = NULL, extra = NULL, threads = 1
     lapply(idx, record, "one"), lapply(idx, record, "all"),
     lapply(chunks, `[[`, "nodes"), lapply(chunks, `[[`, "logw")))
   live <- um_live(make(), make, p)
-  modes <- c(f = 0L, fg = 1L, fgh = 2L, outer = 3L, cross = 4L, gp = 5L, hess = 6L, hess_fixed = 7L, fgp = 8L, laplace_psi = 9L, laplace_psi_f = 10L, unit_post = 11L, unit_sir = 12L)
+  modes <- um_modes
   rflag <- um_rows_flag(rows)
   out_fn <- function(mode, p, psi = NULL, M = NULL) {
     stopifnot(mode %in% names(modes))
@@ -204,7 +204,7 @@ um_live <- function(h, make, ref) {
 }
 
 um_modes <- c(f = 0L, fg = 1L, fgh = 2L, outer = 3L, cross = 4L, gp = 5L, hess = 6L, hess_fixed = 7L, fgp = 8L,
-  laplace_psi = 9L, laplace_psi_f = 10L, unit_post = 11L, unit_sir = 12L)
+  laplace_psi = 9L, laplace_psi_f = 10L, unit_post = 11L, unit_sir = 12L, fg_both = 13L)
 
 um_rows_flag <- function(rows) {
   if (identical(rows, "fixed")) return(48L)
