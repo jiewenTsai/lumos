@@ -84,7 +84,9 @@ lumos_layer_score <- function(fit, data, psi0, n_draws = 200L, points_ref = NULL
     cf <- utils::modifyList(cvi_defaults(), sp$cvi %||% list())
     r <- um_cvi_solve(eng, par0, th, psi, chol_pattern = sp$chol_pattern, nz_pattern = sp$nz_pattern, S = cf$S,
       inner_maxit = cf$inner_maxit, damp = cf$damp, tol_p = cf$tol_p, tol_L = cf$tol_L, warm_start = "cold", se = FALSE,
-      free = rep(FALSE, length(lumos_pack(par[th]))), threads = threads, seed = sp$seed %||% 1L)
+      free = rep(FALSE, length(lumos_pack(par[th]))), threads = threads, seed = sp$seed %||% 1L,
+      stack = um_stack_maker(mod, mod$lj, data, par0, psi,
+        \(obj, points = NULL) lumos_nodes(sp$d, "mml", points = points %||% pts, K = 1L, M = 1L, seed = sp$seed), sp, nu, threads))
     g_method <- r$grad
     # q 的精度 = P' L L' P（L 是重排後順序的下三角）：z = L' (psi - mu)[perm]
     cp <- r$cvi$pattern

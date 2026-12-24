@@ -38,8 +38,10 @@ lumos_unit_marginal_sparse_hess(fn, p, psi, nz_pattern, fixed = TRUE,
 \item{tol_L}{Convergence tolerance of the precision update inside one equilibration (largest change of the log
   diagonal of the Cholesky factor). Default 1e-4; the last equilibration and the standard errors use the smaller
   of this and 5e-5.}
-\item{warm_start}{\code{"auto"} (default: Laplace when \code{psi} has at most 1000 elements), \code{"laplace"} or
-  \code{"cold"}.}
+\item{warm_start}{where the fit starts: \code{"laplace"}; \code{"coarse"}, a fit with 16 draws; \code{"cold"}, the starting
+values; or \code{"auto"} (default), which is \code{"laplace"} up to 360 elements of \code{psi} and \code{"coarse"} above, or
+\code{"cold"} above 1000 when the draws cannot be stacked.}
+
 \item{se_eps, se_side}{Step and side (\code{"forward"} or \code{"central"}) of the finite differences of the
   profiled gradient that give the standard errors. Defaults 1e-4 and \code{"forward"}.}
 \item{seed}{Seed of the draws.}

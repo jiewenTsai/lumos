@@ -287,13 +287,99 @@ cvi_factor_precision <- function(H_in, cp, nz_pairs = NULL) {
   L_val
 }
 
+# 解 (L L') x = g，L 是重排後順序的稀疏下三角
+cvi_precision_solve <- function(cp, L_val) {
+  L <- Matrix::sparseMatrix(i = cp$li, j = cp$lj, x = as.numeric(L_val), dims = c(cp$q, cp$q), triangular = TRUE)
+  Lt <- Matrix::t(L)
+  function(g) as.numeric(Matrix::solve(Lt, Matrix::solve(L, g)))
+}
+
+# 固定精度時解 q 的平均數。ev(mu) 回傳 f、g（對 mu）。停在 Newton 減量 g' (L L')^-1 g 小於 tol（後驗 SD 單位的平方）。
+# 目標沒有下降、或 maxit 步內沒到，就回傳 NULL
+cvi_newton_mu <- function(ev, mu, solve_Q, tol, maxit = 8L) {
+  r <- ev(mu)
+  if (!all(is.finite(r$g)) || r$f >= 1e30) return(NULL)
+  for (it in seq_len(maxit)) {
+    d <- solve_Q(r$g)
+    dec <- sum(d * r$g)
+    if (!is.finite(dec) || dec < 0) return(NULL)
+    if (dec < tol) return(list(mu = mu, res = r))
+    a <- 1
+    repeat {
+      cand <- mu - a * d
+      rc <- ev(cand)
+      if (all(is.finite(rc$g)) && rc$f <= r$f + 1e-9 * (1 + abs(r$f))) break
+      a <- a * 0.5
+      if (a < 0.1) return(NULL)
+    }
+    mu <- cand
+    r <- rc
+  }
+  NULL
+}
+
+# S 組抽樣點疊成一次求值。原本每組各算一次，張量小，時間大多花在 libtorch 每個運算的固定開銷；
+# 疊起來時資料重複 S 份、ψ 接成一條長度 q S 的向量，同樣的運算只叫一次。數值和逐組算相同。
+#   mk(S, points)：疊好的引擎（lumos_um_engine()；points 不給時和擬合相同），par 裡的 ψ 每個變項是 [長度 x S]，由模組的 prior_stacked 與資料欄 draw__ 支援
+#   len：各 ψ 變項的長度
+# 回傳 fg(p, X)、hess(p, X, i, j)、info()，X 是 [q, S] 的抽樣點（原本的順序）
+cvi_stack <- function(mk, S, len, threads) {
+  eng <- mk(S)
+  st <- new.env(parent = emptyenv())
+  q <- sum(len)
+  off <- c(0L, cumsum(len))
+  # 第 k 個元素、第 s 組在長向量裡的位置
+  pos <- do.call(rbind, lapply(seq_along(len), \(v) outer(seq_len(len[v]), (seq_len(S) - 1L) * len[v], `+`) + off[v] * S))
+  long <- function(X) {
+    x <- numeric(q * S)
+    x[pos] <- X
+    lumos_tensor(x)
+  }
+  list(
+    fg = function(p, X) {
+      r <- eng$um_fn("fg_both", lumos_tensor(p), long(X))
+      g <- as.numeric(r[[3L]])[pos]
+      dim(g) <- dim(pos)
+      list(f = as.numeric(r[[1L]]) / S, gp = as.numeric(r[[2L]]) / S, g = rowMeans(g))
+    },
+    # 平均 Hessian 在 (i, j)。q 的精度用不到和目標一樣細的節點：先試 7 點、節點固定的算法，第一次和精確的（同樣點數、
+    # 節點跟著眾數動）比，差在最大元素的 1e-4 以內才用，否則一直用精確的
+    hess = function(p, X, i, j) {
+      pat <- list(i = as.integer(pos[i, ]), j = as.integer(pos[j, ]))
+      p <- lumos_tensor(p)
+      x <- long(X)
+      at <- function(e, fixed, verify) {
+        r <- lumos_unit_marginal_sparse_hess(e$um_fn, p, x, pat, fixed = fixed, verify = verify, threads = threads)
+        if (!isTRUE(as.logical(r$used_cpr))) return(NULL)
+        n <- q * S
+        if (is.null(st$at)) st$at <- match((pmin(pat$i, pat$j) - 1) * n + pmax(pat$i, pat$j), (r$i - 1) * n + r$j)
+        h <- r$x[st$at]
+        dim(h) <- c(length(i), S)
+        rowMeans(h)
+      }
+      if (is.null(st$cheap)) {
+        h <- at(eng, FALSE, TRUE)
+        if (is.null(h)) return(NULL)
+        st$eng <- tryCatch(mk(S, 7L), error = \(e) NULL)
+        hc <- if (!is.null(st$eng)) tryCatch(at(st$eng, TRUE, FALSE), error = \(e) NULL)
+        st$gap <- if (is.null(hc)) Inf else max(abs(hc - h)) / max(abs(h))
+        st$cheap <- is.finite(st$gap) && st$gap <= 1e-4
+        if (!st$cheap) st$eng <- NULL
+        return(h)
+      }
+      if (st$cheap) at(st$eng, TRUE, FALSE) else at(eng, FALSE, FALSE)
+    },
+    info = function() list(cheap = isTRUE(st$cheap), gap = st$gap)
+  )
+}
+
 # Core Opper-Archambeau CVI solver on a C++ lumos_um_engine with psi layer.
 um_cvi_solve <- function(eng, par, th, psi, chol_pattern = NULL, nz_pattern = NULL,
                          S = 16L, max_rounds = 20L, inner_maxit = 25L, damp = 1.0,
-                         tol_p = 5e-4, tol_L = 1e-4, warm_start = c("auto", "laplace", "cold"),
+                         tol_p = 5e-4, tol_L = 1e-4, warm_start = c("auto", "laplace", "coarse", "cold"),
                          se = TRUE, se_eps = 1e-4, se_side = c("forward", "central"),
                          lower = -Inf, upper = Inf, free = NULL, threads = 1L, seed = 1L,
-                         on_eval = NULL) {
+                         on_eval = NULL, stack = NULL) {
   warm_start <- match.arg(warm_start)
   se_side <- match.arg(se_side)
   damp <- max(0.05, min(1.0, as.numeric(damp)))
@@ -324,19 +410,78 @@ um_cvi_solve <- function(eng, par, th, psi, chol_pattern = NULL, nz_pattern = NU
   threads <- as.integer(max(1L, threads %||% 1L))
   const_ent <- 0.5 * q * log(2 * pi * exp(1))
 
-  wk <- cvi_prepare_workers(eng, cp, S, seed = seed)
-  perm0 <- wk$perm0; inv_perm0 <- wk$inv_perm0; row_idx0 <- wk$row_idx0
-  col_ptr <- wk$col_ptr; diag_pos <- wk$diag_pos; rflag <- wk$rflag
-  Z <- wk$Z; workers <- wk$workers; handles <- wk$handles
+  use_newton <- requireNamespace("Matrix", quietly = TRUE)
+  # 逐組求值要 S 個引擎副本，用到才建
+  wk_env <- new.env(parent = emptyenv())
+  workers_of <- function() {
+    if (is.null(wk_env$wk)) wk_env$wk <- cvi_prepare_workers(eng, cp, S, seed = seed)
+    wk_env$wk
+  }
+  row_idx0 <- as.integer(cp$li - 1L)
+  col_ptr <- as.integer(cp$col_ptr)
+  diag_pos <- as.integer(cp$diag_pos)
+  Z <- cvi_antithetic_Z(q, S, seed = seed)
 
+  batch_each <- function(p_vec, mu_p, L_v, want_H = 0L) {
+    wk <- workers_of()
+    .Call(C_lumos_cvi_batch, wk$handles, as.numeric(p_vec), as.numeric(mu_p),
+      col_ptr, row_idx0, as.numeric(L_v), wk$perm0, wk$inv_perm0, Z,
+      as.integer(want_H), wk$rflag, si0, sj0, threads)
+  }
+  # 疊起來求值：模組支援、而且第一次和逐組求值相同才用（records$cvi$stacked 記下用了沒有與原因）
+  stk <- NULL
+  stk_why <- if (is.null(stack)) "the model has no stacked form"
+  stk_hess <- FALSE
+  if (!is.null(stack)) {
+    stk <- tryCatch(cvi_stack(stack, S, vapply(par[psi], \(t) as.integer(t$numel()), 1L), threads), error = \(e) {
+      stk_why <<- conditionMessage(e)
+      NULL
+    })
+    # 沒有稀疏型樣時全部元素對都要：q 小才划算
+    h_i <- if (!is.null(nz_pairs)) nz_pairs$i else if (q <= 24L) row(diag(q))[lower.tri(diag(q), TRUE)]
+    h_j <- if (!is.null(nz_pairs)) nz_pairs$j else if (q <= 24L) col(diag(q))[lower.tri(diag(q), TRUE)]
+    stk_hess <- !is.null(h_i)
+  }
+  draws_at <- function(mu_p, L_v) (as.numeric(mu_p) + cvi_tri_fwd(col_ptr, row_idx0, L_v, Z))[cp$inv_perm, , drop = FALSE]
+  stk_checked <- FALSE
   call_batch <- function(p_vec, mu_p, L_v, want_H = 0L) {
-    .Call(C_lumos_cvi_batch, handles, as.numeric(p_vec), as.numeric(mu_p),
-      col_ptr, row_idx0, as.numeric(L_v), perm0, inv_perm0, Z,
-      as.integer(want_H), rflag, si0, sj0, threads)
+    if (is.null(stk)) return(batch_each(p_vec, mu_p, L_v, want_H))
+    X <- draws_at(mu_p, L_v)
+    if (want_H == 0L) {
+      r <- tryCatch(stk$fg(p_vec, X), error = \(e) NULL)
+      if (is.null(r) || !is.finite(r$f)) return(if (stk_checked) list() else batch_each(p_vec, mu_p, L_v))
+      out <- list(r$f, r$gp, r$g[cp$perm])
+      if (!stk_checked) {
+        ref <- batch_each(p_vec, mu_p, L_v)
+        gap <- if (length(ref) < 3L) Inf else max(mapply(\(a, b) max(abs(a - b)) / (1 + max(abs(b))), out, ref[1:3]))
+        if (gap > 1e-7) {
+          stk <<- NULL
+          stk_why <<- sprintf("the stacked evaluation differs from the separate one (%.1e)", gap)
+          return(ref)
+        }
+        stk_checked <<- TRUE
+        wk_env$wk <- NULL
+      }
+      return(out)
+    }
+    if (stk_hess) {
+      h <- tryCatch(stk$hess(p_vec, X, h_i, h_j), error = \(e) NULL)
+      if (!is.null(h) && all(is.finite(h))) {
+        if (!is.null(nz_pairs)) return(list(NA_real_, h))
+        H <- matrix(0, q, q)
+        H[cbind(h_i, h_j)] <- h
+        H[cbind(h_j, h_i)] <- h
+        return(list(NA_real_, H))
+      }
+      stk_hess <<- FALSE
+    }
+    batch_each(p_vec, mu_p, L_v, want_H)
   }
 
-  # Stage 1: Warm start (Laplace for q <= 1000 in "auto" mode; cold-start for very large q > 1000)
-  use_lap <- identical(warm_start, "laplace") || (identical(warm_start, "auto") && q <= 1000L)
+  # Stage 1: Warm start
+  # 自動：量到 q 約 360 時兩種起點一樣快，再大 Laplace 的稠密 Hessian 較慢（q = 960 時 84 對 21 秒）
+  if (identical(warm_start, "auto")) warm_start <- if (!is.null(stk) && q > 360L && S > 16L) "coarse" else if (q <= 1000L) "laplace" else "cold"
+  use_lap <- identical(warm_start, "laplace")
   p_cur <- p0_full
   mu_cur <- psi0_full[cp$perm]
   H_cur <- NULL
@@ -370,6 +515,23 @@ um_cvi_solve <- function(eng, par, th, psi, chol_pattern = NULL, nz_pattern = NU
     }
     lap_time <- proc.time()[3] - t_l0
   }
+  # 少量抽樣點的 CVI 當起點：ψ 很多時 Laplace 的稠密 Hessian 比 CVI 本身還貴
+  L_start <- NULL
+  if (identical(warm_start, "coarse") && S > 16L && !is.null(stk)) {
+    t_l0 <- proc.time()[3]
+    r0 <- tryCatch(suppressWarnings(um_cvi_solve(eng, par, th, psi, chol_pattern = cp, nz_pattern = nz_pattern, S = 16L, max_rounds = max_rounds,
+      inner_maxit = inner_maxit, damp = damp, tol_p = max(tol_p, 5e-3), tol_L = max(tol_L, 1e-3), warm_start = "cold", se = FALSE,
+      lower = lo, upper = hi, free = free, threads = threads, seed = seed, stack = stack)), error = \(e) NULL)
+    if (!is.null(r0) && is.finite(r0$value)) {
+      p_cur <- as.numeric(lumos_pack(r0$par[th]))
+      mu_cur <- r0$cvi$mu_perm
+      H_cur <- r0$cvi$H_psi
+      L_start <- r0$cvi$L_val
+      B_inv_init <- r0$B_inv
+      use_lap <- TRUE  # 起點已經在附近，後面的迭代數比照 Laplace 起點
+    }
+    lap_time <- proc.time()[3] - t_l0
+  }
   if (is.null(H_cur)) {
     # Fast cold-start initial precision: single C++ fgh at (p_cur, mu_cur)
     r_h0 <- eng$um_fn("fgh", lumos_tensor(p_cur), lumos_tensor(mu_cur[cp$inv_perm]))
@@ -377,7 +539,7 @@ um_cvi_solve <- function(eng, par, th, psi, chol_pattern = NULL, nz_pattern = NU
     H_d <- 0.5 * (H_d + t(H_d))
     H_cur <- if (!is.null(nz_pairs)) as.numeric(H_d[cbind(nz_pairs$i, nz_pairs$j)]) else H_d
   }
-  L_cur <- cvi_factor_precision(H_cur, cp, nz_pairs)
+  L_cur <- L_start %||% cvi_factor_precision(H_cur, cp, nz_pairs)
 
   # Stage 2: Profiled Outer Quasi-Newton (Projected BFGS) on the OA-CVI score equation g_prof(phi) = 0.
   # At fixed phi, inner (mu, L) equilibrates rapidly (contraction ~0.15, 2-3 OA steps), avoiding the
@@ -425,6 +587,9 @@ um_cvi_solve <- function(eng, par, th, psi, chol_pattern = NULL, nz_pattern = NU
         c_mu$res <- res
         res
       }
+      # 先走 Newton 步：Lu Lu' 就是平均 Hessian（或上一輪的），通常 2 到 3 步就到。走不通才交給 L-BFGS-B
+      nw <- if (use_newton) cvi_newton_mu(ev_mu, ms, cvi_precision_solve(cp, Lu), tol = if (factr_mu < 1e6) 1e-14 else 1e-11)
+      if (!is.null(nw)) return(list(mu = nw$mu, f_um = nw$res$f, gp = nw$res$gp))
       om <- stats::optim(ms, fn = \(m) ev_mu(m)$f, gr = \(m) ev_mu(m)$g,
                          method = "L-BFGS-B", control = list(maxit = mit, factr = factr_mu, lmm = 8L))
       r_end <- ev_mu(om$par)
@@ -462,6 +627,7 @@ um_cvi_solve <- function(eng, par, th, psi, chol_pattern = NULL, nz_pattern = NU
   elbo_hist <- c(elbo_hist, -r_cur$f)
   if (is.function(on_eval)) on_eval(r_cur$f, n_fg)
 
+  B_inv <- NULL
   if (P_free == 0L) {
     converged <- isTRUE(r_cur$ok)
   } else {
@@ -594,6 +760,7 @@ um_cvi_solve <- function(eng, par, th, psi, chol_pattern = NULL, nz_pattern = NU
     par = par_out,
     value = as.numeric(f_final),
     grad = as.numeric(r_cur$gp),
+    B_inv = B_inv,
     convergence = if (converged) 0L else 1L,
     counts = c(fg_both = n_fg, fgh = n_fgh, rounds = length(elbo_hist)),
     H = H_prof,
@@ -605,7 +772,7 @@ um_cvi_solve <- function(eng, par, th, psi, chol_pattern = NULL, nz_pattern = NU
       converged = converged,
       elbo = -as.numeric(f_final),
       elbo_hist = elbo_hist,
-      warm_start = if (use_lap) "laplace" else "cold",
+      warm_start = if (!is.null(L_start)) "coarse" else if (use_lap) "laplace" else "cold",
       laplace_time = lap_time,
       psi_mean = psi_mean_orig,
       psi_sd = psi_sd_orig,
@@ -616,6 +783,9 @@ um_cvi_solve <- function(eng, par, th, psi, chol_pattern = NULL, nz_pattern = NU
       nz_pairs = nz_pairs,
       fallback = attr(L_cur, "fallback") %||% cp$fallback %||% NULL,
       jitter = attr(L_cur, "jitter") %||% 0,
+      stacked = !is.null(stk),
+      stacked_why = stk_why,
+      hessian = if (!is.null(stk)) stk$info(),
       se_kind = if (!is.null(vcov_out)) "CVI profiled linear response"
     )
   )

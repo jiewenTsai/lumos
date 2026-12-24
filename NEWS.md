@@ -46,6 +46,15 @@
 - `.github/workflows/R-CMD-check.yaml` builds and checks lumos on Linux and macOS, with the engine and without it.
   It checks torch 0.16.3 with R 4.5 (that torch does not compile with R 4.6) and torch 0.17.0 with the current R.
 
+- Collapsed variational inference is 2.5 to 6 times faster with the same estimates (one thread, `S = 64`: 26.5 to
+  4.0 s with 60 shared variables, 151 to 55 s with 960). The draws are stacked and evaluated in one pass, which a
+  module supports with a function `prior_stacked(S)` and by reading the data column `draw__`; the first evaluation is
+  compared with the separate one, and `records$cvi$stacked` and `stacked_why` tell what was used. The mean of the
+  Gaussian is solved by Newton steps. The average Hessian uses 7 nodes held fixed where that agrees with the exact
+  one to 1e-4 of its scale. New `warm_start = "coarse"`.
+- The standard errors of collapsed variational inference are more accurate. The inner solve used to stop too early
+  for the finite differences: against a tightly converged reference the errors were up to 4.5 percent in a design
+  with 6 shared variables, and are now below 0.3 percent.
 - `print()` of a fit adds a note when the objective is nearly flat in one direction (smallest eigenvalue of the
   scaled outer Hessian below 0.001) and names the parameters involved. A 2PL with free slopes and a free standard
   deviation of the latent variable is reported this way; it used to print finite standard errors and nothing else.

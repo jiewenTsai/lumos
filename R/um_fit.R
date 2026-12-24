@@ -444,12 +444,12 @@ lumos_fit <- function(spec, data, chunk = 1000L, maxit = 500L, callbacks = list(
         cp_cfg$max_rounds
       }
       cr <- um_cvi_solve(
-        eng, par, th, psi,
+        eng, par, th, psi, stack = um_stack_maker(spec$module, lj, data, par, psi, nodes, spec, n, threads),
         chol_pattern = spec$chol_pattern, nz_pattern = spec$nz_pattern,
         S = cp_cfg$S, max_rounds = max_r,
         inner_maxit = cp_cfg$inner_maxit, damp = cp_cfg$damp,
         tol_p = cp_cfg$tol_p, tol_L = cp_cfg$tol_L,
-        warm_start = match.arg(cp_cfg$warm_start, c("auto", "laplace", "cold")),
+        warm_start = match.arg(cp_cfg$warm_start, c("auto", "laplace", "coarse", "cold")),
         se = isTRUE(se) || isTRUE(units),
         se_eps = cp_cfg$se_eps, se_side = cp_cfg$se_side,
         lower = lo_th, upper = hi_th, free = free,
@@ -721,6 +721,24 @@ lumos_fit <- function(spec, data, chunk = 1000L, maxit = 500L, callbacks = list(
     backend_why = why, engine = eng, records = ctx$records, vcov = ctx$vcov, hessian = H_out,
     se = if (!is.null(ctx$vcov)) stats::setNames(sqrt(diag(ctx$vcov)), nm_all[seq_len(nrow(ctx$vcov))]), units = unit_out,
     data = data, chunk = chunk, chunk_orig = chunk_orig), class = "lumos_fit")
+}
+
+# CVI 的 S 組抽樣點疊成一次求值用的引擎。模組要有 prior_stacked(S)，lj 要認得資料欄 draw__（每個單位用第幾組）。
+# 不支援時回傳 NULL。環境變數 LUMOS_CVI_NO_STACK 關掉它（只給量測用）
+um_stack_maker <- function(module, lj, data, par, psi, nodes, spec, n, threads) {
+  if (!is.list(module) || !is.function(module$prior_stacked) || !is.function(lj) || nzchar(Sys.getenv("LUMOS_CVI_NO_STACK"))) return(NULL)
+  nd <- nodes(spec$objective)
+  if (isTRUE(nd$per_unit) || nd$M != 1L || (spec$n_class %||% 1L) > 1L) return(NULL)
+  function(S, points = NULL) {
+    if (!is.null(points)) nd <- nodes(spec$objective, min(points, as.integer(spec$points)))
+    dat <- lapply(data, \(t) t$`repeat`(c(S, rep(1L, t$ndim - 1L))))
+    dat$draw__ <- lumos_tensor(matrix(rep(as.numeric(seq_len(S) - 1L), each = n), ncol = 1L))
+    big <- par
+    for (v in psi) big[[v]] <- torch_zeros(par[[v]]$numel() * S, dtype = dt64())
+    # 一塊的 單位 x 節點 不超過約 6 萬：再大時單次運算已經夠大，疊更多沒有好處，只多用記憶體
+    ck <- min(max(256L, 65536L %/% as.integer(nd$K * nd$M)), as.integer(ceiling(n * S / max(1L, threads))))
+    lumos_um_engine(lj, dat, spec$d, nd, big, psi = psi, chunk = ck, prior = um_prior_f64(module$prior_stacked(S)), threads = threads)
+  }
 }
 
 # ---- 自然尺度：點估計、Jacobian、報告 ----
