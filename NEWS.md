@@ -1,5 +1,8 @@
 # lumos 0.9.0 (development)
 
+- New `lumos_layer_score()`: for one simulated data set, the gradient of the objective a fit used (Laplace or
+  collapsed variational inference on the shared layer) and an unbiased estimate of the gradient of the exact marginal
+  likelihood, at the same parameters. `jaba.torch::jaba_score_check()` averages the difference over data sets.
 - `logLik()` returns the element `loglik` of a fit that has one: the log-likelihood at a posterior mode, without the
   priors. The MAP fits of jaba.torch have it, so their `AIC()` and `BIC()` no longer count the priors.
 - `lumos_cvi()` uses the coloured sparse Hessian for more designs: also with more than 24 colours, when the colours are at
