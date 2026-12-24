@@ -1,5 +1,8 @@
 # lumos 0.9.0 (development)
 
+- `lumos_cvi()` uses the coloured sparse Hessian for more designs: also with more than 24 colours, when the colours are at
+  most a quarter of the elements of the shared layer. With 300 elements and 31 colours a fit went from 10.0 to 5.6
+  seconds (Apple M4, 4 threads). The results agree to 1e-11.
 - The row-by-row Hessian no longer stops with "index out of range in self" when derivatives vanish at the starting
   values, as with binomial data of an even number of trials and all starting values at 0. The unit and node of an element
   came from ratios of derivatives that were only rounding error. Such elements are now placed at a moved point. In other

@@ -2273,7 +2273,10 @@ CviBatchOut core_cvi_batch(const std::vector<void*>& hs, const double* p_data, i
   // LUMOS_CVI_NO_CPR (measurement only): force the dense Hessian path, to time the two against each other.
   if (want_H != 0 && M_nz > 0 && q >= 8 && std::getenv("LUMOS_CVI_NO_CPR") == nullptr) {
     cpr_color_graph(q, sparse_i, sparse_j, M_nz, cpr_color, cpr_n_colors);
-    if (cpr_n_colors > 0 && cpr_n_colors <= std::min(q / 2, 24)) {
+    // Few colours, or many fewer colours than elements. Whole fits on Apple M4 with 4 threads, random pairs of elements, dense
+    // over coloured time: q 120 to 500 with 28 to 80 colours, all at most q / 4, gave 1.3 to 3.7; q 60 with 28 colours gave
+    // 1.0 and with 54 colours 0.7; q 200 with 75 colours gave 0.9.
+    if (cpr_n_colors > 0 && cpr_n_colors <= std::max(std::min(q / 2, 24), q / 4)) {
       try {
         auto* m_first = static_cast<Marginal*>(hs[0]);
         Tensor psi0 = at::from_blob(psi_draws[0].data(), {q}, at::kDouble).clone().to(dev);
