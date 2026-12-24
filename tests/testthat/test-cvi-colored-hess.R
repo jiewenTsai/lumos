@@ -71,16 +71,8 @@ test_that("C++ distance-2 CPR colored sparse Hessian matches dense moving & fixe
   expect_equal(sp_bad$x, diag(H_dn_fix), tolerance = 1e-8)
 })
 
-test_that("CVI gets the same average Hessian from the coloured and the dense path when fixed nodes are not accurate", {
-  skip_if_no_torch()
-  skip_if_not(lumos_ad_available())
-  skip_if_not_installed("Matrix")
-  # 每個單位讀共用層的兩個元素，共用層 60 維。CVI 的抽樣點離眾數有一段距離，
-  # 固定節點的 Hessian 在這裡差到千分之七，引擎的檢查會改算精確版。著色路徑要做同一個檢查，不能一律用固定節點
-  set.seed(20261284)
-  R <- 60L
-  r1 <- rep(seq_len(R), 5L)
-  rater <- cbind(r1, ((r1 + rep(seq_len(5L), each = R) - 1L) %% R) + 1L)
+# one CVI start on a model where each unit reads two elements of the shared layer: coloured against dense Hessian
+same_hessian <- function(R, rater) {
   N <- nrow(rater)
   y <- matrix(rbinom(N * 2L, 1L, plogis(0.2 + rnorm(N)[row(rater)] + 0.7 * rnorm(R)[rater])), N, 2L)
   mod <- list(
@@ -115,4 +107,25 @@ test_that("CVI gets the same average Hessian from the coloured and the dense pat
   expect_equal(a$H_psi, b$H_psi, tolerance = 1e-9)
   expect_equal(a$psi_mean, b$psi_mean, tolerance = 1e-6)
   expect_equal(a$elbo, b$elbo, tolerance = 1e-9)
+}
+
+test_that("CVI gets the same average Hessian from the coloured and the dense path when fixed nodes are not accurate", {
+  skip_if_no_torch()
+  skip_if_not(lumos_ad_available())
+  skip_if_not_installed("Matrix")
+  # 每個單位讀共用層的兩個元素，共用層 60 維。CVI 的抽樣點離眾數有一段距離，
+  # 固定節點的 Hessian 在這裡差到千分之七，引擎的檢查會改算精確版。著色路徑要做同一個檢查，不能一律用固定節點
+  set.seed(20261284)
+  R <- 60L
+  r1 <- rep(seq_len(R), 5L)
+  same_hessian(R, cbind(r1, ((r1 + rep(seq_len(5L), each = R) - 1L) %% R) + 1L))
+})
+
+test_that("CVI gets the same average Hessian with more than 24 colours", {
+  skip_if_no_torch()
+  skip_if_not(lumos_ad_available())
+  skip_if_not_installed("Matrix")
+  # 120 elements in random pairs, 10 units each: 28 colours, below a quarter of the elements
+  set.seed(2)
+  same_hessian(120L, t(replicate(600L, sample.int(120L, 2L))))
 })

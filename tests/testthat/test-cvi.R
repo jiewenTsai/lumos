@@ -1,7 +1,7 @@
 # Tests for Block 3: lumos C++ CVI primitives, OA-CVI solver (lumos_cvi / psi_method = "cvi"),
 # Profiled / Linear-Response SE, and lumos_callback_psi_check().
 
-test_that("C++ CSC sparse triangular solve (cvi_tri_fwd) and VJP backward (cvi_tri_bwd) match dense & FD", {
+test_that("C++ CSC sparse triangular solve (cvi_tri_fwd) solves L^T delta = Z", {
   skip_if_no_torch()
   skip_if_not(lumos::lumos_ad_available())
   skip_if_not_installed("Matrix")
@@ -16,20 +16,9 @@ test_that("C++ CSC sparse triangular solve (cvi_tri_fwd) and VJP backward (cvi_t
   ri <- as.integer(Lsp@i)
   lv <- as.numeric(Lsp@x)
   Z <- matrix(rnorm(q * S), q, S)
-  W <- matrix(rnorm(q * S), q, S)
 
   delta <- lumos:::cvi_tri_fwd(cp, ri, lv, Z)
   expect_equal(t(L) %*% delta, Z, tolerance = 1e-12)
-
-  gL <- lumos:::cvi_tri_bwd(cp, ri, lv, delta, W)
-  eps <- 1e-6
-  fd <- numeric(length(lv))
-  for (k in seq_along(lv)) {
-    lp <- lv; lp[k] <- lp[k] + eps
-    lm <- lv; lm[k] <- lm[k] - eps
-    fd[k] <- (sum(W * lumos:::cvi_tri_fwd(cp, ri, lp, Z)) - sum(W * lumos:::cvi_tri_fwd(cp, ri, lm, Z))) / (2 * eps)
-  }
-  expect_equal(gL, fd, tolerance = 1e-8)
 })
 
 test_that("C++ lumos_cvi_batch matches R fg_both/fgh averaging (dense & sparse H, 1 vs 4 threads)", {

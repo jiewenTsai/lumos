@@ -88,13 +88,9 @@ cvi_psi_marginal_sd <- function(L_val, cp) {
   sd_perm[cp$inv_perm]
 }
 
-# Thin wrappers around C++ CSC sparse triangular solve (L^T delta = Z) and VJP backward (L u = G, g_L).
+# Thin wrapper around the C++ CSC sparse triangular solve L^T delta = Z (core_cvi_batch() calls the same core).
 cvi_tri_fwd <- function(col_ptr, row_idx0, L_val, Z) {
   .Call(C_lumos_cvi_tri_fwd, as.integer(col_ptr), as.integer(row_idx0), as.numeric(L_val), as.matrix(Z))
-}
-
-cvi_tri_bwd <- function(col_ptr, row_idx0, L_val, delta, G_psi) {
-  .Call(C_lumos_cvi_tri_bwd, as.integer(col_ptr), as.integer(row_idx0), as.numeric(L_val), as.matrix(delta), as.matrix(G_psi))
 }
 
 # Deterministic antithetic tiled randomly-shifted Sobol normal matrix Z [q, S] (S even).
@@ -386,6 +382,11 @@ um_cvi_solve <- function(eng, par, th, psi, chol_pattern = NULL, nz_pattern = NU
   # Stage 2: Profiled Outer Quasi-Newton (Projected BFGS) on the OA-CVI score equation g_prof(phi) = 0.
   # At fixed phi, inner (mu, L) equilibrates rapidly (contraction ~0.15, 2-3 OA steps), avoiding the
   # slow joint EM contraction (rho ~0.98 on sparse crossed variance components).
+  # Hand-written because the profiled value is not consistent with its gradient (it can still fall where the gradient is
+  # zero), so line searches on the value stall. From the Laplace start on 12 data sets (salamander-like 20 x 20 and 40 x 40,
+  # ring 200 x 200, 2PL with crossed raters) this loop converged on all in 2-6 evaluations; optim(L-BFGS-B) got max|g|
+  # below 2.5e-3 on at most 4 (7-78 evaluations) and nlminb() on at most 3 (4-57), with or without scaling. L-BFGS-B is not reentrant either: with the
+  # inner optim() on mu nested in it, R crashes.
   n_fg <- 0L
   n_fgh <- 0L
   elbo_hist <- numeric(0)
