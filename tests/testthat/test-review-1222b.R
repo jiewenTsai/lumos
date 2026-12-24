@@ -3,6 +3,7 @@
 tt <- function(v, g = FALSE) torch::torch_tensor(v, dtype = torch::torch_float64())$requires_grad_(g)
 
 test_that("betainc and gammainc: no NaN or Inf gradient in x at or beyond the edges; finite edge values kept", {
+  skip_if_not(lumos::lumos_ad_available(), "needs the C++ engine of lumos, which is not loaded")
   gx <- function(f) {
     x <- tt(f$x, TRUE)
     y <- f$fn(x)
@@ -22,6 +23,7 @@ test_that("betainc and gammainc: no NaN or Inf gradient in x at or beyond the ed
 })
 
 test_that("betainc: d/da and d/db from the joint pass match finite differences", {
+  skip_if_not(lumos::lumos_ad_available(), "needs the C++ engine of lumos, which is not loaded")
   a <- tt(2.3, TRUE); b <- tt(1.7, TRUE); x <- tt(0.35)
   g <- torch::autograd_grad(lumos::t_betainc(a, b, x), list(a, b))
   h <- 1e-6
@@ -48,6 +50,7 @@ test_that("dzipois at zi = 0 and 1, stukel far out, cloglog at p = 1: finite gra
 })
 
 test_that("td_norm_cens can be recorded with x and status as tape inputs", {
+  skip_if_not(lumos::lumos_ad_available(), "needs the C++ engine of lumos, which is not loaded")
   x <- tt(c(0.3, 1.2, -0.4)); st <- torch::torch_tensor(c(0L, 1L, -1L), dtype = torch::torch_long()); mu <- tt(0.1)
   f <- function(mu, x, st) lumos::td_norm_cens(x, mu, 1, status = st)
   tp <- lumos::lumos_tape(f, list(mu, x, st))
@@ -97,6 +100,7 @@ test_that("small R-level fixes: d0 engine n_unit, nodes scale, sandwich with one
 })
 
 test_that("lumos_optimize dispatches on the embedding; R psi engines work; a reloaded handle errors", {
+  skip_if_not(lumos::lumos_ad_available(), "needs the C++ engine of lumos, which is not loaded")
   set.seed(3); n <- 60L
   y <- 0.4 + 0.8 * rnorm(n) + matrix(rnorm(n * 5L), n, 5L)
   par <- list(mu = tt(0), ls = tt(0)); data <- list(y = tt(y))

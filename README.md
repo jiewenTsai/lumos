@@ -12,7 +12,7 @@ Status: under development. The interface may still change, the package is not on
   - Special functions missing or fragile in default bindings: `t_ndtr()`, `t_log_ndtr()`, `t_ndtri()`, `t_erfcx()`, `t_logit()`, `t_xlog1py()`, `t_multigammaln()`.
   - Linear algebra helpers: `t_lu_factor()` and `t_lu_solve()` (differentiable), `t_ldl_factor()` and `t_ldl_solve()` (values only: libtorch has no derivative for the LDL solve).
   - The `t_*()` special functions call the libtorch function and keep the dtype of their input (a `float32` tensor gives `float32`). The `td_*()` densities and the bijectors convert to `float64`.
-  - `t_betainc()`, `t_gammainc()`, `t_gammaincc()` and `t_stdtr()` are lumos' own operators (libtorch has no incomplete beta, and no gradient in the shape of the incomplete gamma). They work on CPU tensors only and stop with an error for MPS, CUDA or meta tensors. `?t_betainc` gives the measured accuracy.
+  - `t_betainc()`, `t_betaincc()`, `t_gammainc()`, `t_gammaincc()` and `t_stdtr()` are lumos' own operators (libtorch has no incomplete beta, and no gradient in the shape of the incomplete gamma). They have first and second derivatives in every argument and work inside `lumos_grad()`, `lumos_jvp()`, `lumos_hessian()` and `lumos_vmap()`. They work on CPU tensors only and stop with an error for MPS, CUDA or meta tensors. `?t_betainc` has the table of what is supported and the measured accuracy.
   - `lumos_tape()` records a function of tensors and replays it in C++. Like any trace it keeps the control flow of the recording run; `?lumos_tape` lists what stops a recording and what the tape cannot see.
   - Safe conversion and device-propagation helpers: `td_as_f64()`, `td_as_long()`, `td_scalar()`, `td_device_of()`.
 - **Numerically Guarded Log-Densities (`torch_densities.R`)**
@@ -38,9 +38,45 @@ torch::install_torch()
 remotes::install_github("jiewenTsai/lumos")
 ```
 
-Requires R (>= 4.4.0), `torch (>= 0.16.0)` and a C++17 compiler. Tested with R torch 0.16.3 (libtorch 2.7.1) on macOS arm64.
+Requires R (>= 4.4.0), `torch` (>= 0.16.0), and a C++17 compiler.
 
-When libtorch is not found at build time, and on Windows, lumos is built without the C++ engine and runs on its R engine, which is several times slower (about 4 times for a 2PL with 20000 persons and 20 items in one comparison). A binary package built on another machine is in the same position. `fit$backend` says which engine a fit used.
+`lumos_sitrep()` prints what was built and what is loaded:
+
+```r
+lumos::lumos_sitrep()
+#> lumos 0.9.0 on aarch64-apple-darwin20
+#>   C++ engine:      loaded
+#>   built against:   torch 0.16.3, libtorch 2.7.1
+#>   installed:       torch 0.16.3, libtorch 2.7.1
+#>   libtorch threads: fixed after the first parallel operator
+```
+
+## Limits
+
+**The C++ engine belongs to one version of torch.** The function transforms, `lumos_tape()`, the operators behind `t_betainc()` and the fast path of `lumos_fit()` are one compiled library. It is built against the libtorch and the lantern library of the R torch that is installed when lumos is installed, and it uses parts of both that are not a public interface (the level stack of functorch, forward-mode levels, the hooks that record operators, two functions of lantern). All of these calls are in `src/lumos_shim.h` and `src/lumos_shim.cpp`.
+
+- When lumos is loaded it compares the version of the R package torch and of libtorch with the ones recorded at build time. If they differ, the engine is not loaded: `lumos_ad_available()` is `FALSE`, attaching lumos says why, `lumos_fit()` runs on the R engine (with one warning in the session), and the functions that need the engine stop with the reason. Reinstall lumos from source after changing torch.
+- After loading, the engine checks itself against the running libtorch (layout of the objects it reads, tensor handles, recording, one level each of grad, vmap and forward mode) and turns itself off if a check fails.
+- Not detected: a libtorch with the same version number that was compiled differently.
+- Tested: torch 0.16.3 with libtorch 2.7.1. Versions 0.16.0 to 0.16.2 were not tested here. With a torch newer than 0.16.3 lumos loads, but the engine stays off and fits run on the R engine. `LUMOS_UNTESTED_TORCH=1` turns it on anyway (the self check still runs).
+
+**Without the engine.** When libtorch is not found at build time, on Windows, and with `LUMOS_NO_AD=1`, lumos is built without the engine. The densities, bijectors, quadrature rules, samplers and `lumos_fit()` (R engine) work. The function transforms, `lumos_tape()`, `t_betainc()`, `t_betaincc()`, `t_gammainc()`, `t_gammaincc()`, `t_stdtr()`, `lumos_index_select()`, `lumos_gather()` and `backend = "cpp"` stop with a message that says the engine is missing and how to get it. The R engine is several times slower (about 4 times for a 2PL with 20000 persons and 20 items in one comparison). `fit$backend` says which engine a fit used and `fit$backend_why` why. A binary package built on another machine has the engine only if that machine had the same torch.
+
+**Devices and types.** The densities, bijectors and engines work in `float64` / `int64` and are tested on CPU tensors. `t_betainc()` and its relatives read CPU memory: a tensor on MPS, CUDA or a meta tensor stops with an error that names the argument.
+
+**Derivatives of `t_betainc()`, `t_gammainc()`, `t_stdtr()`.** First and second derivatives in every argument, in reverse and forward mode and under `lumos_vmap()`. A third derivative that differentiates two or more times in a shape parameter stops with an error that names the function and the transform. `?t_betainc` has the full table.
+
+**What was tested where.**
+
+| Platform | Status |
+|---|---|
+| macOS arm64, R 4.5.3, torch 0.16.3 (libtorch 2.7.1), CPU | All tests run here, with the engine and without it (`tools/check-no-engine.sh`) |
+| macOS arm64, MPS device | Only that `t_betainc()` and its relatives refuse an MPS tensor with a clear error |
+| Linux | Not run. `.github/workflows/R-CMD-check.yaml` builds and checks lumos on `ubuntu-latest` and `macos-latest`; it has not run yet. On Linux libtorch uses OpenMP threads, a branch of the thread code that macOS does not take |
+| CUDA | Not run. No test has been run on a CUDA device. In the code a CUDA tensor takes the same refusal as an MPS tensor in `t_betainc()` and its relatives |
+| Windows | Not run. lumos builds without the engine there (`configure.win`) |
+
+To repeat the build without the engine: `sh tools/check-no-engine.sh`. It installs lumos with `LUMOS_NO_AD=1` into a library of its own and runs the test suite against it.
 
 ## Checking lumos against PyTorch
 
@@ -52,7 +88,10 @@ None of these is needed in normal use. They are read by the C++ and R engines, a
 
 | Variable | Effect |
 |---|---|
-| `LUMOS_NO_AD` (at install time) | Builds lumos without the C++ engine and the function transforms |
+| `LUMOS_NO_AD=1` at install time | Builds lumos without the C++ engine |
+| `LUMOS_NO_AD=1` when lumos is loaded | Does not load an engine that was built; lumos behaves as if built without it |
+| `LUMOS_UNTESTED_TORCH=1` when lumos is loaded | Uses the engine with a torch newer than the newest one lumos was tested with |
+| `LUMOS_CXXFLAGS` at install time | Extra compiler flags for the engine |
 | `LUMOS_UM_TIME`, `LUMOS_UM_ROWS_INFO`, `LUMOS_UM_ROWS_FULLCHECK`, `LUMOS_UM_CUTINFO`, `LUMOS_UM_CUTOPS`, `LUMOS_DEBUG_MEM` | Print timings, the choice of Hessian path, the difference between the row-by-row Hessian and the full one, the recorded operations, or memory use. They do not change a result |
 | `LUMOS_NO_HOIST`, `LUMOS_UM_NO_RED`, `LUMOS_UM_NO_SLOT_COLOUR`, `LUMOS_NO_COLOUR`, `LUMOS_CVI_NO_CPR` | Turn off one optimisation each (hoisting of constants, the reduced row Hessian, the coloured Hessians, the compressed Hessian of CVI) and take the plain, slower path. They exist to time the two paths against each other and to isolate a bug |
 
@@ -93,7 +132,6 @@ lumos is free software under the GNU General Public License, version 3 or later 
 
 lumos calls, but does not include, torch and LibTorch (BSD-style licences).
 
-lumos includes two pieces by other authors, both under licences that allow it. Their notices are in [inst/COPYRIGHTS](inst/COPYRIGHTS).
+lumos includes one piece by other authors, under a licence that allows it. Its notice is in [inst/COPYRIGHTS](inst/COPYRIGHTS).
 
-- JSON for Modern C++ 3.11.2 by Niels Lohmann (MIT), unchanged, in `src/vendor/nlohmann/`.
 - The Sobol direction numbers of Joe and Kuo (2008) (BSD-style), the table in `src/lumos_sobol.cpp`.

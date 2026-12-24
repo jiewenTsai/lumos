@@ -1,4 +1,5 @@
-# Two guards against R torch (0.17.0) traps, seen only by the code of this package. Both can go once torch fixes them
+# Two guards against traps of R torch (present in 0.16.3, the version lumos is tested with), seen only by the code of
+# this package. Both can go once torch fixes them
 # upstream (mlverse/torch pull requests 1471 and 1496).
 #
 # 1. One way in. torch_tensor() of a matrix with one column or one row (and a matching dtype) borrows the memory of the R

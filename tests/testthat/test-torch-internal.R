@@ -224,7 +224,13 @@ test_that("new special wrappers (t_xlogy, t_entr, t_gammainc, t_gammaincc) match
   ref_ent <- ifelse(pv == 0, 0, -pv * log(pv))
   expect_lt(max(abs(as.numeric(out_ent) - ref_ent)), 1e-14)
 
-  # t_gammainc / t_gammaincc vs stats::pgamma
+})
+
+test_that("t_gammainc and t_gammaincc match R in float64", {
+  skip_if_no_torch()
+  skip_if_not(lumos_ad_available(), "t_gammainc() and t_gammaincc() are operators of the C++ engine, which is not loaded")
+  dt <- torch::torch_float64()
+  f64 <- function(v) torch::torch_tensor(v, dtype = dt)$clone()
   av <- c(0.5, 1.0, 2.5, 5.0)
   qv <- c(0.1, 1.0, 3.5, 8.0)
   out_gi <- t_gammainc(f64(av), f64(qv))
@@ -313,11 +319,13 @@ test_that("new special and linalg wrappers handle edge cases, batched mixed PD/n
   expect_true(all(is.finite(as.numeric(t_entr(x0)))))
   expect_equal(as.numeric(t_entr(x0)[1L]), 0)
 
-  a_wide <- c(0.05, 0.5, 1.0, 10.0, 50.0)
-  x_wide <- c(1e-4, 0.2, 1.0, 12.0, 65.0)
-  xt <- torch::torch_tensor(x_wide, dtype = dt, requires_grad = TRUE)
-  g_gi <- torch::autograd_grad(t_gammainc(f64(a_wide), xt)$sum(), xt)[[1L]]
-  expect_lt(max(abs(as.numeric(g_gi) - stats::dgamma(x_wide, shape = a_wide))), 1e-11)
+  if (lumos_ad_available()) {  # t_gammainc() is an operator of the C++ engine
+    a_wide <- c(0.05, 0.5, 1.0, 10.0, 50.0)
+    x_wide <- c(1e-4, 0.2, 1.0, 12.0, 65.0)
+    xt <- torch::torch_tensor(x_wide, dtype = dt, requires_grad = TRUE)
+    g_gi <- torch::autograd_grad(t_gammainc(f64(a_wide), xt)$sum(), xt)[[1L]]
+    expect_lt(max(abs(as.numeric(g_gi) - stats::dgamma(x_wide, shape = a_wide))), 1e-11)
+  }
 
   # Batched [6, 4, 4] t_cholesky_ex with mixed PD / non-PD slices + left=FALSE solve_triangular
   set.seed(2026)

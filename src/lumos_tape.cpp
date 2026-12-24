@@ -35,15 +35,12 @@
 // taken for a constant (its shape and values frozen) and the operator that
 // made it was dropped as unused.
 
-// libtorch is a release build: RecordFunction has debug-only members under
-// !NDEBUG, so this file must see the same layout.
-#ifndef NDEBUG
-#define NDEBUG
-#endif
-#include <ATen/core/dispatch/Dispatcher.h>
-#include <ATen/record_function.h>
+// The observer (at::RecordFunction), lantern's raw pointers and the NDEBUG that the layout of libtorch's objects
+// needs are in lumos_shim.h, which must come first.
+#include "lumos_shim.h"
+
+#include <ATen/core/stack.h>
 #include <c10/core/GradMode.h>
-#include <torch/torch.h>
 
 #include <R_ext/Print.h>
 #include <cstdlib>
@@ -55,13 +52,6 @@
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
-
-namespace from_raw {
-at::Tensor& Tensor(void* x);
-}
-namespace make_raw {
-void* Tensor(const at::Tensor& x);
-}
 
 namespace {
 
@@ -138,7 +128,7 @@ struct Tape {
 };
 
 thread_local Tape* g_rec = nullptr;
-thread_local at::CallbackHandle g_handle = 0;
+thread_local uint64_t g_handle = 0;
 
 const void* storage_of(const at::Tensor& x) {
   return x.has_storage() ? static_cast<const void*>(x.storage().unsafeGetStorageImpl()) : nullptr;
@@ -233,26 +223,26 @@ Arg record_arg(Tape* t, const c10::IValue& v) {
   return a;
 }
 
-std::unique_ptr<at::ObserverContext> on_start(const at::RecordFunction& fn) {
+void on_start(const lumos_shim::OpEvent& ev) {
   Tape* t = g_rec;
-  if (!t) return nullptr;
+  if (!t) return;
   int d = t->depth++;
-  if (d > 0 || !t->error.empty()) return nullptr;
-  auto name = fn.operator_name();
+  if (d > 0 || !t->error.empty()) return;
+  auto name = ev.op();
   if (!name.has_value()) {
-    t->error = std::string("operator without a schema: ") + fn.name();
-    return nullptr;
+    t->error = std::string("operator without a schema: ") + ev.name();
+    return;
   }
   auto h = c10::Dispatcher::singleton().findSchema(*name);
   if (!h.has_value()) {
-    t->error = std::string("operator not in the dispatcher: ") + fn.name();
-    return nullptr;
+    t->error = std::string("operator not in the dispatcher: ") + ev.name();
+    return;
   }
   Op op(*h);
   op.no_grad = t->grad_at_begin && !c10::GradMode::is_enabled();
   const auto& sargs = h->schema().arguments();
   size_t i = 0;
-  for (const c10::IValue& v : fn.inputs()) {
+  for (const c10::IValue& v : ev.inputs) {
     Arg a = record_arg(t, v);
     if (i < sargs.size() && sargs[i].alias_info() && sargs[i].alias_info()->isWrite()) a.written = true;
     op.args.push_back(std::move(a));
@@ -286,16 +276,15 @@ std::unique_ptr<at::ObserverContext> on_start(const at::RecordFunction& fn) {
     }
   }
   t->rec.push_back(std::move(op));
-  return nullptr;
 }
 
-void on_end(const at::RecordFunction& fn, at::ObserverContext*) {
+void on_end(const lumos_shim::OpEvent& ev) {
   Tape* t = g_rec;
   if (!t) return;
   int d = --t->depth;
   if (d > 0 || !t->error.empty() || t->rec.empty()) return;
   Op& op = t->rec.back();
-  for (const c10::IValue& v : fn.outputs()) {
+  for (const c10::IValue& v : *ev.outputs) {
     Out o;
     if (v.isTensor() && v.toTensor().defined()) {
       o.kind = A_TENSOR;
@@ -417,18 +406,15 @@ void* core_tape_begin(const std::vector<void*>& inputs) {
   if (g_rec) throw std::runtime_error("a tape is already recording on this thread");
   auto* t = new Tape();
   t->n_inputs = (int)inputs.size();
-  for (void* p : inputs) new_slot(t, from_raw::Tensor(p), true);
+  for (void* p : inputs) new_slot(t, lumos_shim::tensor(p), true);
   {
     std::vector<at::Tensor> in;
-    for (void* p : inputs) in.push_back(from_raw::Tensor(p));
+    for (void* p : inputs) in.push_back(lumos_shim::tensor(p));
     t->seen.push_back(shape_sig(in));
   }
   t->grad_at_begin = c10::GradMode::is_enabled();
   g_rec = t;
-  g_handle = at::addThreadLocalCallback(at::RecordFunctionCallback(&on_start, &on_end)
-                                            .needsInputs(true)
-                                            .needsOutputs(true)
-                                            .scopes({at::RecordScope::FUNCTION}));
+  g_handle = lumos_shim::observe_begin(&on_start, &on_end);
   return t;
 }
 
@@ -437,14 +423,14 @@ void* core_tape_begin(const std::vector<void*>& inputs) {
 std::string core_tape_end(void* h, const std::vector<void*>& outputs) {
   auto* t = static_cast<Tape*>(h);
   if (g_rec == t) {
-    at::removeCallback(g_handle);
+    lumos_shim::observe_end(g_handle);
     g_rec = nullptr;
   }
   if (outputs.empty()) {
     if (t->error.empty()) t->error = "recording abandoned";
   } else if (t->error.empty()) {
     for (void* p : outputs) {
-      at::Tensor& y = from_raw::Tensor(p);
+      at::Tensor& y = lumos_shim::tensor(p);
       auto it = t->slot_of.find(y.unsafeGetTensorImpl());
       if (it == t->slot_of.end()) {
         t->error = "an output was not made by a recorded operator";
@@ -807,7 +793,7 @@ std::vector<at::Tensor> tape_replay_hoisted(void* h, const std::vector<at::Tenso
 bool core_tape_seen(void* h, const std::vector<void*>& inputs, bool mark) {
   auto* t = static_cast<Tape*>(h);
   std::vector<at::Tensor> in;
-  for (void* p : inputs) in.push_back(from_raw::Tensor(p));
+  for (void* p : inputs) in.push_back(lumos_shim::tensor(p));
   if (shape_seen(t, in)) return true;
   if (mark) t->seen.push_back(shape_sig(in));
   return false;
@@ -818,7 +804,7 @@ bool core_tape_seen(void* h, const std::vector<void*>& inputs, bool mark) {
 // the tape, and a replay at another size can be wrong without an error).
 std::vector<void*> core_tape_run(void* h, const std::vector<void*>& inputs, bool guard, bool* unseen) {
   std::vector<at::Tensor> in;
-  for (void* p : inputs) in.push_back(from_raw::Tensor(p));
+  for (void* p : inputs) in.push_back(lumos_shim::tensor(p));
   std::vector<void*> res;
   if (unseen) *unseen = false;
   if (guard) {
@@ -827,7 +813,7 @@ std::vector<void*> core_tape_run(void* h, const std::vector<void*>& inputs, bool
       return res;
     }
   }
-  for (const at::Tensor& y : tape_replay(h, in)) res.push_back(make_raw::Tensor(y));
+  for (const at::Tensor& y : tape_replay(h, in)) res.push_back(lumos_shim::raw(y));
   return res;
 }
 
@@ -835,7 +821,7 @@ std::vector<void*> core_tape_run(void* h, const std::vector<void*>& inputs, bool
 int core_tape_is_dyn(void* x) {
   Tape* t = g_rec;
   if (!t) return -1;
-  const at::Tensor& v = from_raw::Tensor(x);
+  const at::Tensor& v = lumos_shim::tensor(x);
   auto it = t->slot_of.find(v.unsafeGetTensorImpl());
   if (it != t->slot_of.end()) return t->dyn[it->second] ? 1 : 0;
   // not a tensor the recorder has seen: it still depends on the inputs when it shares memory with one that does
@@ -854,7 +840,7 @@ void core_tape_free(void* h) {
   // freed while still recording on this thread (should not happen after lumos_tape's on.exit): take the callback off
   // first, or it would read freed memory on every later op
   if (g_rec == t) {
-    at::removeCallback(g_handle);
+    lumos_shim::observe_end(g_handle);
     g_rec = nullptr;
   }
   delete t;

@@ -1,5 +1,41 @@
 # lumos 0.9.0 (development)
 
+- `t_betainc()`, `t_gammainc()`, `t_gammaincc()` and `t_stdtr()` now work inside the function transforms of lumos.
+  `lumos_grad()`, `lumos_jvp()`, `lumos_hessian()`, `lumos_jacfwd()` and `lumos_vmap(lumos_grad(f))` through any of
+  them used to stop with "cannot use C++ torch::autograd::Function with functorch transforms", and `lumos_vmap()`
+  alone took libtorch's slow fallback with a warning. The operators are now written like libtorch's own: an autograd
+  node, forward-mode formulas for every argument and batching rules.
+- These functions have second derivatives in every argument (a second derivative in `a`, `b` or `df` used to stop
+  with an error). A third derivative that differentiates two or more times in a shape parameter stops with an error
+  that names the function and the transform. `?t_betainc` has the table of what is supported.
+- The derivatives of these functions are more accurate. Against a 40-digit reference, on a grid with shapes from
+  0.05 to 1e10, the largest relative error of a first derivative went from 3.09e-05 to 1.59e-13 for `t_betainc()`
+  and from 1.85e-05 to 7.90e-14 for `t_gammainc()`. The derivative in `x` (the density) was written with `lgamma()`
+  and lost digits in proportion to the shape; the derivatives in `a` and `b` used a digamma function good to 1e-11.
+- New `t_betaincc()`, the complement `1 - I_x(a, b)` computed as such. `t_stdtr()` uses it for `t < 0`, where it
+  returned 1/2 minus a number near 1/2: `t_stdtr(1000, -30)` gave 0 and now gives 7.69e-142, as `pt()` does.
+- The C++ engine is checked against the installed torch before it is used. It is now a library of its own
+  (`lumos_engine.so`), loaded only when the R package torch and the libtorch are the versions it was built against,
+  and it then checks itself against the running libtorch. When it is not loaded, attaching lumos says why,
+  `lumos_fit()` runs on the R engine (one warning in the session when the engine was built for another torch), and
+  the functions that need the engine stop with the reason. The operators of lumos used to be registered in libtorch
+  while the library was being loaded, before any check could run. New `lumos_sitrep()` prints the build, the
+  installed torch and the state of the engine. `?lumos_grad` describes the checks and what they cannot see.
+- lumos was tested with torch 0.16.3 (libtorch 2.7.1). With a newer torch the engine is not loaded and fits run on the
+  R engine, until lumos has been tested with it; `LUMOS_UNTESTED_TORCH=1` turns the engine on anyway.
+- All the code that uses internals of libtorch and lantern is in `src/lumos_shim.h` and `src/lumos_shim.cpp`.
+- The copy of JSON for Modern C++ in `src/vendor` is gone (984K). No file of lumos used it and the libtorch
+  headers that lumos includes do not need it.
+- A build without the engine (no libtorch at install time, Windows, or `LUMOS_NO_AD=1`) now works: `lumos_fit()`
+  with the R engine stopped with "the tensors of this object are gone", `lumos_save()` gave every tensor the same
+  key, and `td_norm_cens()` stopped. Every function that needs the engine says so. `tools/check-no-engine.sh`
+  builds lumos this way and runs the tests against it. `LUMOS_NO_AD=1` in a session also keeps a built engine from
+  being loaded.
+- `torch_internal_fn()` says, when a function is missing from torch, which version of torch is installed and which
+  one lumos was tested with; `torch_internal_check()` returns a `message` that lists what is missing.
+- `.github/workflows/R-CMD-check.yaml` builds and checks lumos on Linux and macOS, with the engine and without it.
+  It has not run yet.
+
 - `print()` of a fit adds a note when the objective is nearly flat in one direction (smallest eigenvalue of the
   scaled outer Hessian below 0.001) and names the parameters involved. A 2PL with free slopes and a free standard
   deviation of the latent variable is reported this way; it used to print finite standard errors and nothing else.
@@ -34,8 +70,8 @@
   fit). The libtorch of R torch on macOS lets the number be set only once, so lumos does not touch it there.
 - `lumos_tape_mermaid()` and `lumos_tape_dot()` draw the edges (their pattern did not match the lines of the tape)
   and have a help page.
-- `inst/COPYRIGHTS` lists the work of other authors that lumos includes (JSON for Modern C++, the Sobol direction
-  numbers of Joe and Kuo), with their licences. `src/lumos_sobol.cpp` carries the licence of the direction numbers.
+- `inst/COPYRIGHTS` lists the work of other authors that lumos includes (the Sobol direction numbers of Joe and
+  Kuo), with its licence. `src/lumos_sobol.cpp` carries the licence of the direction numbers.
 
 - `nobs()` of a fit with latent variables at the unit level is the number of units (persons), not the number of
   data rows. `BIC()` therefore changes for these models and now agrees with mirt and lavaan (and with jaba.rtmb).

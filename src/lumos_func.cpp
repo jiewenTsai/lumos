@@ -1,5 +1,9 @@
-// lumos entry points for R (.Call). Converts R torch tensors to lantern raw
+// lumos entry points of the C++ engine for R (.Call). Converts R torch tensors to lantern raw
 // pointers and calls the libtorch side in lumos_core.cpp.
+//
+// This file is part of lumos_engine.so, which R/zzz.R loads after it has checked the installed torch; the entry
+// points registered here then replace the stand-ins of lumos.so (lumos_stub.cpp). This file includes R torch's
+// own header (torch.h: lantern's types and Rcpp) and no libtorch header.
 #define TORCH_IMPL
 #define IMPORT_TORCH
 #include <torch.h>
@@ -42,11 +46,14 @@ void* core_um_clone(void* h);
 void core_pool_shutdown();
 void* core_index_select(void* x, int64_t dim, void* idx);
 void* core_gather(void* x, int64_t dim, void* idx);
-void* core_betainc(void* a, void* b, void* x);
+void* core_betainc(void* a, void* b, void* x, bool upper);
 void* core_gammainc(void* a, void* x, bool upper);
 std::string core_special_take_warning();
 int core_special_max_steps(int n);
 int core_threads_settable();
+std::string core_self_check();
+std::string core_special_register();
+void core_special_unregister();
 std::vector<void*> core_um_learned(void* h, void* p, void* m, void* s, int with_grad, int threads);
 std::vector<void*> core_um_eval(void* h, int mode, void* p, void* psi, void* m, int threads);
 std::vector<std::vector<void*>> core_um_eval_batch(const std::vector<void*>& hs, int mode,
@@ -164,9 +171,9 @@ SEXP lumos_gather(SEXP x, SEXP dim, SEXP idx) {
   r = core_gather(raw(x, k), (int64_t)Rf_asInteger(dim), raw(idx, k)); LUMOS_END
   return XPtrTorchTensor(r);
 }
-SEXP lumos_betainc(SEXP a, SEXP b, SEXP x) {
+SEXP lumos_betainc(SEXP a, SEXP b, SEXP x, SEXP upper) {
   void* r = nullptr;
-  LUMOS_BEGIN std::vector<XPtrTorchTensor> k; r = core_betainc(raw(a, k), raw(b, k), raw(x, k)); LUMOS_END
+  LUMOS_BEGIN std::vector<XPtrTorchTensor> k; r = core_betainc(raw(a, k), raw(b, k), raw(x, k), Rf_asLogical(upper) == 1); LUMOS_END
   return XPtrTorchTensor(r);
 }
 SEXP lumos_gammainc(SEXP a, SEXP x, SEXP upper) {
@@ -372,16 +379,21 @@ SEXP lumos_tape_scope_info(SEXP tape, SEXP hoist_mask) {
   return num;
 }
 
-SEXP lumos_torch_build() {
-#ifdef LUMOS_TORCH_BUILD
-  return Rf_mkString(LUMOS_TORCH_BUILD);
-#else
-  return Rf_mkString("");
-#endif
+// Called once by R/zzz.R after the library is loaded and before any other entry point is used: checks that lumos
+// and the libtorch and lantern that are loaded agree (lumos_shim.cpp), then registers lumos's operators. Returns ""
+// or what is wrong; then the engine is not used.
+SEXP lumos_engine_init() {
+  std::string why;
+  try {
+    why = core_self_check();
+    if (why.empty()) why = core_special_register();
+  } catch (const std::exception& e) {
+    why = e.what();
+  } catch (...) {
+    why = "unknown C++ exception";
+  }
+  return Rf_mkString(why.c_str());
 }
-
-SEXP lumos_sobol_(SEXP, SEXP, SEXP, SEXP);       // lumos_sobol.cpp (plain C++, both builds)
-SEXP lumos_halton_(SEXP, SEXP);
 
 static void um_fin(SEXP x) {
   if (void* h = R_ExternalPtrAddr(x)) core_um_free(h);
@@ -679,7 +691,7 @@ static const R_CallMethodDef call_methods[] = {
     {"lumos_make_dual", (DL_FUNC)&lumos_make_dual, 3},
     {"lumos_unpack_dual", (DL_FUNC)&lumos_unpack_dual, 2},
     {"lumos_autograd_grad", (DL_FUNC)&lumos_autograd_grad, 5},
-    {"lumos_torch_build", (DL_FUNC)&lumos_torch_build, 0},
+    {"lumos_engine_init", (DL_FUNC)&lumos_engine_init, 0},
     {"lumos_add_batch_dim", (DL_FUNC)&lumos_add_batch_dim, 3},
     {"lumos_remove_batch_dim", (DL_FUNC)&lumos_remove_batch_dim, 4},
     {"lumos_tape_begin", (DL_FUNC)&lumos_tape_begin, 1},
@@ -691,19 +703,21 @@ static const R_CallMethodDef call_methods[] = {
     {"lumos_tape_info", (DL_FUNC)&lumos_tape_info, 1},
     {"lumos_tape_scope_info", (DL_FUNC)&lumos_tape_scope_info, 2},
     {"lumos_tape_is_dyn", (DL_FUNC)&lumos_tape_is_dyn, 1},
-    {"lumos_sobol_", (DL_FUNC)&lumos_sobol_, 4},
-    {"lumos_halton_", (DL_FUNC)&lumos_halton_, 2},
     {"lumos_index_select", (DL_FUNC)&lumos_index_select, 3},
     {"lumos_gather", (DL_FUNC)&lumos_gather, 3},
-    {"lumos_betainc", (DL_FUNC)&lumos_betainc, 3},
+    {"lumos_betainc", (DL_FUNC)&lumos_betainc, 4},
     {"lumos_gammainc", (DL_FUNC)&lumos_gammainc, 3},
     {NULL, NULL, 0}};
 
-void R_init_lumos(DllInfo* dll) {
+void R_init_lumos_engine(DllInfo* dll) {
   R_registerRoutines(dll, NULL, call_methods, NULL, NULL);
   R_useDynamicSymbols(dll, FALSE);
 }
 
-// join the worker threads before the library is unloaded, so that none runs code that is gone
-void R_unload_lumos(DllInfo*) { core_pool_shutdown(); }
+// join the worker threads before the library is unloaded, so that none runs code that is gone, and take lumos's
+// operators out of libtorch's dispatcher
+void R_unload_lumos_engine(DllInfo*) {
+  core_pool_shutdown();
+  core_special_unregister();
+}
 }

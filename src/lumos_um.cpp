@@ -1,4 +1,3 @@
-#include <chrono>
 // Unit marginal (compiled against libtorch). The caller records, per chunk of units, the log joint density of each
 // unit at given latent values (lumos_tape). This file integrates the latent values out and differentiates the result:
 //
@@ -13,11 +12,13 @@
 // 2 for Hessians and for the derivative of a log determinant. Every derivative is libtorch autograd.
 // The sum over units is split into chunks, each chunk's graph is freed when its derivatives are done, and the chunks
 // run on several threads. Results are added in chunk order, so they do not depend on the number of threads.
-#ifndef NDEBUG
-#define NDEBUG
-#endif
+// lantern's raw pointers and the NDEBUG that the layout of libtorch's objects needs: lumos_shim.h, which comes first
+#include "lumos_shim.h"
+
 #include <ATen/Parallel.h>
-#include <torch/torch.h>
+#include <torch/csrc/autograd/autograd.h>
+
+#include <chrono>
 
 #include <unistd.h>
 
@@ -79,12 +80,6 @@ std::vector<std::string> core_um_take_msgs() {
 #include <thread>
 #include <vector>
 
-namespace from_raw {
-at::Tensor& Tensor(void* x);
-}
-namespace make_raw {
-void* Tensor(const at::Tensor& x);
-}
 std::vector<at::Tensor> tape_replay(void* h, const std::vector<at::Tensor>& inputs);
 std::vector<std::string> core_tape_frontier(void* h, int i_par, int i_lat);
 struct TapeCut {
@@ -1344,8 +1339,8 @@ void* core_um_new(void* extra, const std::vector<std::vector<void*>>& one, const
   int64_t offset = 0;  // the units of the chunks follow one another (unit_post and unit_sir place results by start)
   for (size_t i = 0; i < one.size(); ++i) {
     Chunk c;
-    c.z = from_raw::Tensor(nodes[i]).contiguous();
-    c.logw = from_raw::Tensor(logw[i]);
+    c.z = lumos_shim::tensor(nodes[i]).contiguous();
+    c.logw = lumos_shim::tensor(logw[i]);
     c.start = offset;
     c.n = c.z.size(0);
     offset += c.n;
@@ -1374,7 +1369,7 @@ void* core_um_new_data(void* extra, const std::vector<void*>& tapes, const std::
   if (!(shift_scale > 0.0) || !std::isfinite(shift_scale)) throw std::runtime_error("unit marginal: shift_scale must be finite and positive");
   auto* m = new Marginal();
   m->extra = extra;
-  Tensor z = from_raw::Tensor(z_).detach(), logw = from_raw::Tensor(logw_).detach();
+  Tensor z = lumos_shim::tensor(z_).detach(), logw = lumos_shim::tensor(logw_).detach();
   auto pool = std::make_shared<RowsPool>();
   for (int64_t a = 0; a < n_unit; a += chunk) {
     int64_t n = std::min(chunk, n_unit - a);
@@ -1384,8 +1379,8 @@ void* core_um_new_data(void* extra, const std::vector<void*>& tapes, const std::
     c.logw = logw.size(0) == n_unit && n_unit > 1 ? logw.narrow(0, a, n) : logw;
     c.start = a;
     c.n = n;
-    if (wm_) c.wm = from_raw::Tensor(wm_).detach();
-    if (shift_) c.shift = from_raw::Tensor(shift_).detach().narrow(0, a, n);
+    if (wm_) c.wm = lumos_shim::tensor(wm_).detach();
+    if (shift_) c.shift = lumos_shim::tensor(shift_).detach().narrow(0, a, n);
     c.shift_scale = shift_scale;
     for (void* tape : tapes) {
       Comp q;
@@ -1393,7 +1388,7 @@ void* core_um_new_data(void* extra, const std::vector<void*>& tapes, const std::
       q.all = tape;
       q.n_class = n_class;
       q.pool = pool;
-      for (void* d : data) q.dat.push_back(from_raw::Tensor(d).detach().narrow(0, a, n));
+      for (void* d : data) q.dat.push_back(lumos_shim::tensor(d).detach().narrow(0, a, n));
       q.u = n_class == 1 ? at::zeros({n, z.size(1)}, z.options()) : at::zeros({n, n_class, z.size(1)}, z.options());
       c.comps.push_back(std::move(q));
     }
@@ -1499,9 +1494,9 @@ Vec um_learned(Marginal* mg, const Tensor& p_in, const Tensor& m_in, const Tenso
 int core_threads_settable() { return threads_settable(); }
 
 std::vector<void*> core_um_learned(void* h, void* p_, void* m_, void* s_, int with_grad, int threads) {
-  Vec r = um_learned(static_cast<Marginal*>(h), from_raw::Tensor(p_), from_raw::Tensor(m_), from_raw::Tensor(s_), with_grad, threads);
+  Vec r = um_learned(static_cast<Marginal*>(h), lumos_shim::tensor(p_), lumos_shim::tensor(m_), lumos_shim::tensor(s_), with_grad, threads);
   std::vector<void*> out;
-  for (auto& t : r) out.push_back(make_raw::Tensor(t));
+  for (auto& t : r) out.push_back(lumos_shim::raw(t));
   return out;
 }
 
@@ -1825,8 +1820,8 @@ std::vector<void*> core_um_eval(void* h, int mode, void* p_, void* psi_, void* m
     }
   }
   auto* m = static_cast<Marginal*>(h);
-  Tensor p = from_raw::Tensor(p_).detach(), psi = from_raw::Tensor(psi_).detach(), M;
-  if (m_) M = from_raw::Tensor(m_).detach();
+  Tensor p = lumos_shim::tensor(p_).detach(), psi = lumos_shim::tensor(psi_).detach(), M;
+  if (m_) M = lumos_shim::tensor(m_).detach();
   int base_mode = mode & 15;
   Vec tot = base_mode == 11 ? um_unit_post(m, p, psi, M.defined() && M.numel() > 0 && M.item<double>() > 0, Tensor(), threads)
     : base_mode == 12 ? um_unit_post(m, p, psi, false, M, threads)
@@ -1834,7 +1829,7 @@ std::vector<void*> core_um_eval(void* h, int mode, void* p_, void* psi_, void* m
     ? um_solve_psi_laplace(m, mode & 48, p, psi, threads, base_mode == 9)
     : um_eval_vec(m, mode, p, psi, M, threads);
   std::vector<void*> out;
-  for (auto& t : tot) out.push_back(make_raw::Tensor(t.detach()));
+  for (auto& t : tot) out.push_back(lumos_shim::raw(t.detach()));
   return out;
 }
 
@@ -2182,8 +2177,8 @@ static bool um_eval_sparse_hess_cpr(Marginal* m, int rows_mode, const Tensor& p_
 UmSparseHessOut core_um_sparse_hess(void* h, void* p_, void* psi_, const int* sparse_i, const int* sparse_j,
                                     int M_nz, int fixed, int verify, int threads) {
   auto* m = static_cast<Marginal*>(h);
-  Tensor p = from_raw::Tensor(p_).detach();
-  Tensor psi = from_raw::Tensor(psi_).detach();
+  Tensor p = lumos_shim::tensor(p_).detach();
+  Tensor psi = lumos_shim::tensor(psi_).detach();
   int q = (int)psi.numel();
   UmSparseHessOut out;
   if (q <= 0 || M_nz <= 0) return out;

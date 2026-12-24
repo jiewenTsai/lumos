@@ -8,3 +8,4 @@ src/Makevars
 src/Makevars.win
 src/*.o
 src/*.so
+src/lumos_build.h

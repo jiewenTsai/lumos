@@ -132,7 +132,7 @@ test_that("IWVI with refine = \"one_step\" gives the same units = TRUE in C++ an
 test_that("lumos_fit(optimizer = \"nlminb\") reaches the same optimum as L-BFGS-B and keeps counts", {
   skip_if_no_torch()
   m <- ri_model()
-  for (be in c("r", "cpp")) {
+  for (be in c("r", if (lumos_ad_available()) "cpp")) {  # "cpp" stops without the C++ engine
     sp <- lumos_setup(m$mod, backend = be)
     a <- lumos_fit(sp, threads = 1L)
     b <- lumos_fit(sp, threads = 1L, optimizer = "nlminb")

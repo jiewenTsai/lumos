@@ -21,7 +21,7 @@ A tensor with a copy of \code{data}.
 Use this instead of \code{torch::torch_tensor()} for tensors that are passed to lumos.
 }
 \details{
-With R torch 0.17.0, \code{torch::torch_tensor()} of a matrix or array with a single column or row (n x 1, 1 x n,
+With R torch 0.16.3 (the version lumos is tested with), \code{torch::torch_tensor()} of a matrix or array with a single column or row (n x 1, 1 x n,
 n x 1 x 1) and a matching dtype does not copy: the tensor shares the memory of the R object. When R frees or reuses
 that memory (for a temporary such as \code{torch_tensor(matrix(x, ncol = 1))}, at the next garbage collection) the
 values of the tensor change without a warning, and an in-place change of the tensor changes the R object.

@@ -30,14 +30,42 @@ test_that("gradients in every argument match differences of R's functions", {
   expect_equal(as.numeric(D$grad), sapply(1:2, \(i) cd(\(u) pt(c(-1.2, 2)[i], u), c(3, 12)[i])), tolerance = 1e-6)
 })
 
-test_that("second derivatives: in x they work, in a they stop", {
+test_that("second derivatives in every argument; a third one in a stops", {
   X <- f64(0.3, TRUE)
   g <- torch::autograd_grad(t_betainc(2, 3, X), X, create_graph = TRUE)[[1]]
   h <- 1e-6
   expect_equal(as.numeric(torch::autograd_grad(g, X)[[1]]), (dbeta(0.3 + h, 2, 3) - dbeta(0.3 - h, 2, 3)) / (2 * h), tolerance = 1e-7)
+  # d2/da2 of I_0.3(a, 3) at a = 2: 0.13180186717277770 from a 40-digit quadrature (mpmath), not from lumos
   A <- f64(2, TRUE)
   g <- torch::autograd_grad(t_betainc(A, 3, 0.3), A, create_graph = TRUE)[[1]]
-  expect_error(torch::autograd_grad(g, A), "not implemented")
+  g2 <- torch::autograd_grad(g, A, create_graph = TRUE)[[1]]
+  expect_equal(as.numeric(g), -0.24609372774672350, tolerance = 1e-13)
+  expect_equal(as.numeric(g2), 0.13180186717277770, tolerance = 1e-12)
+  expect_error(torch::autograd_grad(g2, A), "order three or more with two or more differentiations in a or b")
+})
+
+test_that("t_betaincc is the upper tail computed as such, and t_stdtr keeps a small lower tail", {
+  expect_equal(as.numeric(t_betaincc(2, 3, 0.4)), pbeta(0.4, 2, 3, lower.tail = FALSE), tolerance = 1e-14)
+  expect_equal(as.numeric(t_betaincc(2, 3, c(0, 1))), c(1, 0))
+  # tails far below 1e-16, where 1 - t_betainc() is 0
+  a <- c(50, 0.5, 2000, 3); b <- c(300, 500, 40, 1e6); x <- c(0.9, 0.3, 0.9999, 1e-4)
+  u <- pbeta(x, a, b, lower.tail = FALSE)
+  expect_true(all(u < 1e-16 & u > 0))
+  expect_equal(as.numeric(t_betaincc(a, b, x)) / u, rep(1, 4), tolerance = 1e-10)
+  # the derivatives are those of t_betainc with the sign turned
+  A <- f64(2.3, TRUE); B <- f64(1.7, TRUE); X <- f64(0.35, TRUE)
+  g1 <- torch::autograd_grad(t_betainc(A, B, X), list(A, B, X))
+  g2 <- torch::autograd_grad(t_betaincc(A, B, X), list(A, B, X))
+  for (i in 1:3) expect_equal(as.numeric(g2[[i]]), -as.numeric(g1[[i]]), tolerance = 1e-15)
+  # t < 0 with t^2 < df used to be 1/2 minus a number near 1/2: 0 for anything below 1e-16
+  df <- c(1000, 100, 1e6, 30, 5); q <- c(-30, -9, -30, -5, -2)   # pt() from 7.7e-142 to 0.051
+  expect_equal(as.numeric(t_stdtr(df, q)) / pt(q, df), rep(1, 5), tolerance = 1e-11)
+  expect_gt(as.numeric(t_stdtr(1000, -30)), 0)
+  D <- f64(100, TRUE); Q <- f64(-9, TRUE)
+  g <- torch::autograd_grad(t_stdtr(D, Q)$sum(), list(D, Q))
+  expect_equal(as.numeric(g[[2]]), dt(-9, 100), tolerance = 1e-12)
+  h <- 1e-3
+  expect_equal(as.numeric(g[[1]]), (pt(-9, 100 + h) - pt(-9, 100 - h)) / (2 * h), tolerance = 1e-6)
 })
 
 test_that("index from 1 is never read in R: a tape takes it as an input", {

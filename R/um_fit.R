@@ -315,12 +315,23 @@ lumos_fit <- function(spec, data, chunk = 1000L, maxit = 500L, callbacks = list(
   # 多組節點與學的 embedding 需要較新的 lumos（lumos_unit_marginal_data() 有 wm 引數）
   has_family <- has_um && "wm" %in% names(formals(lumos_unit_marginal_data))
   can_cpp <- spec$d > 0L && has_um && (has_family || (spec$embedding == "solved" && nodes(spec$objective)$M == 1L))
+  # The C++ engine is not loaded (R/zzz.R has the reason): backend = "cpp" stops with it
+  if (spec$d > 0L && spec$backend == "cpp" && !can_cpp && !isTRUE(lumos_ad_available())) {
+    stop("lumos: backend = \"cpp\" was asked for and cannot be used: ", .lumos_engine$reason, call. = FALSE)
+  }
   if (spec$d > 0L && spec$backend == "cpp" && !can_cpp) stop("lumos: the C++ backend needs a lumos with lumos_unit_marginal_data() (and its wm argument for several node sets or learned embeddings)", call. = FALSE)
   backend <- if (spec$d == 0L) "r" else if (spec$backend == "auto") (if (can_cpp) "cpp" else "r") else spec$backend
   why <- if (spec$d == 0L) {
     "no unit-level latent variable (d = 0)"
   } else if (spec$backend == "auto" && !can_cpp) {
-    if (has_um) "this lumos has no C++ engine for several node sets or learned embeddings" else "this build of lumos has no C++ engine"
+    if (has_um) "this lumos has no C++ engine for several node sets or learned embeddings" else .lumos_engine$reason
+  }
+  # An engine that was built but does not fit the installed torch: "auto" says so, once in a session (a build without
+  # the engine, and LUMOS_NO_AD=1, were chosen by the user and stay silent; fit$backend_why has the reason either way)
+  if (spec$d > 0L && spec$backend == "auto" && !can_cpp && isTRUE(.lumos_engine$mismatch) && !isTRUE(.lumos_engine$warned)) {
+    .lumos_engine$warned <- TRUE
+    warning("lumos: the R engine is used instead of the C++ engine (slower): ", .lumos_engine$reason,
+      "\n  Set backend = \"r\" to choose the R engine without this warning.", call. = FALSE)
   }
   # 統一的介面：eval(par, grad) 回傳 f、g（外層參數，向量）、par（ψ 已更新）、H（ψ 的 Hessian）。hess(par) 只在沒有 ψ 時有
   make <- function(points = NULL, obj = spec$objective, be = backend, nd = NULL) {

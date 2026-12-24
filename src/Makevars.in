@@ -1,8 +1,18 @@
-# Generated into Makevars by ./configure: the full build links the libtorch of
-# the installed R torch (rebuild lumos after upgrading torch); the stub build
-# has no libtorch dependency.
+# Generated into Makevars by ./configure.
+# lumos.so (always): needs no libtorch. lumos_engine.so (when ./configure found libtorch): the C++ engine, linked
+# against the libtorch of the installed R torch (rebuild lumos after upgrading torch). R installs every shared
+# library it finds in src/; R/zzz.R loads the second one after checking the installed torch.
 CXX_STD = CXX17
-OBJECTS = @LUMOS_OBJECTS@
+OBJECTS = lumos_stub.o lumos_sobol.o
+ENGINE = @LUMOS_ENGINE@
+ENGINE_OBJECTS = lumos_shim.o lumos_core.o lumos_func.o lumos_tape.o lumos_um.o lumos_special.o
 PKG_CPPFLAGS = @LUMOS_CPPFLAGS@
 PKG_CXXFLAGS = @LUMOS_CXXFLAGS@
-PKG_LIBS = @LUMOS_LIBS@
+ENGINE_LIBS = @LUMOS_LIBS@
+
+all: $(SHLIB) $(ENGINE)
+
+lumos_engine.so: $(ENGINE_OBJECTS)
+	$(SHLIB_LINK) -o $@ $(ENGINE_OBJECTS) $(ENGINE_LIBS) $(SHLIB_LIBADD) $(LIBR)
+
+lumos_stub.o: lumos_build.h
