@@ -2,7 +2,7 @@
 // a public, stable interface. When a new torch breaks the build or the self check, this header and lumos_shim.cpp
 // are the files to adapt; the other files of lumos use the public ATen / autograd interface and the functions below.
 //
-// What is behind this header (all of it measured with libtorch 2.7.1 as R torch 0.16.3 ships it, and nothing else):
+// What is behind this header (tested with libtorch 2.7.1 of R torch 0.16.3 and libtorch 2.8.0 of R torch 0.17.0):
 //   1. lantern: from_raw::Tensor() and make_raw::Tensor(), two C++ functions of liblantern that are not part of
 //      lantern's C interface. They are declared by hand in lumos_shim.cpp and linked by their mangled names.
 //   2. functorch: the level stack (initAndPushDynamicLayer, popDynamicLayerAndDeleteMetadata, getDynamicLayerStack,

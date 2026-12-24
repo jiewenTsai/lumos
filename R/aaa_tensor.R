@@ -1,4 +1,4 @@
-# Two guards against traps of R torch (present in 0.16.3, the version lumos is tested with), seen only by the code of
+# Two guards against traps of R torch (found in 0.16.3), seen only by the code of
 # this package. Both can go once torch fixes them
 # upstream (mlverse/torch pull requests 1471 and 1496).
 #

@@ -58,7 +58,7 @@ lumos::lumos_sitrep()
 - When lumos is loaded it compares the version of the R package torch and of libtorch with the ones recorded at build time. If they differ, the engine is not loaded: `lumos_ad_available()` is `FALSE`, attaching lumos says why, `lumos_fit()` runs on the R engine (with one warning in the session), and the functions that need the engine stop with the reason. Reinstall lumos from source after changing torch.
 - After loading, the engine checks itself against the running libtorch (layout of the objects it reads, tensor handles, recording, one level each of grad, vmap and forward mode) and turns itself off if a check fails.
 - Not detected: a libtorch with the same version number that was compiled differently.
-- Tested: torch 0.16.3 with libtorch 2.7.1. Versions 0.16.0 to 0.16.2 were not tested here. With a torch newer than 0.16.3 lumos loads, but the engine stays off and fits run on the R engine. `LUMOS_UNTESTED_TORCH=1` turns it on anyway (the self check still runs). torch 0.16.3 does not compile with R 4.6, so with R 4.6 and the torch on CRAN (0.17.0) fits run on the R engine for now.
+- Tested: torch 0.17.0 (libtorch 2.8.0) and torch 0.16.3 (libtorch 2.7.1). Versions 0.16.0 to 0.16.2 were not tested. With a torch newer than 0.17.0 lumos loads, but the engine stays off and fits run on the R engine. `LUMOS_UNTESTED_TORCH=1` turns it on anyway (the self check still runs). With R 4.6 use torch 0.17.0: torch 0.16.3 does not compile there.
 
 **Without the engine.** When libtorch is not found at build time, on Windows, and with `LUMOS_NO_AD=1`, lumos is built without the engine. The densities, bijectors, quadrature rules, samplers and `lumos_fit()` (R engine) work. The function transforms, `lumos_tape()`, `t_betainc()`, `t_betaincc()`, `t_gammainc()`, `t_gammaincc()`, `t_stdtr()`, `lumos_index_select()`, `lumos_gather()` and `backend = "cpp"` stop with a message that says the engine is missing and how to get it. The R engine is several times slower (about 4 times for a 2PL with 20000 persons and 20 items in one comparison). `fit$backend` says which engine a fit used and `fit$backend_why` why. A binary package built on another machine has the engine only if that machine had the same torch.
 
@@ -70,9 +70,9 @@ lumos::lumos_sitrep()
 
 | Platform | Status |
 |---|---|
-| macOS arm64, R 4.5.3, torch 0.16.3 (libtorch 2.7.1), CPU | All tests run here, with the engine and without it (`tools/check-no-engine.sh`) |
+| macOS arm64, CPU: R 4.5.3 with torch 0.16.3 and 0.17.0, R 4.6.2 with torch 0.17.0 | All tests run, with the engine; without it (`tools/check-no-engine.sh`) with torch 0.16.3 |
 | macOS arm64, MPS device | Only that `t_betainc()` and its relatives refuse an MPS tensor with a clear error |
-| Linux | Not run. `.github/workflows/R-CMD-check.yaml` builds and checks lumos on `ubuntu-latest` and `macos-latest` with R 4.5; its first run stopped before lumos was built, because torch 0.16.3 does not compile with R 4.6. On Linux libtorch uses OpenMP threads, a branch of the thread code that macOS does not take |
+| Linux x86-64 (GitHub Actions), CPU: R 4.5.3 with torch 0.16.3, R 4.6.2 with torch 0.17.0 | All tests run, with the engine and without it, at every push (`.github/workflows/R-CMD-check.yaml`) |
 | CUDA | Not run. No test has been run on a CUDA device. In the code a CUDA tensor takes the same refusal as an MPS tensor in `t_betainc()` and its relatives |
 | Windows | Not run. lumos builds without the engine there (`configure.win`) |
 
