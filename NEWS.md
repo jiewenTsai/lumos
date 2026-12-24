@@ -1,3 +1,111 @@
+# lumos 0.9.0 (development)
+
+- `t_betainc()`, `t_gammainc()`, `t_gammaincc()` and `t_stdtr()` now work inside the function transforms of lumos.
+  `lumos_grad()`, `lumos_jvp()`, `lumos_hessian()`, `lumos_jacfwd()` and `lumos_vmap(lumos_grad(f))` through any of
+  them used to stop with "cannot use C++ torch::autograd::Function with functorch transforms", and `lumos_vmap()`
+  alone took libtorch's slow fallback with a warning. The operators are now written like libtorch's own: an autograd
+  node, forward-mode formulas for every argument and batching rules.
+- These functions have second derivatives in every argument (a second derivative in `a`, `b` or `df` used to stop
+  with an error). A third derivative that differentiates two or more times in a shape parameter stops with an error
+  that names the function and the transform. `?t_betainc` has the table of what is supported.
+- The derivatives of these functions are more accurate. Against a 40-digit reference, on a grid with shapes from
+  0.05 to 1e10, the largest relative error of a first derivative went from 3.09e-05 to 1.59e-13 for `t_betainc()`
+  and from 1.85e-05 to 7.90e-14 for `t_gammainc()`. The derivative in `x` (the density) was written with `lgamma()`
+  and lost digits in proportion to the shape; the derivatives in `a` and `b` used a digamma function good to 1e-11.
+- New `t_betaincc()`, the complement `1 - I_x(a, b)` computed as such. `t_stdtr()` uses it for `t < 0`, where it
+  returned 1/2 minus a number near 1/2: `t_stdtr(1000, -30)` gave 0 and now gives 7.69e-142, as `pt()` does.
+- The C++ engine is checked against the installed torch before it is used. It is now a library of its own
+  (`lumos_engine.so`), loaded only when the R package torch and the libtorch are the versions it was built against,
+  and it then checks itself against the running libtorch. When it is not loaded, attaching lumos says why,
+  `lumos_fit()` runs on the R engine (one warning in the session when the engine was built for another torch), and
+  the functions that need the engine stop with the reason. The operators of lumos used to be registered in libtorch
+  while the library was being loaded, before any check could run. New `lumos_sitrep()` prints the build, the
+  installed torch and the state of the engine. `?lumos_grad` describes the checks and what they cannot see.
+- The C++ engine works with torch 0.17.0 (libtorch 2.8.0) and torch 0.16.3 (libtorch 2.7.1). With a newer torch the
+  engine is not loaded and fits run on the R engine, until lumos has been tested with it; `LUMOS_UNTESTED_TORCH=1`
+  turns the engine on anyway.
+- All the code that uses internals of libtorch and lantern is in `src/lumos_shim.h` and `src/lumos_shim.cpp`.
+- The copy of JSON for Modern C++ in `src/vendor` is gone (984K). A header of libtorch 2.8 includes its main file,
+  which R torch does not ship; lumos calls nothing that needs the library, so `src/compat` only declares two names.
+- A build without the engine (no libtorch at install time, Windows, or `LUMOS_NO_AD=1`) now works: `lumos_fit()`
+  with the R engine stopped with "the tensors of this object are gone", `lumos_save()` gave every tensor the same
+  key, and `td_norm_cens()` stopped. Every function that needs the engine says so. `tools/check-no-engine.sh`
+  builds lumos this way and runs the tests against it. `LUMOS_NO_AD=1` in a session also keeps a built engine from
+  being loaded.
+- `torch_internal_fn()` says, when a function is missing from torch, which version of torch is installed and which
+  one lumos was tested with; `torch_internal_check()` returns a `message` that lists what is missing.
+- `.github/workflows/R-CMD-check.yaml` builds and checks lumos on Linux and macOS, with the engine and without it.
+  It checks torch 0.16.3 with R 4.5 (that torch does not compile with R 4.6) and torch 0.17.0 with the current R.
+
+- `print()` of a fit adds a note when the objective is nearly flat in one direction (smallest eigenvalue of the
+  scaled outer Hessian below 0.001) and names the parameters involved. A 2PL with free slopes and a free standard
+  deviation of the latent variable is reported this way; it used to print finite standard errors and nothing else.
+- The README no longer says that devices are propagated across CPU, GPU and meta tensors (only CPU is tested), that
+  the LDL helpers are differentiable (libtorch has no derivative for the LDL solve) or that every primitive is
+  strict float64 (the `t_*()` special functions keep the dtype of their input). Installation is from source, after
+  `torch::install_torch()`.
+
+- The regularized incomplete beta and gamma functions (`t_betainc()`, `t_gammainc()`, `t_gammaincc()`) are
+  rewritten from the formulas of the DLMF (8.17.22, 8.9.2, 5.11.1) around one continued fraction routine, and are
+  now accurate for large shape parameters. The previous code lost accuracy there without a message: `gammainc` at
+  a = x = 1e8 was off by 2.5e-8 and at a = x = 1e10 gave 0.34 for 0.50; `betainc` at a = b = 1e9 was off by 7.2e-6.
+  Against `pbeta()` and `pgamma()` of R 4.5 on a grid of shapes from 1e-3 to 1e10, the largest relative error at
+  well-conditioned points (condition number below 450) is 3.9e-13. In the far tails of large shapes the result moves
+  by more than that when x moves by one unit in the last place; see `?t_betainc`. A point where the continued
+  fraction does not converge gives `NaN` with a warning (none was found up to shapes of 1e15).
+- `t_betainc()`, `t_gammainc()`, `t_gammaincc()` and `t_stdtr()` stop with a clear error for a tensor that is not on
+  the CPU. They read CPU memory directly, and used to fail with an unrelated message (MPS) or were not safe.
+- `lumos_tape()` no longer gives wrong numbers silently in the cases found by a review:
+  - reading a value that depends on the inputs back into R (`as.numeric()`, `$item()`, `as_array()` and the like)
+    stops the recording, since R code may branch on it;
+  - random operators are replayed, so each replay draws again (they used to be frozen at the recorded draw);
+  - the unary minus and the `_like` factories follow the shape of the input in the replay;
+  - a size read in R (`length(x)`, `dim(x)`) cannot be seen by the tape, so with `check = TRUE` the first replay at
+    input shapes not seen before is compared with `f`, and an error says so when they differ.
+  New argument `check_inputs` (further inputs, possibly of other shapes, to compare at) and attribute `checked`.
+  `?lumos_tape` lists what is not supported.
+- `backend = "cpp"` now stops with the reason when the C++ engine cannot run the model. With the default
+  `backend = "auto"` the R engine is still used, with one warning that gives the reason. The fit used to fall back
+  silently, several times slower.
+- With `threads` above 1 on macOS a fit no longer prints "Cannot set number of intraop threads" (35 lines for one
+  fit). The libtorch of R torch on macOS lets the number be set only once, so lumos does not touch it there.
+- `lumos_tape_mermaid()` and `lumos_tape_dot()` draw the edges (their pattern did not match the lines of the tape)
+  and have a help page.
+- `inst/COPYRIGHTS` lists the work of other authors that lumos includes (the Sobol direction numbers of Joe and
+  Kuo), with its licence. `src/lumos_sobol.cpp` carries the licence of the direction numbers.
+
+- `nobs()` of a fit with latent variables at the unit level is the number of units (persons), not the number of
+  data rows. `BIC()` therefore changes for these models and now agrees with mirt and lavaan (and with jaba.rtmb).
+  `nobs(fit, type = "rows")` gives the number of observed rows.
+
+- The licence is GPL (>= 3), as for the other jaba packages. `DESCRIPTION` said MIT while `LICENSE.md` held the
+  text of the GPL, version 3.
+
+- Collapsed variational inference has a help page (`?lumos_cvi`). Its settings are now in one place and all of them
+  act: `damp`, `inner_maxit` and `tol_L` were accepted and ignored, `max_rounds` below 15 had no effect, and three
+  sets of defaults disagreed. `lumos_setup(cvi = )` stores only what was given and refuses an unknown name or a
+  value out of range. The defaults keep the behaviour the fits had: no damping (`damp = 1`), `tol_L = 1e-4`,
+  `max_rounds = 20`, `inner_maxit = 25`.
+- `lumos_fit(maxit = )` acts on a CVI fit: it caps the outer rounds at the smaller of `maxit` and 20, unless
+  `cvi = list(max_rounds = )` is given.
+- The average Hessian over the shared layer is computed from Hessian-vector products with a distance-2 colouring
+  of its graph when the graph is sparse (at least 8 elements, at most `min(q / 2, 24)` colours), checked against
+  three probe vectors. Whole fits on ring designs were 1.1, 2.4, 6.8 and 3.2 times faster at 30, 60, 200 and 500
+  elements (1 thread), with identical estimates. It asks, as the dense path does, whether holding the quadrature
+  nodes fixed is accurate, and takes the exact Hessian where it is not. `lumos_unit_marginal_sparse_hess()` gives
+  the coloured Hessian of a unit-marginal function. `LUMOS_CVI_NO_CPR` (measurement only) forces the dense path.
+- `confint()` for a fit: the intervals of `summary()`, on the natural scale. The default method returned NA for
+  every parameter (it matched `coef()`, natural scale and with the shared layer, against `vcov()`, unconstrained
+  scale and outer parameters only). `vcov(fit, natural = TRUE)` gives the covariance of the outer parameters on the
+  natural scale, named as `coef()`.
+- `lumos_profile()`: the default grid reaches 1.5 times the Wald half-width (it stopped at 2 SEs, so a profile
+  wider than a quadratic gave NA bounds), the bounds are interpolated on the square root of the deviance, printing
+  says when a bound was not reached, and `par = "b[2]"` is accepted.
+- A CVI fit says so when printed (`psi = cvi(S = 16)`), lists the shared layer with its posterior means and
+  standard deviations in `summary()`, works with `units = TRUE`, and `logLik()` warns that the value is a bound.
+  A fit whose variational precision had to be regularised warns.
+- `lumos_tape_mermaid()` and `lumos_tape_dot()` write the operators of a recorded tape as a graph.
+
 # lumos 0.8.9
 
 - Installation: when the installed torch has no `build-version` file (seen on macOS), `configure` no longer falls back to
@@ -8,7 +116,7 @@
   headers.
 - lumos' own C++ is compiled with `-ffp-contract=off` when the compiler takes it, so the Halton points are the same bit
   for bit on arm64 (no fused multiply-add). libtorch is not affected.
-- `lumos_local_threads()` does not register a restore when the thread count could not be set (libtorch on macOS lets it
+- `lumos_local_threads()` does not set the thread count where it could not be set back (libtorch on macOS lets it
   be set only once). Three tests no longer fail on macOS for reasons of platform: the comparison with stored results uses
   a tolerance of 1e-10 off Linux x86-64, the thread test is skipped, the R-hat bound of the 8-schools check is 1.05.
 - Installation: the environment variable `LUMOS_CXXFLAGS` adds compiler flags, for a compiler that needs some to compile

@@ -1,5 +1,9 @@
-// lumos entry points for R (.Call). Converts R torch tensors to lantern raw
+// lumos entry points of the C++ engine for R (.Call). Converts R torch tensors to lantern raw
 // pointers and calls the libtorch side in lumos_core.cpp.
+//
+// This file is part of lumos_engine.so, which R/zzz.R loads after it has checked the installed torch; the entry
+// points registered here then replace the stand-ins of lumos.so (lumos_stub.cpp). This file includes R torch's
+// own header (torch.h: lantern's types and Rcpp) and no libtorch header.
 #define TORCH_IMPL
 #define IMPORT_TORCH
 #include <torch.h>
@@ -26,7 +30,8 @@ std::vector<void*> core_grad(const std::vector<void*>& outs, const std::vector<v
                              const std::vector<void*>& gos, bool retain_graph, bool create_graph);
 void* core_tape_begin(const std::vector<void*>& inputs);
 std::string core_tape_end(void* h, const std::vector<void*>& outputs);
-std::vector<void*> core_tape_run(void* h, const std::vector<void*>& inputs);
+std::vector<void*> core_tape_run(void* h, const std::vector<void*>& inputs, bool guard, bool* unseen);
+bool core_tape_seen(void* h, const std::vector<void*>& inputs, bool mark);
 void core_tape_free(void* h);
 int core_tape_is_dyn(void* x);
 std::vector<double> core_tape_info(void* h);
@@ -41,8 +46,14 @@ void* core_um_clone(void* h);
 void core_pool_shutdown();
 void* core_index_select(void* x, int64_t dim, void* idx);
 void* core_gather(void* x, int64_t dim, void* idx);
-void* core_betainc(void* a, void* b, void* x);
+void* core_betainc(void* a, void* b, void* x, bool upper);
 void* core_gammainc(void* a, void* x, bool upper);
+std::string core_special_take_warning();
+int core_special_max_steps(int n);
+int core_threads_settable();
+std::string core_self_check();
+std::string core_special_register();
+void core_special_unregister();
 std::vector<void*> core_um_learned(void* h, void* p, void* m, void* s, int with_grad, int threads);
 std::vector<void*> core_um_eval(void* h, int mode, void* p, void* psi, void* m, int threads);
 std::vector<std::vector<void*>> core_um_eval_batch(const std::vector<void*>& hs, int mode,
@@ -61,10 +72,33 @@ struct CviBatchOut {
   std::vector<double> H_mean;
   int n_ok = 0;
 };
+struct UmSparseHessOut {
+  double f = 0.0;
+  std::vector<double> g_psi;
+  std::vector<double> H_nz;
+  int n_colors = 0;
+  int verified = 0;
+  int used_cpr = 0;
+};
+UmSparseHessOut core_um_sparse_hess(void* h, void* p_, void* psi_, const int* sparse_i, const int* sparse_j,
+                                    int M_nz, int fixed, int verify, int threads);
 CviBatchOut core_cvi_batch(const std::vector<void*>& hs, const double* p_data, int P,
                            const double* mu_perm, const int* col_ptr, const int* row_idx, const double* L_val,
                            const int* perm, const int* inv_perm, const double* Z, int q, int S,
                            int want_H, int rflag, const int* sparse_i, const int* sparse_j, int M_nz, int threads);
+
+// t_betainc() and t_gammainc() give NaN where their series or continued fraction did not converge: say so. Called at
+// the end of every entry point, since the operators also run inside tapes and the unit marginal engine. The message
+// is copied to a buffer first: with options(warn = 2) Rf_warning() does not return.
+static void lumos_special_warn() {
+  char buf[400];
+  {
+    std::string w = core_special_take_warning();
+    if (w.empty()) return;
+    std::snprintf(buf, sizeof(buf), "%s", w.c_str());
+  }
+  Rf_warning("lumos: %s", buf);
+}
 
 // C++ exceptions become R errors after the C++ frames have unwound.
 #define LUMOS_BEGIN \
@@ -82,7 +116,8 @@ CviBatchOut core_cvi_batch(const std::vector<void*>& hs, const double* p_data, i
     size_t cut = err.find("\nException raised");    \
     if (cut != std::string::npos) err.resize(cut);  \
     Rf_error("lumos: %s", err.c_str());             \
-  }
+  }                                                 \
+  lumos_special_warn();
 
 static void* raw(SEXP x, std::vector<XPtrTorchTensor>& keep) {
   keep.emplace_back(x);
@@ -136,9 +171,9 @@ SEXP lumos_gather(SEXP x, SEXP dim, SEXP idx) {
   r = core_gather(raw(x, k), (int64_t)Rf_asInteger(dim), raw(idx, k)); LUMOS_END
   return XPtrTorchTensor(r);
 }
-SEXP lumos_betainc(SEXP a, SEXP b, SEXP x) {
+SEXP lumos_betainc(SEXP a, SEXP b, SEXP x, SEXP upper) {
   void* r = nullptr;
-  LUMOS_BEGIN std::vector<XPtrTorchTensor> k; r = core_betainc(raw(a, k), raw(b, k), raw(x, k)); LUMOS_END
+  LUMOS_BEGIN std::vector<XPtrTorchTensor> k; r = core_betainc(raw(a, k), raw(b, k), raw(x, k), Rf_asLogical(upper) == 1); LUMOS_END
   return XPtrTorchTensor(r);
 }
 SEXP lumos_gammainc(SEXP a, SEXP x, SEXP upper) {
@@ -270,20 +305,48 @@ SEXP lumos_tape_end(SEXP tape, SEXP outputs) {
   LUMOS_END
   return Rf_mkString(why.c_str());
 }
-SEXP lumos_tape_run(SEXP tape, SEXP inputs) {
+// guard TRUE: returns NULL, without running, when the replay has not been compared with the function at the shapes
+// and dtypes of these inputs (see core_tape_run)
+SEXP lumos_tape_run(SEXP tape, SEXP inputs, SEXP guard) {
   void* h = tape_ptr(tape);
   if (TYPEOF(inputs) != VECSXP) Rf_error("lumos: `inputs` must be a list of tensors");
   std::vector<void*> res;
+  bool unseen = false;
+  const bool g = Rf_asLogical(guard) == TRUE;
   LUMOS_BEGIN
   std::vector<XPtrTorchTensor> k;
   std::vector<void*> in;
   for (R_xlen_t j = 0; j < Rf_xlength(inputs); ++j) in.push_back(raw(VECTOR_ELT(inputs, j), k));
-  res = core_tape_run(h, in);
+  res = core_tape_run(h, in, g, &unseen);
   LUMOS_END
+  if (unseen) return R_NilValue;
   SEXP out = PROTECT(Rf_allocVector(VECSXP, res.size()));
   for (size_t j = 0; j < res.size(); ++j) SET_VECTOR_ELT(out, j, XPtrTorchTensor(res[j]));
   UNPROTECT(1);
   return out;
+}
+// TRUE when the number of libtorch intra-op threads can be changed and changed back (lumos_um.cpp)
+SEXP lumos_threads_settable() {
+  int v = 0;
+  LUMOS_BEGIN
+  v = core_threads_settable();
+  LUMOS_END
+  return Rf_ScalarLogical(v);
+}
+// the limit on the steps of the continued fractions of t_betainc() and t_gammainc(); n > 0 sets it (tests only)
+SEXP lumos_special_max_steps(SEXP n) { return Rf_ScalarInteger(core_special_max_steps(Rf_asInteger(n))); }
+// mark FALSE: has the replay been compared with the function at the shapes of these inputs? mark TRUE: it has now.
+SEXP lumos_tape_seen(SEXP tape, SEXP inputs, SEXP mark) {
+  void* h = tape_ptr(tape);
+  if (TYPEOF(inputs) != VECSXP) Rf_error("lumos: `inputs` must be a list of tensors");
+  bool v = false;
+  LUMOS_BEGIN
+  std::vector<XPtrTorchTensor> k;
+  std::vector<void*> in;
+  for (R_xlen_t j = 0; j < Rf_xlength(inputs); ++j) in.push_back(raw(VECTOR_ELT(inputs, j), k));
+  v = core_tape_seen(h, in, Rf_asLogical(mark) == TRUE);
+  LUMOS_END
+  return Rf_ScalarLogical(v);
 }
 SEXP lumos_tape_is_dyn(SEXP x) {
   int v = -1;
@@ -316,16 +379,21 @@ SEXP lumos_tape_scope_info(SEXP tape, SEXP hoist_mask) {
   return num;
 }
 
-SEXP lumos_torch_build() {
-#ifdef LUMOS_TORCH_BUILD
-  return Rf_mkString(LUMOS_TORCH_BUILD);
-#else
-  return Rf_mkString("");
-#endif
+// Called once by R/zzz.R after the library is loaded and before any other entry point is used: checks that lumos
+// and the libtorch and lantern that are loaded agree (lumos_shim.cpp), then registers lumos's operators. Returns ""
+// or what is wrong; then the engine is not used.
+SEXP lumos_engine_init() {
+  std::string why;
+  try {
+    why = core_self_check();
+    if (why.empty()) why = core_special_register();
+  } catch (const std::exception& e) {
+    why = e.what();
+  } catch (...) {
+    why = "unknown C++ exception";
+  }
+  return Rf_mkString(why.c_str());
 }
-
-SEXP lumos_sobol_(SEXP, SEXP, SEXP, SEXP);       // lumos_sobol.cpp (plain C++, both builds)
-SEXP lumos_halton_(SEXP, SEXP);
 
 static void um_fin(SEXP x) {
   if (void* h = R_ExternalPtrAddr(x)) core_um_free(h);
@@ -570,6 +638,33 @@ SEXP lumos_cvi_batch(SEXP handles, SEXP p_sexp, SEXP mu_perm_sexp, SEXP col_ptr,
   }
 }
 
+SEXP lumos_um_sparse_hess(SEXP handle, SEXP p_sexp, SEXP psi_sexp, SEXP sparse_i_sexp, SEXP sparse_j_sexp,
+                          SEXP fixed_sexp, SEXP verify_sexp, SEXP threads_sexp) {
+  void* h = um_ptr(handle);
+  int M_nz = Rf_length(sparse_i_sexp);
+  if (Rf_length(sparse_j_sexp) != M_nz) Rf_error("lumos: sparse_i and sparse_j must have equal length");
+  UmSparseHessOut res;
+  LUMOS_BEGIN
+  std::vector<XPtrTorchTensor> k;
+  res = core_um_sparse_hess(h, raw(p_sexp, k), raw(psi_sexp, k), INTEGER(sparse_i_sexp), INTEGER(sparse_j_sexp),
+                            M_nz, Rf_asInteger(fixed_sexp), Rf_asInteger(verify_sexp), Rf_asInteger(threads_sexp));
+  LUMOS_END
+  for (const auto& msg : core_um_take_msgs()) REprintf("%s", msg.c_str());
+  SEXP out = PROTECT(Rf_allocVector(VECSXP, 6));
+  SET_VECTOR_ELT(out, 0, Rf_ScalarReal(res.f));
+  SEXP g = PROTECT(Rf_allocVector(REALSXP, (R_xlen_t)res.g_psi.size()));
+  std::copy(res.g_psi.begin(), res.g_psi.end(), REAL(g));
+  SET_VECTOR_ELT(out, 1, g);
+  SEXP hnz = PROTECT(Rf_allocVector(REALSXP, (R_xlen_t)res.H_nz.size()));
+  std::copy(res.H_nz.begin(), res.H_nz.end(), REAL(hnz));
+  SET_VECTOR_ELT(out, 2, hnz);
+  SET_VECTOR_ELT(out, 3, Rf_ScalarInteger(res.n_colors));
+  SET_VECTOR_ELT(out, 4, Rf_ScalarLogical(res.verified != 0));
+  SET_VECTOR_ELT(out, 5, Rf_ScalarLogical(res.used_cpr != 0));
+  UNPROTECT(3);
+  return out;
+}
+
 static const R_CallMethodDef call_methods[] = {
     {"lumos_ptr_live", (DL_FUNC)&lumos_ptr_live, 1},
     {"lumos_ptr_key", (DL_FUNC)&lumos_ptr_key, 1},
@@ -580,6 +675,7 @@ static const R_CallMethodDef call_methods[] = {
     {"lumos_um_clone", (DL_FUNC)&lumos_um_clone, 1},
     {"lumos_um_learned", (DL_FUNC)&lumos_um_learned, 6},
     {"lumos_um_rows_why", (DL_FUNC)&lumos_um_rows_why, 2},
+    {"lumos_um_sparse_hess", (DL_FUNC)&lumos_um_sparse_hess, 8},
     {"lumos_cvi_tri_fwd", (DL_FUNC)&lumos_cvi_tri_fwd, 4},
     {"lumos_cvi_tri_bwd", (DL_FUNC)&lumos_cvi_tri_bwd, 5},
     {"lumos_cvi_batch", (DL_FUNC)&lumos_cvi_batch, 14},
@@ -595,28 +691,33 @@ static const R_CallMethodDef call_methods[] = {
     {"lumos_make_dual", (DL_FUNC)&lumos_make_dual, 3},
     {"lumos_unpack_dual", (DL_FUNC)&lumos_unpack_dual, 2},
     {"lumos_autograd_grad", (DL_FUNC)&lumos_autograd_grad, 5},
-    {"lumos_torch_build", (DL_FUNC)&lumos_torch_build, 0},
+    {"lumos_engine_init", (DL_FUNC)&lumos_engine_init, 0},
     {"lumos_add_batch_dim", (DL_FUNC)&lumos_add_batch_dim, 3},
     {"lumos_remove_batch_dim", (DL_FUNC)&lumos_remove_batch_dim, 4},
     {"lumos_tape_begin", (DL_FUNC)&lumos_tape_begin, 1},
     {"lumos_tape_end", (DL_FUNC)&lumos_tape_end, 2},
-    {"lumos_tape_run", (DL_FUNC)&lumos_tape_run, 2},
+    {"lumos_tape_run", (DL_FUNC)&lumos_tape_run, 3},
+    {"lumos_tape_seen", (DL_FUNC)&lumos_tape_seen, 3},
+    {"lumos_special_max_steps", (DL_FUNC)&lumos_special_max_steps, 1},
+    {"lumos_threads_settable", (DL_FUNC)&lumos_threads_settable, 0},
     {"lumos_tape_info", (DL_FUNC)&lumos_tape_info, 1},
     {"lumos_tape_scope_info", (DL_FUNC)&lumos_tape_scope_info, 2},
     {"lumos_tape_is_dyn", (DL_FUNC)&lumos_tape_is_dyn, 1},
-    {"lumos_sobol_", (DL_FUNC)&lumos_sobol_, 4},
-    {"lumos_halton_", (DL_FUNC)&lumos_halton_, 2},
     {"lumos_index_select", (DL_FUNC)&lumos_index_select, 3},
     {"lumos_gather", (DL_FUNC)&lumos_gather, 3},
-    {"lumos_betainc", (DL_FUNC)&lumos_betainc, 3},
+    {"lumos_betainc", (DL_FUNC)&lumos_betainc, 4},
     {"lumos_gammainc", (DL_FUNC)&lumos_gammainc, 3},
     {NULL, NULL, 0}};
 
-void R_init_lumos(DllInfo* dll) {
+void R_init_lumos_engine(DllInfo* dll) {
   R_registerRoutines(dll, NULL, call_methods, NULL, NULL);
   R_useDynamicSymbols(dll, FALSE);
 }
 
-// join the worker threads before the library is unloaded, so that none runs code that is gone
-void R_unload_lumos(DllInfo*) { core_pool_shutdown(); }
+// join the worker threads before the library is unloaded, so that none runs code that is gone, and take lumos's
+// operators out of libtorch's dispatcher
+void R_unload_lumos_engine(DllInfo*) {
+  core_pool_shutdown();
+  core_special_unregister();
+}
 }

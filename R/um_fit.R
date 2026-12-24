@@ -41,8 +41,8 @@ lumos_setup <- function(module, embedding = c("solved", "learned"), objective = 
     n_class = as.integer(n_class %||% (if (fm) module$n_class) %||% 1L),
     psi = psi %||% (if (fm) module$psi) %||% character(),
     psi_method = match.arg(psi_method),
-    cvi = utils::modifyList(list(S = 16L, max_rounds = 20L, inner_maxit = 30L, damp = 0.85,
-      tol_p = 5e-4, tol_L = 2e-3, warm_start = "auto", se_eps = 1e-4, se_side = "forward"), cvi),
+    # 只存使用者給的。預設值在 cvi_defaults()，lumos_fit() 擬合時才補（這樣才分得出「沒給」和「給了預設值」）
+    cvi = cvi_check_config(cvi),
     backend = match.arg(backend), hparams = list()), class = "um_spec")
 }
 um_is_fun_model <- function(x) {
@@ -315,9 +315,24 @@ lumos_fit <- function(spec, data, chunk = 1000L, maxit = 500L, callbacks = list(
   # 多組節點與學的 embedding 需要較新的 lumos（lumos_unit_marginal_data() 有 wm 引數）
   has_family <- has_um && "wm" %in% names(formals(lumos_unit_marginal_data))
   can_cpp <- spec$d > 0L && has_um && (has_family || (spec$embedding == "solved" && nodes(spec$objective)$M == 1L))
+  # The C++ engine is not loaded (R/zzz.R has the reason): backend = "cpp" stops with it
+  if (spec$d > 0L && spec$backend == "cpp" && !can_cpp && !isTRUE(lumos_ad_available())) {
+    stop("lumos: backend = \"cpp\" was asked for and cannot be used: ", .lumos_engine$reason, call. = FALSE)
+  }
   if (spec$d > 0L && spec$backend == "cpp" && !can_cpp) stop("lumos: the C++ backend needs a lumos with lumos_unit_marginal_data() (and its wm argument for several node sets or learned embeddings)", call. = FALSE)
   backend <- if (spec$d == 0L) "r" else if (spec$backend == "auto") (if (can_cpp) "cpp" else "r") else spec$backend
-  why <- if (spec$d == 0L) "no unit-level latent variable (d = 0)"
+  why <- if (spec$d == 0L) {
+    "no unit-level latent variable (d = 0)"
+  } else if (spec$backend == "auto" && !can_cpp) {
+    if (has_um) "this lumos has no C++ engine for several node sets or learned embeddings" else .lumos_engine$reason
+  }
+  # An engine that was built but does not fit the installed torch: "auto" says so, once in a session (a build without
+  # the engine, and LUMOS_NO_AD=1, were chosen by the user and stay silent; fit$backend_why has the reason either way)
+  if (spec$d > 0L && spec$backend == "auto" && !can_cpp && isTRUE(.lumos_engine$mismatch) && !isTRUE(.lumos_engine$warned)) {
+    .lumos_engine$warned <- TRUE
+    warning("lumos: the R engine is used instead of the C++ engine (slower): ", .lumos_engine$reason,
+      "\n  Set backend = \"r\" to choose the R engine without this warning.", call. = FALSE)
+  }
   # 統一的介面：eval(par, grad) 回傳 f、g（外層參數，向量）、par（ψ 已更新）、H（ψ 的 Hessian）。hess(par) 只在沒有 ψ 時有
   make <- function(points = NULL, obj = spec$objective, be = backend, nd = NULL) {
     if (spec$d == 0L) {
@@ -338,6 +353,8 @@ lumos_fit <- function(spec, data, chunk = 1000L, maxit = 500L, callbacks = list(
       rows_opt <- if (length(psi) && identical(spec$hessian, "fixed") && identical(obj, "elbo")) "fixed" else TRUE
       e <- tryCatch(lumos_um_engine(lj, data, spec$d, nd, par, psi = psi, chunk = ck, prior = prior, threads = threads, rows = rows_opt, n_class = spec$n_class %||% 1L), error = \(e) conditionMessage(e))
       if (!is.character(e)) return(c(e, list(th = th)))
+      # 明確要 C++ 而做不到：報錯。"auto"：警告一次並說原因（以前安靜改用 R 引擎，慢好幾倍而使用者不知道）
+      um_backend_fallback(spec$backend, e)
       why <<- e
       backend <<- "r"
     }
@@ -411,20 +428,30 @@ lumos_fit <- function(spec, data, chunk = 1000L, maxit = 500L, callbacks = list(
   if (n_class > 1L && spec$embedding == "learned") {
     if (spec$backend == "cpp") stop("lumos: learned embeddings with latent classes run on the R engine only", call. = FALSE)
     backend <- "r"
+    why <- "learned embeddings with latent classes run on the R engine only"
   }
   if (spec$embedding == "solved") {
     eng <- make()
     if (length(psi) && identical(spec$psi_method, "cvi")) {
-      cp_cfg <- spec$cvi %||% list()
+      defs <- cvi_defaults()
+      cp_cfg <- utils::modifyList(defs, spec$cvi %||% list())
+      # maxit 是外層最多幾輪的上限：沒有另外給 cvi = list(max_rounds = ) 時，取 maxit 與預設輪數較小的那個
+      max_r <- if (!is.null(spec$cvi$max_rounds)) {
+        cp_cfg$max_rounds
+      } else if (!is.null(maxit) && is.finite(maxit)) {
+        min(as.integer(maxit), as.integer(cp_cfg$max_rounds))
+      } else {
+        cp_cfg$max_rounds
+      }
       cr <- um_cvi_solve(
         eng, par, th, psi,
         chol_pattern = spec$chol_pattern, nz_pattern = spec$nz_pattern,
-        S = cp_cfg$S %||% 16L, max_rounds = cp_cfg$max_rounds %||% 20L,
-        inner_maxit = cp_cfg$inner_maxit %||% 30L, damp = cp_cfg$damp %||% 0.85,
-        tol_p = cp_cfg$tol_p %||% 5e-4, tol_L = cp_cfg$tol_L %||% 2e-3,
-        warm_start = cp_cfg$warm_start %||% "auto",
+        S = cp_cfg$S, max_rounds = max_r,
+        inner_maxit = cp_cfg$inner_maxit, damp = cp_cfg$damp,
+        tol_p = cp_cfg$tol_p, tol_L = cp_cfg$tol_L,
+        warm_start = match.arg(cp_cfg$warm_start, c("auto", "laplace", "cold")),
         se = isTRUE(se) || isTRUE(units),
-        se_eps = cp_cfg$se_eps %||% 1e-4, se_side = cp_cfg$se_side %||% "forward",
+        se_eps = cp_cfg$se_eps, se_side = cp_cfg$se_side,
         lower = lo_th, upper = hi_th, free = free,
         threads = threads, seed = spec$seed %||% 1L, on_eval = on_eval("main")
       )
@@ -530,7 +557,8 @@ lumos_fit <- function(spec, data, chunk = 1000L, maxit = 500L, callbacks = list(
       # 擬合的節點就是引擎的節點：用到它們的那幾趟（差分的 2P 趟；格點時連同基準那一趟）走 C++ 的 "unit_post"
       nd_fit <- nodes(spec$objective)
       nd_base <- if (halton_mml && spec$k_units > K_now) nodes(spec$objective, spec$k_units) else nd_fit
-      unit_out <- um_units_total(lj, fit$par, data, spec$d, nd_base, ctx$vcov, c(th, psi),
+      vcov_vars <- if (nrow(ctx$vcov) == n_th) th else c(th, psi)
+      unit_out <- um_units_total(lj, fit$par, data, spec$d, nd_base, ctx$vcov, vcov_vars,
         chunk = chunk, nodes_jac = nd_fit, lower = lo_th, upper = hi_th, eng = eng, eng_nodes = nd_fit)
     }
   } else {
@@ -633,6 +661,7 @@ lumos_fit <- function(spec, data, chunk = 1000L, maxit = 500L, callbacks = list(
         NULL
       })
     if (is.null(eng)) {
+      if (backend == "cpp") um_backend_fallback(spec$backend, why)
       backend <- "r"
       eng <- um_engine(lj, data, n, spec$d, nodes(spec$objective), embed = "learned", chunk = chunk, prior = prior)
     }
@@ -842,20 +871,60 @@ lumos_report <- function(fit, level = 0.95) {
     sp <- sqrt(diag(fit$vcov))[k + seq_along(ep)]
     np <- unlist(lapply(psi, \(v) sprintf("%s[%d]", v, seq_len(fit$par[[v]]$numel()))))
     out <- rbind(out, data.frame(par = np, layer = "psi", estimate = ep, se = sp, lower = ep - z * sp, upper = ep + z * sp))
+  } else if (length(psi) && !is.null(fit$records$cvi$psi_sd)) {
+    ep <- lumos_pack(fit$par[psi])
+    sp <- as.numeric(fit$records$cvi$psi_sd)
+    np <- unlist(lapply(psi, \(v) sprintf("%s[%d]", v, seq_len(fit$par[[v]]$numel()))))
+    out <- rbind(out, data.frame(par = np, layer = "psi", estimate = ep, se = sp, lower = ep - z * sp, upper = ep + z * sp))
   }
   rownames(out) <- NULL
   out
 }
 
 print.lumos_fit <- function(x, digits = 4L, ...) {
-  cat(sprintf("lumos_fit (%s / %s, d = %d, backend = %s): obj = %.4f, conv = %d\n",
-    x$spec$embedding, x$spec$objective, x$spec$d, x$backend,
+  obj_lbl <- if (isTRUE(x$spec$module$bayes) && identical(x$spec$objective, "mml")) "map" else x$spec$objective
+  psi_lbl <- if (length(x$spec$psi %||% character()) > 0L) {
+    if (identical(x$spec$psi_method, "cvi")) {
+      sprintf(", psi = cvi(S = %d)", as.integer(x$records$cvi$S %||% x$spec$cvi$S %||% 16L))
+    } else {
+      ", psi = laplace"
+    }
+  } else ""
+  cat(sprintf("lumos_fit (%s / %s%s, d = %d, backend = %s): obj = %.4f, conv = %d\n",
+    x$spec$embedding, obj_lbl, psi_lbl, x$spec$d, x$backend,
     if (is.finite(x$value)) x$value else NA_real_, as.integer(x$convergence)))
   tab <- summary(x)
   print(utils::head(tab, 20L), digits = digits, row.names = FALSE)
   if (nrow(tab) > 20L) cat(sprintf("... (%d more parameters; use summary() or lumos_report())\n", nrow(tab) - 20L))
   if (is.null(x$vcov)) cat("(refit with se = TRUE for standard errors and intervals)\n")
+  fl <- um_flat_direction(x)
+  if (!is.null(fl)) {
+    cat(sprintf(paste0("note: the objective is nearly flat in one direction (smallest eigenvalue of the scaled Hessian %.2g, ",
+      "below 0.001). It involves %s. The model may not be identified (for example a free scale of a latent variable ",
+      "next to free slopes), and these standard errors are then not to be trusted; see lumos_weak().\n"),
+      fl$value, paste(fl$par, collapse = ", ")))
+  }
   invisible(x)
+}
+
+# 幾乎平的方向：把保留的外層 Hessian 縮放成對角線是 1，最小特徵值低於 tol 就回報那個方向上權重大的參數。
+# 縮放之後和參數的單位無關（未縮放的條件數會被共變量的尺度帶著跑）。門檻 1e-3 和 jaba.rtmb 的山脊檢查相同：
+# 斜率與潛在變項 SD 都自由的 2PL（不可識別）在 15 個種子上是 -1e-8 到 8e-4，可識別的 2PL 是 0.05 到 0.2
+um_flat_direction <- function(fit, tol = 1e-3, top = 5L) {
+  H <- fit$hessian
+  if (is.null(H) || !is.matrix(H) || nrow(H) < 2L || !all(is.finite(H))) return(NULL)
+  H <- 0.5 * (H + t(H))
+  d <- diag(H)
+  if (any(d <= 0)) return(NULL)
+  e <- eigen(H / sqrt(outer(d, d)), symmetric = TRUE)
+  i <- which.min(e$values)
+  if (e$values[i] >= tol) return(NULL)
+  v <- e$vectors[, i]
+  nm <- rownames(H) %||% paste0("p", seq_len(nrow(H)))
+  j <- order(-abs(v))
+  j <- j[v[j]^2 > 0.05]
+  if (length(j) == 0L) j <- order(-abs(v))[1L]
+  list(value = e$values[i], par = nm[utils::head(j, top)])
 }
 
 # 有 vcov：完整報告（估計值、SE、區間）。沒有：自然尺度的點估計，se／lower／upper 為 NA（欄位與有 vcov 時相同）
@@ -882,16 +951,49 @@ coef.lumos_fit <- function(object, natural = TRUE, ...) {
   stats::setNames(est, nm)
 }
 
-vcov.lumos_fit <- function(object, ...) {
+# natural = FALSE（預設）：擬合用的未受限尺度（log、logit 等轉換之後），列與欄照 coef(natural = FALSE) 的外層參數。
+# natural = TRUE：外層參數在自然尺度的共變異（delta method），名稱和 coef() 的外層部分相同
+vcov.lumos_fit <- function(object, natural = FALSE, ...) {
   if (is.null(object$vcov)) stop("vcov.lumos_fit: refit with se = TRUE", call. = FALSE)
-  object$vcov
+  if (!isTRUE(natural)) return(object$vcov)
+  nc <- um_nat_core(object)
+  k <- nc$k
+  outer <- nc$keep & nc$kind == "outer"
+  J <- if (k > 0L && length(nc$est) > 0L) um_jacobian(nc$at_x, nc$x0) else matrix(0, length(nc$est), k)
+  V <- J %*% object$vcov[seq_len(k), seq_len(k), drop = FALSE] %*% t(J)
+  V <- V[outer, outer, drop = FALSE]
+  dimnames(V) <- list(nc$names[outer], nc$names[outer])
+  V
 }
 
-# 觀測數：產生器記下的觀測列數（資料的隨機敘述有觀測的列），沒有時用單位數
-nobs.lumos_fit <- function(object, ...) {
+# 自然尺度的區間，和 summary() 的 lower、upper 相同（單調轉換的參數是把未受限尺度的端點換過去，不是對稱的 Wald 區間）。
+# stats 的預設方法拿 coef()（自然尺度、含共用層）去配 vcov()（未受限尺度、只有外層），名稱對不上，會回一整片 NA
+confint.lumos_fit <- function(object, parm = NULL, level = 0.95, ...) {
+  if (is.null(object$vcov)) stop("confint.lumos_fit: refit with se = TRUE", call. = FALSE)
+  r <- lumos_report(object, level = level)
+  out <- cbind(r$lower, r$upper)
+  a <- (1 - level) / 2
+  dimnames(out) <- list(r$par, sprintf("%s %%", format(100 * c(a, 1 - a), trim = TRUE, digits = 3)))
+  if (is.null(parm)) return(out)
+  if (is.numeric(parm)) return(out[parm, , drop = FALSE])
+  # 可以給整個變數的名稱（"b"）或單一元素（"b[2]"）
+  hit <- r$par %in% parm | sub("\\[.*$", "", r$par) %in% parm
+  bad <- setdiff(parm, c(r$par, sub("\\[.*$", "", r$par)))
+  if (length(bad) > 0L) stop("confint.lumos_fit: no parameter named ", paste(bad, collapse = ", "), call. = FALSE)
+  out[hit, , drop = FALSE]
+}
+
+# 觀測數。有單位層潛在變項（求積或列舉）時是獨立單位的個數（人數），和 mirt、lavaan、jaba.rtmb 的算法相同，
+# BIC() 用的就是它。沒有單位層潛在變項時是有觀測的資料列數（同 lm、lme4）。type = "rows" 一律給列數
+nobs.lumos_fit <- function(object, type = c("auto", "units", "rows"), ...) {
+  type <- match.arg(type)
   md <- object$spec$module
-  n <- object$nobs %||% md$n_obs %||% md$n_unit
-  if (is.null(n) || !is.finite(n) || n <= 0) NA_integer_ else as.integer(n)
+  rows <- object$nobs %||% md$n_obs
+  units <- md$n_unit
+  ok <- function(n) !is.null(n) && length(n) == 1L && is.finite(n) && n > 0
+  if (type == "auto") type <- if (ok(units)) "units" else "rows"
+  n <- if (type == "units") { if (ok(units)) units else rows } else if (ok(rows)) rows else units
+  if (!ok(n)) NA_integer_ else as.integer(n)
 }
 
 # 只有純 MML（邊際概似、沒有先驗與 Jacobian）的目標值才是對數概似。MAP 含先驗、ELBO／IWAE／Laplace 是近似或下界：
@@ -902,10 +1004,19 @@ logLik.lumos_fit <- function(object, ...) {
     return(structure(NA_real_, df = NA_integer_, nobs = nobs(object), class = "logLik"))
   }
   md <- object$spec$module
-  if (isTRUE(md$bayes) || !identical(object$spec$objective, "mml")) {
-    warning("logLik: fit is penalized (MAP) or variational bound, not pure marginal log-likelihood", call. = FALSE)
+  if (isTRUE(md$bayes) || !identical(object$spec$objective, "mml") || identical(object$spec$psi_method, "cvi")) {
+    warning("logLik: fit is penalized (MAP) or variational bound (ELBO/CVI), not pure marginal log-likelihood", call. = FALSE)
   }
   val <- -as.numeric(object$value)
   df <- length(lumos_pack(object$par[setdiff(names(object$par), object$spec$psi)])) - length(object$records$fixed)
   structure(val, df = df, nobs = nobs(object), class = "logLik")
+}
+
+# C++ 引擎跑不了這個模型（通常是 tape 錄不下來）。asked 是使用者給的 backend
+um_backend_fallback <- function(asked, reason) {
+  if (identical(asked, "cpp")) {
+    stop("lumos: backend = \"cpp\" was asked for, but the C++ engine cannot run this model: ", reason, call. = FALSE)
+  }
+  warning("lumos: the C++ engine cannot run this model, so the R engine is used instead (slower): ", reason,
+    "\n  Set backend = \"r\" to choose the R engine without this warning.", call. = FALSE)
 }

@@ -1,0 +1,109 @@
+# Builds lumos with its C++ engine against the libtorch of R torch and runs R CMD check with the tests, on Linux
+# and on macOS. A second job builds lumos without the engine and runs the tests against that build.
+#
+# The version of torch is pinned: the engine uses parts of libtorch and of lantern that are not a public interface
+# (src/lumos_shim.h), and it stays off with a torch newer than .torch_tested in R/torch_internal.R. To try another
+# version, add it to the matrix; LUMOS_UNTESTED_TORCH below turns the engine on for it. When the checks pass, raise
+# .torch_tested.
+#
+# torch 0.16.3 is checked with R 4.5: it does not compile with R 4.6, which removed Rf_findVarInFrame().
+name: R-CMD-check
+
+on:
+  push:
+    branches: [main, master, "dev/**"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    name: ${{ matrix.os }} (R ${{ matrix.r }}, torch ${{ matrix.torch }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {os: ubuntu-latest, r: "4.5", torch: "0.16.3"}
+          - {os: macos-latest, r: "4.5", torch: "0.16.3"}
+          - {os: macos-latest, r: release, torch: "0.17.0"}
+          - {os: ubuntu-latest, r: release, torch: "0.17.0"}
+    env:
+      GITHUB_PAT: ${{ secrets.GITHUB_TOKEN }}
+      R_KEEP_PKG_SOURCE: yes
+      NOT_CRAN: "true"
+      LUMOS_UNTESTED_TORCH: "1"
+      # the Linux libtorch of R torch runs its operators on OpenMP threads; the tests with threads > 1 use them
+      OMP_NUM_THREADS: 2
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: r-lib/actions/setup-r@v2
+        with:
+          r-version: ${{ matrix.r }}
+          use-public-rspm: true
+
+      - uses: r-lib/actions/setup-r-dependencies@v2
+        with:
+          extra-packages: any::rcmdcheck, torch@${{ matrix.torch }}
+          needs: check
+
+      # libtorch and lantern have to be there before lumos is built: ./configure looks for them
+      - name: Install libtorch
+        run: |
+          Rscript -e 'torch::install_torch()'
+          Rscript -e 'stopifnot(torch::torch_is_installed()); torch::torch_tensor(1); packageVersion("torch")'
+
+      # a build without the engine would pass the check with most tests skipped, so the engine is asked for first
+      - name: Install lumos and require the engine
+        run: |
+          R CMD INSTALL --no-multiarch .
+          sh ./cleanup
+          Rscript -e 'library(lumos); print(lumos_sitrep()); stopifnot(lumos_ad_available())'
+
+      - uses: r-lib/actions/check-r-package@v2
+        with:
+          args: 'c("--no-manual")'
+          error-on: '"error"'
+          upload-snapshots: false
+
+  no-engine:
+    name: ubuntu-latest (no C++ engine, R ${{ matrix.r }}, torch ${{ matrix.torch }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {r: "4.5", torch: "0.16.3"}
+          - {r: release, torch: "0.17.0"}
+    env:
+      GITHUB_PAT: ${{ secrets.GITHUB_TOKEN }}
+      NOT_CRAN: "true"
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: r-lib/actions/setup-r@v2
+        with:
+          r-version: ${{ matrix.r }}
+          use-public-rspm: true
+
+      - uses: r-lib/actions/setup-r-dependencies@v2
+        with:
+          extra-packages: torch@${{ matrix.torch }}
+          needs: check
+
+      # the tests use torch, so libtorch is installed; LUMOS_NO_AD=1 in the script leaves lumos's engine out
+      - name: Install libtorch
+        run: torch::install_torch()
+        shell: Rscript {0}
+
+      - name: Build without the engine and run the tests
+        run: sh tools/check-no-engine.sh "$RUNNER_TEMP/lumos-no-engine"
+
+      - name: Show the log when it failed
+        if: failure()
+        run: tail -n 200 "$RUNNER_TEMP/lumos-no-engine/tests.log" || true

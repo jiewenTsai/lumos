@@ -43,4 +43,19 @@ Strict float64/int64 special functions and numerically guarded log-densities. Th
 (\code{lumos_laplace_normal} and relatives) and their deprecated \code{jaba_*} names were archived to
 \code{jaba.torch-legacy} in lumos 0.6.4.
 }
+\section{Functions of torch that torch does not export}{
+\code{torch_internal_fn(name)} returns an object of the torch namespace by name: the exported one when torch
+exports it, the unexported one otherwise. The \code{t_*()} wrappers and the distribution classes get
+\code{torch_special_*}, \code{torch_linalg_*}, \code{Distribution} and \code{MixtureSameFamily} this way. These are
+not part of the interface that torch promises to keep, so another version of torch may not have them. When a name
+is missing, \code{torch_internal_fn()} stops with an error that gives the name, the installed version of torch and
+the version lumos was tested with; it never returns \code{NULL}.
+
+\code{torch_internal_check(test_inherit = TRUE)} looks for all of them at once and does not stop. It returns a list:
+\code{ok} (everything was found), \code{message} (one sentence that says what is missing, \code{""} when
+\code{ok}), \code{torch_version}, \code{tested_with}, \code{missing_fns}, \code{dist_ok}, \code{dist_missing},
+\code{msf_ok}, \code{msf_missing}, \code{inherit_ok}, \code{inherit_error} and \code{lock_objects_error}. With
+\code{test_inherit = TRUE} it also makes a subclass of the two distribution classes and evaluates it. A package
+that builds on these functions can call it once and stop with \code{message} when \code{ok} is \code{FALSE}.
+}
 \keyword{internal}

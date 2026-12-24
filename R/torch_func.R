@@ -20,8 +20,8 @@
 #'
 #' Tensors that a transform creates inside its level are wrapped and cannot be
 #' printed there; print results after the transform returns.
-#' lumos is compiled against the libtorch of the installed R torch:
-#' `lumos_ad_available()` checks this; reinstall lumos after upgrading torch.
+#' The C++ engine of lumos is compiled against one version of R torch and of its libtorch.
+#' `lumos_ad_available()` says whether it is loaded and `lumos_sitrep()` why not; reinstall lumos after upgrading torch.
 #'
 #' @param f A function of tensors.
 #' @param argnums Position(s) (1-based integer scalar or vector) of the argument(s)
@@ -51,7 +51,6 @@ NULL
 
 .lumos_state <- new.env(parent = emptyenv())
 .lumos_state$jvp_nesting <- 0L
-.lumos_state$ready <- FALSE
 
 # ---- availability ----
 
@@ -61,42 +60,50 @@ lumos_torch_build <- function() {
   tryCatch(.Call(C_lumos_torch_build), error = function(e) NA_character_)
 }
 
-# The id of a libtorch build, read the same way as in ./configure: the first line of torch's build-version file, or,
-# when an installation of torch has no such file, MAJOR.MINOR.PATCH from the libtorch header.
-.torch_build_id <- function(home) {
-  f <- file.path(home, "build-version")
-  if (file.exists(f)) return(gsub("[[:space:]]", "", readLines(f, n = 1L, warn = FALSE)))
-  h <- file.path(home, "include", "torch", "csrc", "api", "include", "torch", "version.h")
-  if (!file.exists(h)) return(NA_character_)
-  x <- readLines(h, warn = FALSE)
-  num <- function(k) sub(sprintf("^#define TORCH_VERSION_%s[[:space:]]*([0-9]+).*", k), "\\1",
-    grep(sprintf("^#define TORCH_VERSION_%s[[:space:]]*[0-9]", k), x, value = TRUE)[1L])
-  v <- c(num("MAJOR"), num("MINOR"), num("PATCH"))
-  if (anyNA(v)) NA_character_ else paste(v, collapse = ".")
+#' @rdname lumos-func
+#' @export
+lumos_ad_available <- function() isTRUE(.lumos_engine$loaded)
+
+# stops with the reason found when lumos was loaded (R/zzz.R) when the C++ engine is not in use
+.check_ad <- function() {
+  if (isTRUE(.lumos_engine$loaded)) return(invisible(TRUE))
+  stop("lumos: ", .lumos_engine$reason, call. = FALSE)
 }
-.torch_build_now <- function() .torch_build_id(system.file(package = "torch"))
 
 #' @rdname lumos-func
 #' @export
-lumos_ad_available <- function() {
-  b <- lumos_torch_build()
-  isTRUE(!is.na(b) && nzchar(b) && identical(b, .torch_build_now()))
+lumos_sitrep <- function() {
+  e <- .lumos_engine
+  threads <- if (isTRUE(e$loaded)) {
+    tryCatch(if (isTRUE(.Call(C_lumos_threads_settable))) "can be set at any time" else "fixed after the first parallel operator",
+      error = function(err) NA_character_)
+  } else {
+    NA_character_
+  }
+  out <- list(
+    lumos = as.character(utils::packageVersion("lumos")),
+    engine = isTRUE(e$loaded),
+    engine_built = isTRUE(e$built),
+    reason = if (isTRUE(e$loaded)) "" else e$reason,
+    built_with = e$built_with,
+    installed = e$installed,
+    platform = R.version$platform,
+    torch_threads = threads)
+  class(out) <- "lumos_sitrep"
+  out
 }
 
-.check_ad <- function() {
-  if (isTRUE(.lumos_state$ready)) return(invisible(TRUE))
-  if (!lumos_ad_available()) {
-    b <- lumos_torch_build()
-    if (is.na(b) || !nzchar(b)) {
-      stop("lumos: lumos was installed without the function transforms (no libtorch at install time); ",
-        "install torch, run torch::install_torch(), then reinstall lumos from source: ",
-        "install.packages(\"lumos\", type = \"source\")", call. = FALSE)
-    }
-    stop(sprintf(paste0("lumos: the function transforms were built against torch %s but torch %s is installed; ",
-      "reinstall lumos from source: install.packages(\"lumos\", type = \"source\")"), b, .torch_build_now()), call. = FALSE)
+#' @export
+print.lumos_sitrep <- function(x, ...) {
+  cat("lumos ", x$lumos, " on ", x$platform, "\n", sep = "")
+  cat("  C++ engine:      ", if (x$engine) "loaded" else if (x$engine_built) "built, not loaded" else "not built", "\n", sep = "")
+  if (x$engine_built) {
+    cat("  built against:   torch ", x$built_with[["torch"]], ", libtorch ", x$built_with[["libtorch"]], "\n", sep = "")
   }
-  .lumos_state$ready <- TRUE
-  invisible(TRUE)
+  cat("  installed:       torch ", x$installed[["torch"]], ", libtorch ", x$installed[["libtorch"]], "\n", sep = "")
+  if (x$engine) cat("  libtorch threads: ", x$torch_threads, "\n", sep = "")
+  if (!x$engine) cat(strwrap(x$reason, width = 100, indent = 2, exdent = 2), sep = "\n")
+  invisible(x)
 }
 
 # ---- levels ----

@@ -395,6 +395,15 @@ lumos_auto_threads <- function(workload = c("default", "dense", "worker"), worke
   )
 }
 
+# torch 的執行緒數能不能改了再改回來。有 C++ 引擎時問引擎；沒有時（樁）先當作可以，試一次不成就記下來
+lumos_threads_state <- new.env(parent = emptyenv())
+lumos_threads_settable <- function() {
+  if (is.null(lumos_threads_state$settable)) {
+    lumos_threads_state$settable <- if (lumos_ad_available()) isTRUE(.Call(C_lumos_threads_settable)) else TRUE
+  }
+  lumos_threads_state$settable
+}
+
 # 在呼叫者的函數裡設 torch 的執行緒數，離開時用 on.exit 還原（不改全域設定）。
 # n 可以是整數、NULL，或 "auto"/"default"/"dense"/"worker"。
 # n 是 NULL 或已經是 n 時什麼都不做，所以巢狀呼叫只在最外層設、最外層還原
@@ -405,11 +414,16 @@ lumos_local_threads <- function(n, envir = parent.frame()) {
     n <- lumos_auto_threads(wl)
   }
   n <- as.integer(n)
+  # 有些 libtorch（macOS 的 native 平行後端）執行緒數只能設一次：之後每設一次只在 stderr 印一行警告，而且第一次
+  # 設進去的也還原不回來。能不能設先問 C++（讀 at::get_parallel_info()，不動任何設定）；不能設就完全不碰
+  if (!lumos_threads_settable()) return(invisible(NULL))
   old <- torch::torch_get_num_threads()
   if (old == n) return(invisible(NULL))
   torch::torch_set_num_threads(n)
-  # 有些 libtorch（macOS 的 native 平行後端）在平行工作開始後不能再改執行緒數：沒設進去就不登記還原
-  if (torch::torch_get_num_threads() != n) return(invisible(NULL))
+  if (torch::torch_get_num_threads() != n) {
+    lumos_threads_state$settable <- FALSE   # 沒設進去：以後不再試
+    return(invisible(NULL))
+  }
   do.call(on.exit, list(as.call(list(quote(torch::torch_set_num_threads), old)), add = TRUE), envir = envir)
   invisible(NULL)
 }

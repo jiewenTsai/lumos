@@ -1,9 +1,17 @@
 #!/bin/sh
-# lumos configure: build the function transforms (lumos_grad, lumos_vmap, ...)
-# against the libtorch of the installed R torch when it is there; otherwise
-# build a stub, so that lumos still installs and lumos_ad_available() is FALSE.
-# Set LUMOS_NO_AD=1 to force the stub. LUMOS_CXXFLAGS adds compiler flags (for a compiler that needs some to compile
-# the libtorch headers). LUMOS_TORCH_HOME points to a torch installation other than the one R finds.
+# lumos configure. lumos is two shared libraries:
+#   lumos.so         always built; needs no libtorch (Sobol and Halton points, the record of this build, and a
+#                    stand-in for every entry point of the engine that says why the engine is not there);
+#   lumos_engine.so  the C++ engine (function transforms, tape, unit marginal, special functions), compiled against
+#                    the libtorch of the installed R torch. Built when that libtorch is found here.
+# This script writes src/Makevars and src/lumos_build.h, which records what the engine was built against (the
+# version of the R package torch and of libtorch). When lumos is loaded, R/zzz.R compares that record with the torch
+# that is installed and loads lumos_engine.so only when they are the same.
+#
+# LUMOS_NO_AD=1       build without the engine (the "stub build"; lumos_ad_available() is then FALSE). The same
+#                     variable set when lumos is loaded keeps an engine that was built from being loaded.
+# LUMOS_CXXFLAGS      extra compiler flags (for a compiler that needs some to compile the libtorch headers).
+# LUMOS_TORCH_HOME    a torch installation other than the one R finds.
 
 : "${R_HOME=$(R RHOME)}"
 RSCRIPT="${R_HOME}/bin/Rscript"
@@ -23,19 +31,35 @@ compiles() { # $1 = source text, $2 = flags
 AUTO_CXXFLAGS=""
 if compiles "int main() { return 0; }" "-ffp-contract=off"; then AUTO_CXXFLAGS="-ffp-contract=off"; fi
 
+# src/lumos_build.h: $1 = 1 (engine) or 0, $2 = libtorch version, $3 = version of the R package torch, $4 = why not
+write_build_h() {
+  why=$(printf '%s' "$4" | tr -d '"\\')
+  {
+    echo "// Written by ./configure; do not edit. What this build of lumos was made against."
+    echo "#define LUMOS_HAS_ENGINE $1"
+    echo "#define LUMOS_BUILD_LIBTORCH \"$2\""
+    echo "#define LUMOS_BUILD_TORCH_R \"$3\""
+    echo "#define LUMOS_BUILD_WHY \"${why}\""
+  } > src/lumos_build.h
+}
+
 use_stub() {
-  echo "lumos: $1; building without the function transforms (lumos_ad_available() will be FALSE)"
-  sed -e "s|@LUMOS_OBJECTS@|lumos_stub.o lumos_sobol.o|" \
+  echo "lumos: $1; building without the C++ engine (lumos_ad_available() will be FALSE)"
+  write_build_h 0 "" "" "$1"
+  sed -e "s|@LUMOS_ENGINE@||" \
       -e "s|@LUMOS_CPPFLAGS@||" \
       -e "s|@LUMOS_CXXFLAGS@|${AUTO_CXXFLAGS} ${LUMOS_CXXFLAGS}|" \
       -e "s|@LUMOS_LIBS@||" src/Makevars.in > src/Makevars
   exit 0
 }
 
-if [ "${LUMOS_NO_AD}" = "1" ]; then use_stub "LUMOS_NO_AD=1"; fi
+if [ "${LUMOS_NO_AD}" = "1" ]; then use_stub "LUMOS_NO_AD=1 was set when lumos was installed"; fi
 
 TORCH_HOME="${LUMOS_TORCH_HOME:-$("${RSCRIPT}" -e 'cat(system.file(package = "torch"))' 2>/dev/null)}"
 [ -n "${TORCH_HOME}" ] || use_stub "R package torch not found"
+# the version of the R package torch (its lantern library is part of what the engine links)
+TORCH_R_VERSION=$(sed -n 's/^Version:[[:space:]]*//p' "${TORCH_HOME}/DESCRIPTION" 2>/dev/null | head -n 1 | tr -d '[:space:]')
+[ -n "${TORCH_R_VERSION}" ] || use_stub "the version of the R package torch could not be read (${TORCH_HOME}/DESCRIPTION)"
 
 INC="${TORCH_HOME}/include"
 LIB="${TORCH_HOME}/lib"
@@ -47,7 +71,7 @@ for l in lantern torch_cpu c10; do
   found_lib "$l" || use_stub "libtorch library lib$l not found in ${LIB}; run torch::install_torch()"
 done
 # The id of the libtorch build: the first line of torch's build-version file; some installations of torch do not have
-# that file, then MAJOR.MINOR.PATCH from the libtorch header. R/torch_func.R (.torch_build_id) reads it the same way.
+# that file, then MAJOR.MINOR.PATCH from the libtorch header. R/zzz.R (.torch_build_id) reads it the same way.
 VH="${INC}/torch/csrc/api/include/torch/version.h"
 vh_num() { sed -n "s/^#define TORCH_VERSION_$1[[:space:]]*\\([0-9][0-9]*\\).*/\\1/p" "${VH}" | head -n 1; }
 if [ -f "${TORCH_HOME}/build-version" ]; then
@@ -74,11 +98,19 @@ if [ -f "${INC}/c10/util/strong_type.h" ] && ! compiles "${HDR_SRC}" "${HDR_INC}
     echo "lumos: a libtorch header does not compile with this compiler; the build may fail (set LUMOS_CXXFLAGS, or LUMOS_NO_AD=1)"
   fi
 fi
-echo "lumos: building the function transforms against libtorch ${TORCH_VERSION} (${TORCH_HOME})"
+# libtorch 2.8: a functorch header includes <nlohmann/json.hpp>, which R torch does not ship (src/compat has the reason
+# why declarations are enough). A copy that comes with torch is always preferred.
+COMPAT_INC=""
+if grep -q 'nlohmann/json.hpp' "${INC}/ATen/functorch/Interpreter.h" 2>/dev/null && [ ! -f "${INC}/nlohmann/json.hpp" ]; then
+  COMPAT_INC=" -Icompat"
+  echo "lumos: the libtorch headers include <nlohmann/json.hpp> without shipping it; using the declarations in src/compat"
+fi
+echo "lumos: building the C++ engine against torch ${TORCH_R_VERSION}, libtorch ${TORCH_VERSION} (${TORCH_HOME})"
 [ -z "${LUMOS_CXXFLAGS}" ] || echo "lumos: extra compiler flags from LUMOS_CXXFLAGS: ${LUMOS_CXXFLAGS}"
-CPPFLAGS="-I\"${INC}\" -I\"${INC}/torch/csrc/api/include\" -Ivendor -D_GLIBCXX_USE_CXX11_ABI=1 -DLUMOS_TORCH_BUILD='\"${TORCH_VERSION}\"'"
+write_build_h 1 "${TORCH_VERSION}" "${TORCH_R_VERSION}" ""
+CPPFLAGS="-I\"${INC}\" -I\"${INC}/torch/csrc/api/include\" -D_GLIBCXX_USE_CXX11_ABI=1${COMPAT_INC}"
 LIBS="-L\"${LIB}\" -llantern -ltorch_cpu -lc10 -Wl,-rpath,\"${LIB}\""
-sed -e "s|@LUMOS_OBJECTS@|lumos_core.o lumos_func.o lumos_tape.o lumos_um.o lumos_special.o lumos_sobol.o|" \
+sed -e "s|@LUMOS_ENGINE@|lumos_engine.so|" \
     -e "s|@LUMOS_CPPFLAGS@|${CPPFLAGS}|" \
     -e "s|@LUMOS_CXXFLAGS@|${AUTO_CXXFLAGS} ${LUMOS_CXXFLAGS}|" \
     -e "s|@LUMOS_LIBS@|${LIBS}|" src/Makevars.in > src/Makevars

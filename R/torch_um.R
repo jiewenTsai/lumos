@@ -281,3 +281,44 @@ lumos_unit_marginal_batch <- function(fns, mode, p_list, psi_list = NULL, M_list
   }
   .Call(C_lumos_um_eval_batch, handles, mode_int, p_list, psi_list, M_list, as.integer(threads))
 }
+
+#' Sparse `psi` Hessian via C++ distance-2 CPR column-colored HVPs
+#'
+#' Computes the exact sparse Hessian of a `d >= 1` unit-marginal objective with
+#' respect to `psi` in `O(n_colors)` HVP passes instead of `O(q)` backward
+#' passes, with automatic 3-probe HVP verification and safe dense fallback.
+#'
+#' @param fn A unit-marginal closure from [lumos_unit_marginal_data()].
+#' @param p Outer parameter tensor.
+#' @param psi Shared latent `psi` tensor (length `q`).
+#' @param nz_pattern A list with 1-based integer index vectors `i`, `j` (and
+#'   optional `q`) specifying the symmetric non-zero pattern of `H`.
+#' @param fixed Hold quadrature nodes fixed (`TRUE`) or differentiate through
+#'   the inner Newton modes (`FALSE`, exact moving-node Hessian).
+#' @param verify Verify sparsity with 3 deterministic probe HVPs (default `TRUE`).
+#' @param threads Number of C++ worker threads (default `attr(fn, "um_threads")`).
+#' @return A list with `f`, `g`, `i`, `j`, `x` (sparse Hessian entries),
+#'   `n_colors`, `verified`, and `used_cpr`.
+#' @export
+lumos_unit_marginal_sparse_hess <- function(fn, p, psi, nz_pattern, fixed = TRUE, verify = TRUE, threads = NULL) {
+  live <- attr(fn, "um_live", exact = TRUE)
+  if (is.null(live)) stop("lumos_unit_marginal_sparse_hess: `fn` must come from lumos_unit_marginal_data()", call. = FALSE)
+  q <- as.integer(psi$numel())
+  ii <- as.integer(nz_pattern$i)
+  jj <- as.integer(nz_pattern$j)
+  ok <- !is.na(ii) & !is.na(jj) & ii >= 1L & ii <= q & jj >= 1L & jj <= q
+  lo <- pmin(ii[ok], jj[ok])
+  hi <- pmax(ii[ok], jj[ok])
+  # Always include diagonal entries 1..q
+  all_i <- c(seq_len(q), lo[lo != hi])
+  all_j <- c(seq_len(q), hi[lo != hi])
+  pk <- (as.numeric(all_i) - 1) * q + all_j
+  keep <- !duplicated(pk)
+  all_i <- all_i[keep]
+  all_j <- all_j[keep]
+  thr <- as.integer(threads %||% attr(fn, "um_threads", exact = TRUE) %||% 1L)
+  res <- .Call(C_lumos_um_sparse_hess, live(), p, psi, as.integer(all_i - 1L), as.integer(all_j - 1L),
+    as.integer(isTRUE(fixed)), as.integer(isTRUE(verify)), thr)
+  list(f = res[[1L]], g = res[[2L]], i = all_i, j = all_j, x = res[[3L]],
+    n_colors = res[[4L]], verified = res[[5L]], used_cpr = res[[6L]])
+}

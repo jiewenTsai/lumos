@@ -3,6 +3,9 @@
 # 若未來 R torch 匯出這些符號，torch_internal_fn() 會自動改走公開匯出路徑。
 
 .torch_internal_cache <- new.env(parent = emptyenv())
+# The newest version of the R package torch that the tests of lumos were run with. The C++ engine is not used with a
+# newer one (R/zzz.R). It is not an upper bound in DESCRIPTION, because then lumos would not load at all.
+.torch_tested <- "0.17.0"
 
 # 單一內部符號查詢入口：先查 torch 是否已匯出，再回退至 utils::getFromNamespace()
 torch_internal_fn <- function(name) {
@@ -19,11 +22,16 @@ torch_internal_fn <- function(name) {
   } else if (exists(name, envir = ns, inherits = FALSE)) {
     utils::getFromNamespace(name, "torch")
   } else {
+    # `name` is an object of the torch namespace that torch does not export (see ?torch_internal_fn): another
+    # version of torch may not have it
     stop(
       sprintf(
-        "lumos: `%s` is not available in installed torch (%s)",
+        paste0("lumos: `%s` is not available in the installed torch (%s). lumos reads it from the namespace of ",
+          "torch, where it is not an exported function, and was tested with torch %s. ",
+          "torch_internal_check() lists everything lumos needs from torch that is missing."),
         name,
-        as.character(utils::packageVersion("torch"))
+        as.character(utils::packageVersion("torch")),
+        .torch_tested
       ),
       call. = FALSE
     )
@@ -71,7 +79,9 @@ t_entr <- function(x) {
 }
 
 # 不完全 gamma／beta：lumos 自己註冊的 libtorch 運算子（src/lumos_special.cpp），對每個引數都有梯度。
-# libtorch 沒有 betainc，它的 gammainc 對形狀 a 沒有梯度。對 a、b 的二階導數沒有實作（會報錯，不會回傳 0）
+# libtorch 沒有 betainc，它的 gammainc 對形狀 a 沒有梯度。
+# First and second derivatives in every argument, in reverse and in forward mode, and under lumos_vmap(); a third
+# derivative that differentiates two or more times in a or b stops with an error (it does not return 0).
 lumos_as_tensor <- function(x) if (inherits(x, "torch_tensor")) x else torch_tensor(x, dtype = torch::torch_float64())
 
 t_gammainc <- function(a, x) {
@@ -83,13 +93,27 @@ t_gammaincc <- function(a, x) {
 }
 
 t_betainc <- function(a, b, x) {
-  .Call(C_lumos_betainc, lumos_as_tensor(a), lumos_as_tensor(b), lumos_as_tensor(x))
+  .Call(C_lumos_betainc, lumos_as_tensor(a), lumos_as_tensor(b), lumos_as_tensor(x), FALSE)
+}
+# 1 - I_x(a, b), computed as such (the operator lumos::betaincc): a small value keeps its digits
+t_betaincc <- function(a, b, x) {
+  .Call(C_lumos_betainc, lumos_as_tensor(a), lumos_as_tensor(b), lumos_as_tensor(x), TRUE)
 }
 
 # Student t 的 CDF：P(T <= t)，自由度 df。I_{df/(df+t^2)}(df/2, 1/2) 是兩尾的機率
 t_stdtr <- function(df, t) {
   df <- lumos_as_tensor(df)
   t <- lumos_as_tensor(t)
+  # t_betainc() 只支援 CPU；這裡先檢查，不然下面的 torch 運算會先丟出和裝置混用有關、看不出原因的錯誤
+  for (nm in c("df", "t")) {
+    dev <- get(nm)$device
+    if (!identical(dev$type, "cpu")) {
+      stop("lumos: t_betainc() and t_stdtr() currently support CPU float64 tensors only (other real CPU types are ",
+           "computed in float64): argument `", nm, "` is on device '", dev$type,
+           if (!is.null(dev$index) && !is.na(dev$index)) paste0(":", dev$index), "'. Move the arguments to the CPU first ($cpu()).",
+           call. = FALSE)
+    }
+  }
   # t^2 >= df: the tail I_{df / (df + t^2)}(df / 2, 1 / 2). t^2 < df: 1/2 + sign(t) / 2 * I_{t^2 / (df + t^2)}(1 / 2, df / 2),
   # accurate near 0 (the first form is 1 minus a number near 1 there). |t| < 1e-5: 1/2 + t f(0) (error O(t^3)). The inputs
   # of the branches not taken are replaced by safe values, so that their gradients (Inf at t = 0) do not give 0 * Inf = NaN
@@ -101,7 +125,11 @@ t_stdtr <- function(df, t) {
   tail <- 0.5 * t_betainc(df / 2, 0.5, df / (df + tb * tb))
   f_big <- torch::torch_where(tb > 0, 1 - tail, tail)
   tm <- torch::torch_where(big, torch::torch_ones_like(ts) * (0.5 * df)$sqrt(), ts)
-  f_mid <- 0.5 + 0.5 * tm$sign() * t_betainc(torch::torch_ones_like(df) * 0.5, df / 2, tm * tm / (df + tm * tm))
+  # t > 0: 1/2 + I / 2. t < 0: (1 - I) / 2 with 1 - I from t_betaincc(), not 1/2 - I / 2, which has no digits left
+  # once the probability is below 1e-16 (df = 1000, t = -30 gave 0 for 7.7e-142)
+  half <- torch::torch_ones_like(df) * 0.5
+  ym <- tm * tm / (df + tm * tm)
+  f_mid <- torch::torch_where(tm > 0, 0.5 + 0.5 * t_betainc(half, df / 2, ym), 0.5 * t_betaincc(half, df / 2, ym))
   f0 <- (torch::torch_lgamma((df + 1) / 2) - torch::torch_lgamma(df / 2) - 0.5 * (df * pi)$log())$exp()
   torch::torch_where(tiny, 0.5 + t * f0, torch::torch_where(big, f_big, f_mid))
 }
@@ -350,9 +378,24 @@ torch_internal_check <- function(test_inherit = TRUE) {
     isTRUE(msf_res$ok) &&
     (!isTRUE(test_inherit) || isTRUE(inherit_ok))
 
+  # one sentence for a caller that only wants to stop or to print: "" when nothing is missing
+  parts <- c(
+    if (length(missing_fns)) paste0("functions not found in torch: ", paste(missing_fns, collapse = ", ")),
+    if (!isTRUE(dist_res$ok)) paste0("torch's Distribution class differs (", paste(dist_res$missing, collapse = ", "), ")"),
+    if (!isTRUE(msf_res$ok)) paste0("torch's MixtureSameFamily class differs (", paste(msf_res$missing, collapse = ", "), ")"),
+    if (isTRUE(test_inherit) && !isTRUE(inherit_ok)) {
+      paste0("a subclass of torch's distributions could not be made or used",
+        if (!is.null(inherit_error)) paste0(" (", inherit_error, ")"))
+    })
+  torch_version <- as.character(utils::packageVersion("torch"))
+  msg <- if (overall_ok) "" else paste0("lumos: the installed torch (", torch_version, ") lacks parts of torch that lumos uses ",
+    "(tested with torch ", .torch_tested, "): ", paste(parts, collapse = "; "), ".")
+
   list(
     ok = overall_ok,
-    torch_version = as.character(utils::packageVersion("torch")),
+    message = msg,
+    torch_version = torch_version,
+    tested_with = .torch_tested,
     missing_fns = missing_fns,
     dist_ok = dist_res$ok,
     dist_missing = dist_res$missing,

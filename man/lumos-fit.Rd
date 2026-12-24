@@ -22,6 +22,7 @@
 \alias{summary.lumos_fit}
 \alias{coef.lumos_fit}
 \alias{vcov.lumos_fit}
+\alias{confint.lumos_fit}
 \alias{logLik.lumos_fit}
 \alias{nobs.lumos_fit}
 \alias{print.lumos_draws}
@@ -34,7 +35,8 @@ lumos_nodes(d, objective = c("mml", "laplace", "elbo", "iwae"), points = 9L, K =
   M = 1L, seed = 1L, per_unit = NULL, kind = c("rnorm", "halton"), scale = 1)
 
 lumos_um_engine(lj, data, d, nodes, par, psi = character(), chunk = 2000L, prior = NULL,
-  threads = 1L, rows = TRUE, embed = c("solved", "learned"), allow_unbounded = FALSE)
+  threads = 1L, rows = TRUE, embed = c("solved", "learned"), allow_unbounded = FALSE,
+  n_class = 1L)
 
 lumos_optimize(eng, par, ...)
 
@@ -47,7 +49,9 @@ lumos_setup(module, embedding = c("solved", "learned"),
   K = NULL, M = 1L, seed = 1L, psi = NULL, backend = c("auto", "r", "cpp"),
   nodes = c("auto", "grid", "halton"), k_tol = 0.05, k_max = 4096L,
   k_units = 4096L, refine = c("one_step", "none"), iwvi = list(),
-  hessian = c("auto", "fixed", "exact"), node_scale = 1.3)
+  hessian = c("auto", "fixed", "exact"), node_scale = 1.3, nz_pattern = NULL,
+  n_class = NULL, psi_method = c("laplace", "cvi"), cvi = list(),
+  chol_pattern = NULL)
 
 lumos_set_hparams(spec, ...)
 
@@ -66,7 +70,7 @@ lumos_report(fit, level = 0.95)
 
 lumos_weak(fit, k = 3L, top = 5L)
 
-lumos_profile(fit, par, index = 1L, grid = NULL, n_points = 7L, span = 2,
+lumos_profile(fit, par, index = 1L, grid = NULL, n_points = 7L, span = NULL,
   level = 0.95, natural = FALSE, maxit = 500L, threads = NULL)
 
 lumos_units(lj, par, data, d, nodes, chunk = 2000L)
@@ -85,11 +89,13 @@ lumos_callback_mode_check(spread = 2, mass = 1e-3, chunk = 1000L)
 
 \method{coef}{lumos_fit}(object, natural = TRUE, ...)
 
-\method{vcov}{lumos_fit}(object, ...)
+\method{vcov}{lumos_fit}(object, natural = FALSE, ...)
+
+\method{confint}{lumos_fit}(object, parm = NULL, level = 0.95, ...)
 
 \method{logLik}{lumos_fit}(object, ...)
 
-\method{nobs}{lumos_fit}(object, ...)
+\method{nobs}{lumos_fit}(object, type = c("auto", "units", "rows"), ...)
 
 \method{print}{lumos_draws}(x, digits = 3L, ...)
 
@@ -118,6 +124,11 @@ lumos_callback_mode_check(spread = 2, mass = 1e-3, chunk = 1000L)
 \item{iwvi}{Named list of IWVI hyperparameters (\code{batch}, \code{steps}, \code{lr}, \code{k_mle}).}
 \item{hessian}{Outer Hessian method: \code{"auto"} (default), \code{"fixed"}, or \code{"exact"}.}
 \item{node_scale}{Positive scalar scale for shifted-Halton normal nodes (default \code{1.3}).}
+\item{nz_pattern}{Sparsity pattern of the Hessian with respect to the shared latent vector \code{psi}: a list with 1-based index vectors \code{i} and \code{j} (and optionally \code{q}), as in \code{\link{lumos_unit_marginal_sparse_hess}}. \code{NULL} takes \code{psi_nz_pattern} of a functional model, or a dense Hessian.}
+\item{n_class}{Number of latent classes. For \code{lumos_setup()}: \code{NULL} takes \code{n_class} of a functional model, or 1. Above 1 with one function \code{lj}, that function is vectorized over the classes: it gets nodes with a class dimension and returns one value per unit, class and node.}
+\item{psi_method}{How the shared latent vector \code{psi} is integrated out: \code{"laplace"} (its mode and curvature) or \code{"cvi"} (a Gaussian fitted by conjugate-computation variational inference; see \code{\link{lumos_cvi}}).}
+\item{cvi}{Named list of settings for \code{psi_method = "cvi"}, such as \code{S} and \code{max_rounds}; the arguments of \code{\link{lumos_cvi}} give the names. Only what is given is stored, the rest takes the defaults at fitting time.}
+\item{chol_pattern}{For \code{psi_method = "cvi"}: the pattern of the Cholesky factor of the precision of \code{psi}, when it is already known. \code{NULL} takes \code{psi_chol_pattern} of a functional model, or works it out from \code{nz_pattern}.}
 \item{spec}{Model specification returned by \code{lumos_setup()}.}
 \item{chunk}{Maximum number of units per chunk.}
 \item{maxit}{Maximum optimizer iterations.}
@@ -135,7 +146,8 @@ lumos_callback_mode_check(spread = 2, mass = 1e-3, chunk = 1000L)
 \item{index}{Element index within \code{par} (default \code{1L}).}
 \item{grid}{Optional numeric vector of grid values.}
 \item{n_points}{Number of profile grid points when \code{grid} is \code{NULL}.}
-\item{span}{Half-width in unconstrained SEs when \code{grid} is \code{NULL}.}
+\item{span}{Half-width of the grid in unconstrained SEs when \code{grid} is \code{NULL}. The default (\code{NULL}) is 1.5 times the Wald half-width (about 2.94 SEs at \code{level = 0.95}), so that a profile wider than a quadratic still reaches the cutoff. A bound the grid does not reach is \code{NA}, and printing says so. The bounds are interpolated on the square root of the deviance, which is exact for a quadratic profile. \code{par} may be written \code{"b[2]"} in place of \code{par = "b", index = 2}.}
+\item{parm}{For \code{confint()}: names of the parameters to keep, a whole variable (\code{"b"}) or single elements (\code{"b[2]"}), or their positions. Default: all.}
 \item{sampler}{Outer MCMC sampler: \code{"chees_hmc"} (default; \code{\link{lumos_chees_hmc}()}) or \code{"mala"} (\code{\link{lumos_batched_mala}()}). \code{"ghmc"} and \code{"meads"} (lumos 0.7.1) were removed in 0.7.2.}
 \item{n_chains}{Number of parallel chains.}
 \item{n_warmup}{Number of warmup iterations.}
@@ -144,7 +156,7 @@ lumos_callback_mode_check(spread = 2, mass = 1e-3, chunk = 1000L)
 \item{target_accept}{Optional target acceptance rate.}
 \item{precond}{Optional preconditioning covariance matrix (defaults to \code{fit$vcov}).}
 \item{init_sd}{Initial whitened chain jitter SD around \code{fit$par}.}
-\item{natural}{Logical: also transform draws to natural parameter scale.}
+\item{natural}{Logical: also transform draws to natural parameter scale. For \code{vcov()}: \code{FALSE} (default) is the covariance on the unconstrained scale the fit works on; \code{TRUE} is the covariance of the outer parameters on the natural scale (delta method), with the names of \code{coef()}. \code{confint()} is always on the natural scale and equals the \code{lower} and \code{upper} columns of \code{summary()}.}
 \item{unit_draws}{Number of outer draws used for SIR unit resampling when \code{units = TRUE}.}
 \item{trace}{Logical: print sampler progress.}
 \item{level}{Confidence / credible interval level.}
@@ -169,6 +181,7 @@ It always warns when the information matrix is not positive definite, since the 
 \item{eng}{Engine from \code{lumos_um_engine()} or an R engine.}
 \item{lst, x, like}{\code{lumos_pack()} flattens the list of tensors \code{lst} to a numeric vector; \code{lumos_unpack()} puts the vector \code{x} back into the layout of \code{like}.}
 \item{object}{A \code{lumos_fit} or \code{lumos_draws} object.}
+\item{type}{For \code{nobs()}: \code{"units"} is the number of independent units (persons), \code{"rows"} the number of observed data rows. \code{"auto"} (default) takes the units when the model has latent variables at the unit level (integrated by quadrature or summed over classes) and the rows otherwise. \code{BIC()} and \code{logLik()} use the default, so the BIC of a latent variable model counts persons, as mirt and lavaan do.}
 \item{digits}{Digits to print.}
 \item{...}{Additional arguments (hyperparameters for \code{lumos_set_hparams()}, hooks for \code{lumos_callback()}, sampler arguments for \code{lumos_draws()}, optimizer arguments for \code{lumos_optimize()}).}
 }

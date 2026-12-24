@@ -2,6 +2,8 @@
 \alias{lumos-func}
 \alias{lumos_ad_available}
 \alias{lumos_torch_build}
+\alias{lumos_sitrep}
+\alias{print.lumos_sitrep}
 \alias{lumos_grad}
 \alias{lumos_grad_and_value}
 \alias{lumos_vjp}
@@ -19,6 +21,7 @@
 \usage{
 lumos_ad_available()
 lumos_torch_build()
+lumos_sitrep()
 lumos_grad(f, argnums = 1L, has_aux = FALSE)
 lumos_grad_and_value(f, argnums = 1L, has_aux = FALSE)
 lumos_vjp(f, ...)
@@ -63,6 +66,13 @@ returns \code{[N, d, d]} and \code{lumos_unit_jacobian()} \code{[N, m, d]}.
 \code{lumos_batched_grad()} is \code{autograd_grad(..., is_grads_batched = TRUE)}: one backward pass for
 all rows of \code{cotangents}, returning \code{c(B, input$shape)} (row \code{b} = the vector-Jacobian product
 with \code{cotangents[b, ]}; with \code{output} a gradient and one-hot rows, rows of the Hessian).
+
+\code{lumos_ad_available()} is \code{TRUE} when the C++ engine is loaded. \code{lumos_torch_build()} is the
+version of the libtorch the engine was built against (\code{""} when lumos was installed without the engine).
+\code{lumos_sitrep()} returns, and prints, a list of class \code{lumos_sitrep}: \code{lumos} (version),
+\code{engine} (loaded or not), \code{engine_built}, \code{reason} (why the engine is not loaded, \code{""} when it
+is), \code{built_with} and \code{installed} (the versions of the R package torch and of libtorch, at build time and
+now), \code{platform} and \code{torch_threads}.
 }
 \description{
 Composable function transforms in the style of PyTorch's \code{torch.func}: \code{vmap(grad(f))},
@@ -77,14 +87,39 @@ functorch keeps its level stack. Dimensions are 1-based as everywhere in R torch
 units are independent: all per-unit blocks in one batched pass; \code{vmap(hessian(f_i))} gives the
 same blocks from a per-unit function.
 }
-\section{Notes}{
-lumos is compiled against the libtorch of the installed R torch; \code{lumos_ad_available()}
-checks this, and lumos must be reinstalled from source (\code{install.packages("lumos", type = "source")})
-after torch is upgraded or when a binary built against another torch was installed. When no libtorch
-is found at install time (\code{torch::install_torch()} not run, or \code{LUMOS_NO_AD=1}), and on
-Windows for now, lumos installs without the transforms and \code{lumos_ad_available()} is \code{FALSE};
-the rest of lumos works as usual.
+\section{The C++ engine and the installed torch}{
+The transforms, \code{\link{lumos_tape}()}, the operators of \code{\link{t_betainc}()} and the fast path of
+\code{\link{lumos_fit}()} are one compiled library, the C++ engine. It is built when lumos is installed, against
+the libtorch and the lantern library of the R package torch that is installed then, and it uses parts of both that
+are not a public interface (the level stack of functorch, the forward-mode levels, the hooks that record operators,
+and two functions of lantern that convert tensor handles; \file{src/lumos_shim.h} is the one place that touches
+them). A library built for one version must not run against another, so lumos checks before it uses the engine:
+\enumerate{
+\item When lumos is installed, \file{configure} records the version of the R package torch and of its libtorch.
+\item When lumos is loaded, the two are compared with what is installed. The engine is a library of its own
+(\file{lumos_engine.so}) and is loaded only when both are the same. Nothing of it runs otherwise: not its code,
+and not the registration of its operators in libtorch.
+\item After loading, the engine checks itself against the running libtorch: that the objects it reads have the
+layout it was compiled for, that a tensor handle of lantern goes in and comes back, that a recorded operator shows
+its arguments and results, that a level of grad, of vmap and of forward mode can be entered and left. Then it
+registers its operators. A failure of either step turns the engine off.
+}
+When the engine is not loaded, \code{lumos_ad_available()} is \code{FALSE}, attaching lumos prints the reason once,
+\code{lumos_sitrep()} shows it, and every function that needs the engine stops with that reason. Fits still run:
+\code{\link{lumos_fit}()} uses its R engine, with one warning in the session when the engine was built but does not
+match the installed torch, and \code{backend = "cpp"} stops. Reinstalling lumos from source builds the engine for
+the torch that is installed.
 
+lumos is installed without the engine when no libtorch is found at install time (\code{torch::install_torch()} not
+run), on Windows, and when the environment variable \code{LUMOS_NO_AD} is \code{1} at install time. \code{LUMOS_NO_AD=1}
+in the environment of an R session keeps an engine that was built from being loaded in that session.
+
+What the checks cannot see: a libtorch that reports the same version but was compiled differently (another
+compiler, other options). The self check covers the layouts lumos reads, not every one. For this reason the
+engine also stays off with a torch newer than the newest one lumos was tested with; \code{LUMOS_UNTESTED_TORCH=1} in the
+environment turns it on anyway.
+}
+\section{Notes}{
 Inside a transform, tensors are wrapped and cannot be printed; print after the transform returns.
 
 Write the tensor first in arithmetic with R numbers (\code{w * 0.5}, not \code{0.5 * w}): with
@@ -92,6 +127,7 @@ the number first, R torch makes it a \code{[1]} float32 tensor, which changes th
 result to \code{[1]} and the type of a 0-dimensional double tensor to float32.
 }
 \examples{
+lumos_sitrep()
 if (torch::torch_is_installed() && lumos_ad_available()) {
   f <- function(x) (x^3)$sum()
   x <- torch::torch_tensor(c(1, 2, 3), dtype = torch::torch_float64())

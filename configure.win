@@ -1,5 +1,12 @@
 #!/bin/sh
-# Windows: the function transforms are not built yet (stub only).
-echo "lumos: building without the function transforms on Windows (lumos_ad_available() will be FALSE)"
-sed -e "s|@LUMOS_OBJECTS@|lumos_stub.o lumos_sobol.o|" -e "s|@LUMOS_CPPFLAGS@||" -e "s|@LUMOS_CXXFLAGS@||" -e "s|@LUMOS_LIBS@||" src/Makevars.in > src/Makevars.win
+# Windows: the C++ engine is not built yet; lumos.dll alone (see ./configure).
+echo "lumos: building without the C++ engine on Windows (lumos_ad_available() will be FALSE)"
+{
+  echo "// Written by ./configure.win; do not edit. What this build of lumos was made against."
+  echo "#define LUMOS_HAS_ENGINE 0"
+  echo "#define LUMOS_BUILD_LIBTORCH \"\""
+  echo "#define LUMOS_BUILD_TORCH_R \"\""
+  echo "#define LUMOS_BUILD_WHY \"the C++ engine is not built on Windows yet\""
+} > src/lumos_build.h
+sed -e "s|@LUMOS_ENGINE@||" -e "s|@LUMOS_CPPFLAGS@||" -e "s|@LUMOS_CXXFLAGS@||" -e "s|@LUMOS_LIBS@||" src/Makevars.in > src/Makevars.win
 exit 0

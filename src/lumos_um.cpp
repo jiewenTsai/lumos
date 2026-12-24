@@ -1,4 +1,3 @@
-#include <chrono>
 // Unit marginal (compiled against libtorch). The caller records, per chunk of units, the log joint density of each
 // unit at given latent values (lumos_tape). This file integrates the latent values out and differentiates the result:
 //
@@ -13,11 +12,13 @@
 // 2 for Hessians and for the derivative of a log determinant. Every derivative is libtorch autograd.
 // The sum over units is split into chunks, each chunk's graph is freed when its derivatives are done, and the chunks
 // run on several threads. Results are added in chunk order, so they do not depend on the number of threads.
-#ifndef NDEBUG
-#define NDEBUG
-#endif
+// lantern's raw pointers and the NDEBUG that the layout of libtorch's objects needs: lumos_shim.h, which comes first
+#include "lumos_shim.h"
+
 #include <ATen/Parallel.h>
-#include <torch/torch.h>
+#include <torch/csrc/autograd/autograd.h>
+
+#include <chrono>
 
 #include <unistd.h>
 
@@ -79,12 +80,6 @@ std::vector<std::string> core_um_take_msgs() {
 #include <thread>
 #include <vector>
 
-namespace from_raw {
-at::Tensor& Tensor(void* x);
-}
-namespace make_raw {
-void* Tensor(const at::Tensor& x);
-}
 std::vector<at::Tensor> tape_replay(void* h, const std::vector<at::Tensor>& inputs);
 std::vector<std::string> core_tape_frontier(void* h, int i_par, int i_lat);
 struct TapeCut {
@@ -125,6 +120,9 @@ struct Comp {
   Tensor p_at, psi_at;  // where u was solved
   // derivatives in psi row by row (rows_hess)
   int rows_state = 0;  // 0 not tried, 1 usable, -1 not usable
+  // the same question for the coloured sparse Hessian (um_eval_sparse_hess_cpr), which holds the nodes fixed
+  // without derive_rows: 0 not tried, 2 accurate, -1 not accurate
+  int cpr_rows_state = 0;
   std::string rows_why;
   std::string outer_why;
   std::shared_ptr<RowsPool> pool;  // shared by the chunks of a marginal made with the data as inputs, or null
@@ -194,7 +192,8 @@ Vec in3(const Comp& c, const Tensor& p, const Tensor& psi, const Tensor& u) {
   return v;
 }
 
-// Runs `work` on n threads (the calling thread is one of them) with libtorch intra-op threads set to 1 meanwhile.
+// Runs `work` on n threads (the calling thread is one of them) with libtorch intra-op threads set to 1 meanwhile,
+// where libtorch lets that be done (ThreadCountGuard below).
 //
 // The other n - 1 threads come from a pool that lives as long as the library and sleeps on a condition variable
 // between jobs. Making threads anew for every call cost about as much as the call itself when a sampler calls here
@@ -274,10 +273,48 @@ Pool* pool_get() {
   return g_pool;
 }
 
+// Can the number of libtorch intra-op threads be changed and changed back?
+// With the OpenMP backend (Linux, Windows) yes. With the native thread pool (the libtorch of R torch on macOS) the
+// number is fixed by the first at::set_num_threads() call or the first parallel operator, whichever comes first:
+// every later call with another number only prints "Cannot set number of intraop threads ..." to stderr (35 lines
+// for one fit with threads = 4), and a call that does come first cannot be undone, which would leave the whole
+// session on one thread. So with the native pool the number is never touched. The backend is read from
+// at::get_parallel_info(), which sets nothing. An unknown backend is tried once, and the answer is kept.
+int threads_settable() {
+  static std::atomic<int> state{-1};
+  int s = state.load(std::memory_order_acquire);
+  if (s >= 0) return s;
+  const std::string info = at::get_parallel_info();
+  if (info.find("ATen parallel backend: OpenMP") != std::string::npos) {
+    s = 1;
+  } else if (info.find("ATen parallel backend: native thread pool") != std::string::npos) {
+    s = 0;
+  } else {
+    const int prev = at::get_num_threads(), want = prev == 1 ? 2 : 1;
+    at::set_num_threads(want);
+    s = at::get_num_threads() == want ? 1 : 0;
+    if (s) at::set_num_threads(prev);
+  }
+  state.store(s, std::memory_order_release);
+  return s;
+}
+
+// libtorch intra-op threads set to 1 while lumos's own threads run, where that can be done (threads_settable()).
+// Where it cannot (macOS), the operators inside the workers may still use the intra-op pool; the results do not
+// depend on that, since they are added in chunk order.
 struct ThreadCountGuard {
-  int prev;
-  ThreadCountGuard() : prev(at::get_num_threads()) { at::set_num_threads(1); }
-  ~ThreadCountGuard() { at::set_num_threads(prev); }
+  int prev = 1;
+  bool active = false;
+  ThreadCountGuard() {
+    if (!threads_settable()) return;
+    prev = at::get_num_threads();
+    if (prev == 1) return;
+    at::set_num_threads(1);
+    active = true;
+  }
+  ~ThreadCountGuard() {
+    if (active) at::set_num_threads(prev);
+  }
 };
 
 // fresh threads per call (nested calls)
@@ -1302,8 +1339,8 @@ void* core_um_new(void* extra, const std::vector<std::vector<void*>>& one, const
   int64_t offset = 0;  // the units of the chunks follow one another (unit_post and unit_sir place results by start)
   for (size_t i = 0; i < one.size(); ++i) {
     Chunk c;
-    c.z = from_raw::Tensor(nodes[i]).contiguous();
-    c.logw = from_raw::Tensor(logw[i]);
+    c.z = lumos_shim::tensor(nodes[i]).contiguous();
+    c.logw = lumos_shim::tensor(logw[i]);
     c.start = offset;
     c.n = c.z.size(0);
     offset += c.n;
@@ -1332,7 +1369,7 @@ void* core_um_new_data(void* extra, const std::vector<void*>& tapes, const std::
   if (!(shift_scale > 0.0) || !std::isfinite(shift_scale)) throw std::runtime_error("unit marginal: shift_scale must be finite and positive");
   auto* m = new Marginal();
   m->extra = extra;
-  Tensor z = from_raw::Tensor(z_).detach(), logw = from_raw::Tensor(logw_).detach();
+  Tensor z = lumos_shim::tensor(z_).detach(), logw = lumos_shim::tensor(logw_).detach();
   auto pool = std::make_shared<RowsPool>();
   for (int64_t a = 0; a < n_unit; a += chunk) {
     int64_t n = std::min(chunk, n_unit - a);
@@ -1342,8 +1379,8 @@ void* core_um_new_data(void* extra, const std::vector<void*>& tapes, const std::
     c.logw = logw.size(0) == n_unit && n_unit > 1 ? logw.narrow(0, a, n) : logw;
     c.start = a;
     c.n = n;
-    if (wm_) c.wm = from_raw::Tensor(wm_).detach();
-    if (shift_) c.shift = from_raw::Tensor(shift_).detach().narrow(0, a, n);
+    if (wm_) c.wm = lumos_shim::tensor(wm_).detach();
+    if (shift_) c.shift = lumos_shim::tensor(shift_).detach().narrow(0, a, n);
     c.shift_scale = shift_scale;
     for (void* tape : tapes) {
       Comp q;
@@ -1351,7 +1388,7 @@ void* core_um_new_data(void* extra, const std::vector<void*>& tapes, const std::
       q.all = tape;
       q.n_class = n_class;
       q.pool = pool;
-      for (void* d : data) q.dat.push_back(from_raw::Tensor(d).detach().narrow(0, a, n));
+      for (void* d : data) q.dat.push_back(lumos_shim::tensor(d).detach().narrow(0, a, n));
       q.u = n_class == 1 ? at::zeros({n, z.size(1)}, z.options()) : at::zeros({n, n_class, z.size(1)}, z.options());
       c.comps.push_back(std::move(q));
     }
@@ -1453,10 +1490,13 @@ Vec um_learned(Marginal* mg, const Tensor& p_in, const Tensor& m_in, const Tenso
   return out;
 }
 
+// for lumos_func.cpp and the R side (lumos_local_threads())
+int core_threads_settable() { return threads_settable(); }
+
 std::vector<void*> core_um_learned(void* h, void* p_, void* m_, void* s_, int with_grad, int threads) {
-  Vec r = um_learned(static_cast<Marginal*>(h), from_raw::Tensor(p_), from_raw::Tensor(m_), from_raw::Tensor(s_), with_grad, threads);
+  Vec r = um_learned(static_cast<Marginal*>(h), lumos_shim::tensor(p_), lumos_shim::tensor(m_), lumos_shim::tensor(s_), with_grad, threads);
   std::vector<void*> out;
-  for (auto& t : r) out.push_back(make_raw::Tensor(t));
+  for (auto& t : r) out.push_back(lumos_shim::raw(t));
   return out;
 }
 
@@ -1780,8 +1820,8 @@ std::vector<void*> core_um_eval(void* h, int mode, void* p_, void* psi_, void* m
     }
   }
   auto* m = static_cast<Marginal*>(h);
-  Tensor p = from_raw::Tensor(p_).detach(), psi = from_raw::Tensor(psi_).detach(), M;
-  if (m_) M = from_raw::Tensor(m_).detach();
+  Tensor p = lumos_shim::tensor(p_).detach(), psi = lumos_shim::tensor(psi_).detach(), M;
+  if (m_) M = lumos_shim::tensor(m_).detach();
   int base_mode = mode & 15;
   Vec tot = base_mode == 11 ? um_unit_post(m, p, psi, M.defined() && M.numel() > 0 && M.item<double>() > 0, Tensor(), threads)
     : base_mode == 12 ? um_unit_post(m, p, psi, false, M, threads)
@@ -1789,7 +1829,7 @@ std::vector<void*> core_um_eval(void* h, int mode, void* p_, void* psi_, void* m
     ? um_solve_psi_laplace(m, mode & 48, p, psi, threads, base_mode == 9)
     : um_eval_vec(m, mode, p, psi, M, threads);
   std::vector<void*> out;
-  for (auto& t : tot) out.push_back(make_raw::Tensor(t.detach()));
+  for (auto& t : tot) out.push_back(lumos_shim::raw(t.detach()));
   return out;
 }
 
@@ -1889,6 +1929,288 @@ struct CviBatchOut {
   int n_ok = 0;
 };
 
+struct UmSparseHessOut {
+  double f = 0.0;
+  std::vector<double> g_psi;
+  std::vector<double> H_nz;
+  int n_colors = 0;
+  int verified = 0;
+  int used_cpr = 0;
+};
+
+// Distance-2 Curtis-Powell-Reid greedy column coloring on a symmetric sparsity graph (0-based sparse_i, sparse_j).
+// Two distinct vertices j and k cannot share a color if they are adjacent OR share a common neighbor (so direct
+// recovery H[i, j] = (H * V_c)[i] with c = color[j] has zero collision).
+static void cpr_color_graph(int q, const int* sparse_i, const int* sparse_j, int M_nz,
+                            std::vector<int>& color, int& n_colors) {
+  std::vector<std::vector<int>> adj(q);
+  for (int k = 0; k < M_nz; ++k) {
+    int a = sparse_i[k], b = sparse_j[k];
+    if (a < 0 || a >= q || b < 0 || b >= q || a == b) continue;
+    adj[a].push_back(b);
+    adj[b].push_back(a);
+  }
+  for (int i = 0; i < q; ++i) {
+    auto& nb = adj[i];
+    std::sort(nb.begin(), nb.end());
+    nb.erase(std::unique(nb.begin(), nb.end()), nb.end());
+  }
+  // Order vertices by descending degree (largest-first heuristic gives near-optimal coloring on rings/grids/stars)
+  std::vector<int> ord(q);
+  for (int i = 0; i < q; ++i) ord[i] = i;
+  std::stable_sort(ord.begin(), ord.end(), [&](int a, int b) { return adj[a].size() > adj[b].size(); });
+
+  color.assign(q, -1);
+  std::vector<int> mark(q + 1, -1);
+  n_colors = 0;
+  for (int idx = 0; idx < q; ++idx) {
+    int u = ord[idx];
+    for (int v : adj[u]) {
+      if (color[v] >= 0) mark[color[v]] = idx;
+      for (int w : adj[v]) {
+        if (w != u && color[w] >= 0) mark[color[w]] = idx;
+      }
+    }
+    int c = 0;
+    while (c < q && mark[c] == idx) ++c;
+    color[u] = c;
+    if (c + 1 > n_colors) n_colors = c + 1;
+  }
+}
+
+// Evaluate sparse psi Hessian of a d >= 1 Marginal handle using distance-2 CPR column-colored HVPs.
+// Supports both fixed-node Hessian (fixed = true, matching derive_rows/fixed_hess) and exact moving-node Hessian
+// (fixed = false, matching general(2)). When verify = true, checks 3 deterministic probe_vectors HVPs on the same
+// forward graph and returns false if any entry outside (sparse_i, sparse_j) is non-zero.
+// rows_mode says whether the nodes may be held fixed, with the meaning of the row flag of um_eval_vec:
+// 0 never (exact moving-node Hessian), 1 only where it is accurate (flag 16), 2 always (flag 48, the caller asked).
+// With 1, a chunk is checked the first time it is evaluated, as mode 2 does: the fixed-node and the exact
+// products with the colour seeds are compared (each of their entries is one entry of the Hessian), and the chunk
+// keeps the fixed nodes only if they agree to 1e-3 of the scale. Holding the nodes fixed drops the effect of the
+// mode on the Hessian, which is not small away from the mode (where CVI evaluates its draws).
+static bool um_eval_sparse_hess_cpr(Marginal* m, int rows_mode, const Tensor& p_in, const Tensor& psi_in,
+                                    const int* sparse_i, const int* sparse_j, int M_nz,
+                                    const std::vector<int>& color, int n_colors, bool verify, bool need_g, int threads,
+                                    double& f_out, std::vector<double>& g_out, std::vector<double>& H_nz_out) {
+  int64_t q = psi_in.size(0);
+  if (q <= 0 || M_nz <= 0 || n_colors <= 0) return false;
+  auto opts = psi_in.options();
+  // Build color seed matrix V [n_colors, q] on target device
+  std::vector<double> v_host((size_t)n_colors * q, 0.0);
+  for (int j = 0; j < (int)q; ++j) v_host[(size_t)color[j] * q + j] = 1.0;
+  Tensor V_mat = at::from_blob(v_host.data(), {n_colors, q}, at::kDouble).clone().to(opts.device());
+  Tensor P_probe;
+  int n_probe = verify ? 3 : 0;
+  if (verify) P_probe = probe_vectors(q, n_probe, opts);  // [q, 3]
+
+  int off = m->extra ? 1 : 0;
+  int n_parts = (int)m->chunks.size() + off;
+
+  // Hoist outer-invariant prefix ops for solve_mode() across chunks
+  void* shared_tape = nullptr;
+  if (um_hoist_on() && !m->chunks.empty() && m->chunks[0].comps.size() == 1) {
+    shared_tape = m->chunks[0].comps[0].one;
+    for (const Chunk& ch : m->chunks)
+      if (ch.comps.size() != 1 || ch.comps[0].one != shared_tape) { shared_tape = nullptr; break; }
+  }
+  TapeHoist shared_ng;
+  const TapeHoist* shared_ng_ptr = nullptr;
+  if (shared_tape) {
+    at::NoGradGuard ng;
+    shared_ng = tape_eval_pre(shared_tape, 3, {p_in.detach(), psi_in.detach()});
+    shared_ng_ptr = &shared_ng;
+  }
+
+  std::vector<double> f_part(n_parts, 0.0);
+  std::vector<Tensor> g_part(n_parts), hv_part(n_parts), pr_part(n_parts);
+  std::atomic<int> next{0};
+  std::string err;
+  std::mutex mu;
+
+  auto work = [&]() {
+    for (int i; (i = next++) < n_parts;) {
+      try {
+        at::AutoGradMode on(true);
+        Tensor p = p_in.detach().clone();
+        Tensor psi = psi_in.detach().clone().requires_grad_(true);
+        Tensor y_h, g_h, g_ex;
+        bool check_fixed = false;
+        if (i < off) {
+          y_h = tape_replay(m->extra, {p, psi})[0].sum();
+          f_part[i] = y_h.item<double>();
+          g_h = grad(y_h, {psi}, true, true)[0];
+          if (need_g) g_part[i] = g_h.detach();
+        } else {
+          Chunk& c = m->chunks[i - off];
+          ChunkNodes nodes_now(c);
+          for (Comp& cmp : c.comps) solve_mode(cmp, p, psi_in.detach(), 1e-6, shared_ng_ptr);
+          bool can_fixed = rows_mode != 0 && c.comps.size() == 1 && c.comps[0].n_class == 1 && c.z.size(2) > 0 && c.comps[0].all;
+          // rows_state: what mode 2 found for this chunk (-1 not usable, 2 checked and accurate)
+          bool use_fixed = can_fixed && (rows_mode == 2 || (c.comps[0].rows_state >= 0 && c.comps[0].cpr_rows_state >= 0));
+          check_fixed = use_fixed && rows_mode == 1 && c.comps[0].rows_state != 2 && c.comps[0].cpr_rows_state != 2;
+          if (use_fixed) {
+            Comp& cmp = c.comps[0];
+            // Exact scalar objective (including log|L|) and exact moving-node gradient when requested
+            Tensor y_val = marginal(c, p, psi, need_g ? 1 : 0);
+            f_part[i] = y_val.item<double>();
+            if (need_g) g_part[i] = grad(y_val, {psi}, false, false)[0].detach();
+            // Fixed-node Hessian graph (nodes x detached, matching derive_rows / fixed_hess)
+            Tensor x = fixed_nodes(cmp, c.z, p, psi_in.detach(), false);
+            Tensor S_lj = tape_replay(cmp.all, in3(cmp, p, psi, x))[0] + c.logw;
+            y_h = wm_objective(S_lj, c.wm);
+            g_h = grad(y_h, {psi}, true, true)[0];
+            // the exact graph to compare with, built while the nodes of this chunk are in place
+            if (check_fixed) g_ex = grad(marginal(c, p, psi, 2), {psi}, true, true)[0];
+          } else {
+            y_h = marginal(c, p, psi, 2);
+            f_part[i] = y_h.item<double>();
+            g_h = grad(y_h, {psi}, true, true)[0];
+            if (need_g) g_part[i] = g_h.detach();
+          }
+        }
+        auto seed_products = [&](const Tensor& g) {
+          Tensor out = at::zeros({n_colors, q}, opts);
+          if (!g.requires_grad()) return out;
+          for (int col = 0; col < n_colors; ++col) {
+            bool keep = (col + 1 < n_colors) || (n_probe > 0);
+            Tensor hv = grad((g * V_mat.select(0, col)).sum(), {psi}, false, keep)[0];
+            out.select(0, col).copy_(hv.detach());
+          }
+          return out;
+        };
+        Tensor HV = seed_products(g_h);
+        if (check_fixed) {
+          Chunk& c = m->chunks[i - off];
+          Tensor HV_ex = seed_products(g_ex);
+          double d = (HV - HV_ex).abs().max().item<double>(), sc = 1 + HV_ex.abs().max().item<double>();
+          bool ok = d <= 1e-3 * sc;
+          c.comps[0].cpr_rows_state = ok ? 2 : -1;
+          if (std::getenv("LUMOS_UM_ROWS_INFO")) {
+            char buf[256];
+            std::snprintf(buf, sizeof(buf), "unit marginal coloured Hessian: nodes held fixed %s (%.3g)\n",
+                          ok ? "accurate" : "not accurate, exact Hessian from here on", d / sc);
+            um_log(buf);
+          }
+          if (!ok) {
+            HV = HV_ex;
+            g_h = g_ex;  // the probes below must come from the graph that gave HV
+          }
+        }
+        hv_part[i] = HV;
+        if (n_probe > 0) {
+          Tensor PR = at::zeros({q, n_probe}, opts);
+          if (g_h.requires_grad()) {
+            for (int k = 0; k < n_probe; ++k) {
+              Tensor hv = grad((g_h * P_probe.select(1, k)).sum(), {psi}, false, k + 1 < n_probe)[0];
+              PR.select(1, k).copy_(hv.detach());
+            }
+          }
+          pr_part[i] = PR;
+        }
+      } catch (const std::exception& e) {
+        std::lock_guard<std::mutex> lk(mu);
+        if (err.empty()) err = e.what();
+        next = n_parts;
+      } catch (...) {
+        std::lock_guard<std::mutex> lk(mu);
+        if (err.empty()) err = "unit marginal sparse hess: unknown C++ exception";
+        next = n_parts;
+      }
+    }
+  };
+  int n_thr = std::min(std::max(threads, 1), std::max(n_parts, 1));
+  run_threads(n_thr, work);
+  if (!err.empty()) throw std::runtime_error(err);
+
+  at::NoGradGuard ng;
+  f_out = 0.0;
+  Tensor g_tot = need_g ? g_part[0] : Tensor();
+  Tensor hv_tot = hv_part[0];
+  Tensor pr_tot = n_probe > 0 ? pr_part[0] : Tensor();
+  for (int i = 0; i < n_parts; ++i) f_out += f_part[i];
+  for (int i = 1; i < n_parts; ++i) {
+    if (need_g) g_tot = g_tot + g_part[i];
+    hv_tot = hv_tot + hv_part[i];
+    if (n_probe > 0) pr_tot = pr_tot + pr_part[i];
+  }
+  if (need_g) {
+    Tensor g_cpu = g_tot.to(at::kCPU).contiguous();
+    g_out.assign(g_cpu.data_ptr<double>(), g_cpu.data_ptr<double>() + q);
+  }
+  Tensor hv_cpu = hv_tot.to(at::kCPU).contiguous();
+
+  const double* hvp = hv_cpu.data_ptr<double>();
+  H_nz_out.assign(M_nz, 0.0);
+  for (int k = 0; k < M_nz; ++k) {
+    int a = sparse_i[k], b = sparse_j[k];
+    double v_ab = hvp[(size_t)color[b] * q + a];
+    double v_ba = hvp[(size_t)color[a] * q + b];
+    H_nz_out[k] = 0.5 * (v_ab + v_ba);
+  }
+
+  if (verify) {
+    Tensor P_cpu = P_probe.to(at::kCPU).contiguous();
+    Tensor PR_cpu = pr_tot.to(at::kCPU).contiguous();
+    const double* pp = P_cpu.data_ptr<double>();
+    const double* prp = PR_cpu.data_ptr<double>();
+    std::vector<double> sp_prod((size_t)q * n_probe, 0.0);
+    for (int k = 0; k < M_nz; ++k) {
+      int a = sparse_i[k], b = sparse_j[k];
+      double val = H_nz_out[k];
+      for (int c = 0; c < n_probe; ++c) {
+        sp_prod[(size_t)a * n_probe + c] += val * pp[(size_t)b * n_probe + c];
+        if (a != b) sp_prod[(size_t)b * n_probe + c] += val * pp[(size_t)a * n_probe + c];
+      }
+    }
+    double max_diff = 0.0, max_ref = 0.0;
+    for (size_t idx = 0; idx < (size_t)q * n_probe; ++idx) {
+      max_diff = std::max(max_diff, std::abs(sp_prod[idx] - prp[idx]));
+      max_ref = std::max(max_ref, std::abs(prp[idx]));
+    }
+    if (!std::isfinite(max_diff) || max_diff > 1e-6 * (1.0 + max_ref)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+UmSparseHessOut core_um_sparse_hess(void* h, void* p_, void* psi_, const int* sparse_i, const int* sparse_j,
+                                    int M_nz, int fixed, int verify, int threads) {
+  auto* m = static_cast<Marginal*>(h);
+  Tensor p = lumos_shim::tensor(p_).detach();
+  Tensor psi = lumos_shim::tensor(psi_).detach();
+  int q = (int)psi.numel();
+  UmSparseHessOut out;
+  if (q <= 0 || M_nz <= 0) return out;
+  std::vector<int> color;
+  int n_colors = 0;
+  cpr_color_graph(q, sparse_i, sparse_j, M_nz, color, n_colors);
+  out.n_colors = n_colors;
+  bool ok = um_eval_sparse_hess_cpr(m, fixed != 0 ? 2 : 0, p, psi, sparse_i, sparse_j, M_nz, color, n_colors,
+                                    verify != 0, /*need_g=*/true, threads, out.f, out.g_psi, out.H_nz);
+  if (ok) {
+    out.verified = 1;
+    out.used_cpr = 1;
+    return out;
+  }
+  // Safe fallback to full dense Hessian when sparsity pattern missed an interaction
+  Tensor none;
+  Vec r = um_eval_vec(m, 2 | (fixed ? 16 : 0), p, psi, none, threads);
+  out.f = r[0].item<double>();
+  Tensor g_c = r[1].to(at::kCPU).contiguous();
+  Tensor H_c = r[2].to(at::kCPU).contiguous();
+  out.g_psi.assign(g_c.data_ptr<double>(), g_c.data_ptr<double>() + q);
+  out.H_nz.assign(M_nz, 0.0);
+  const double* hp = H_c.data_ptr<double>();
+  for (int k = 0; k < M_nz; ++k) {
+    int a = sparse_i[k], b = sparse_j[k];
+    out.H_nz[k] = 0.5 * (hp[(size_t)a * q + b] + hp[(size_t)b * q + a]);
+  }
+  out.verified = 0;
+  out.used_cpr = 0;
+  return out;
+}
+
 CviBatchOut core_cvi_batch(const std::vector<void*>& hs, const double* p_data, int P,
                            const double* mu_perm, const int* col_ptr, const int* row_idx, const double* L_val,
                            const int* perm, const int* inv_perm, const double* Z, int q, int S,
@@ -1923,8 +2245,38 @@ CviBatchOut core_cvi_batch(const std::vector<void*>& hs, const double* p_data, i
     H_slot.assign(S, std::vector<double>(hlen, 0.0));
   }
 
-  int n_thr = std::min(std::max(threads, 1), S);
-  std::atomic<int> next{0};
+  // Decide whether distance-2 CPR column-colored sparse HVP should be used for want_H != 0.
+  // Verify on s = 0 with 3 deterministic probe vectors before fanning out across S workers.
+  std::vector<int> cpr_color;
+  int cpr_n_colors = 0;
+  bool use_cpr = false;
+  // the row flag of the engine: 48 hold the nodes fixed, 16 only where that is accurate, 0 never
+  int cpr_rows = (rflag & 32) != 0 ? 2 : (rflag & 16) != 0 ? 1 : 0;
+  int s_start = 0;
+  // LUMOS_CVI_NO_CPR (measurement only): force the dense Hessian path, to time the two against each other.
+  if (want_H != 0 && M_nz > 0 && q >= 8 && std::getenv("LUMOS_CVI_NO_CPR") == nullptr) {
+    cpr_color_graph(q, sparse_i, sparse_j, M_nz, cpr_color, cpr_n_colors);
+    if (cpr_n_colors > 0 && cpr_n_colors <= std::min(q / 2, 24)) {
+      try {
+        auto* m_first = static_cast<Marginal*>(hs[0]);
+        Tensor psi0 = at::from_blob(psi_draws[0].data(), {q}, at::kDouble).clone().to(dev);
+        std::vector<double> g_tmp;
+        bool ok0 = um_eval_sparse_hess_cpr(m_first, cpr_rows, p_base, psi0,
+                                           sparse_i, sparse_j, M_nz, cpr_color, cpr_n_colors,
+                                           /*verify=*/true, /*need_g=*/false, 1, f_slot[0], g_tmp, H_slot[0]);
+        if (ok0) {
+          ok_slot[0] = 1;
+          use_cpr = true;
+          s_start = 1;
+        }
+      } catch (...) {
+        use_cpr = false;
+      }
+    }
+  }
+
+  int n_thr = std::min(std::max(threads, 1), std::max(S - s_start, 1));
+  std::atomic<int> next{s_start};
   Tensor M_empty;
   auto work = [&]() {
     for (int s; (s = next++) < S;) {
@@ -1938,6 +2290,12 @@ CviBatchOut core_cvi_batch(const std::vector<void*>& hs, const double* p_data, i
           Tensor gu_c = r[2].to(at::kCPU).contiguous();
           if (P > 0) std::copy_n(gp_c.data_ptr<double>(), P, gp_slot[s].data());
           std::copy_n(gu_c.data_ptr<double>(), q, gpsi_slot[s].data());
+        } else if (use_cpr) {
+          std::vector<double> g_tmp;
+          bool ok = um_eval_sparse_hess_cpr(m, cpr_rows, p_base, psi_t,
+                                            sparse_i, sparse_j, M_nz, cpr_color, cpr_n_colors,
+                                            /*verify=*/false, /*need_g=*/false, 1, f_slot[s], g_tmp, H_slot[s]);
+          if (!ok) { ok_slot[s] = 0; continue; }
         } else {
           Vec r = um_eval_vec(m, 2 | rflag, p_base, psi_t, M_empty, 1);
           f_slot[s] = r[0].item<double>();
@@ -1960,7 +2318,7 @@ CviBatchOut core_cvi_batch(const std::vector<void*>& hs, const double* p_data, i
       }
     }
   };
-  run_threads(n_thr, work);
+  if (s_start < S) run_threads(n_thr, work);
 
   // Deterministic index-order reduction across S draws
   int n_ok = 0;
