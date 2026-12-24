@@ -749,38 +749,81 @@ bool rows_setup(Comp& c, const Tensor& x, const Tensor& logw, const Tensor& p0, 
   c.rows_red = false;
   c.rows_nonlin = false;
   c.rows_nonlin_b.assign(cut.wide.size(), 0);
-  for (size_t b = 0; b < cut.wide.size(); ++b) {
-    Tensor a0 = g0[b].flatten(), ok = a0.ne(0), den = at::where(ok, a0, at::ones_like(a0));
-    Tensor un = g1[b].flatten() / den, nd = g2[b].flatten() / den;
-    Tensor off = at::where(ok, (un - un.round()).abs() + (nd - nd.round()).abs(), at::zeros_like(a0));
-    // A derivative that is tiny beside the others is what is left of a cancellation (y - sigmoid(eta) far in a tail), so
-    // its two ratios carry no digits. Such an element is weak: it does not fail the test, and it is placed by its position below.
-    Tensor bad = off.gt(1e-6), weak = at::logical_and(ok, a0.abs().le(1e-4 * a0.abs().max()));
-    if (at::logical_and(bad, weak.logical_not()).any().item<bool>()) {
-      c.rows_why = "an element of a tensor that carries psi enters more than one unit or node";
-      return false;
+  // The same three derivatives at a moved point, for elements whose derivative is zero or rounding error at the start
+  // (y - m * sigmoid(0) with y = m / 2 at an all-zero start). A ratio of two rounding errors can be a whole number, which
+  // is no unit or node at all. The cells do not depend on p or psi, so any point serves. Taken only when it is needed.
+  auto blank_of = [](const Tensor& a) { return a.numel() == 0 ? a.ne(a) : a.abs().le(1e-10 * a.abs().max()); };
+  Vec m0, m1, m2;
+  bool moved_tried = false;
+  auto take_moved = [&]() {
+    if (moved_tried) return;
+    moved_tried = true;
+    auto move = [](const Tensor& t) {
+      return (t.detach() + 0.1 * at::sin(at::arange(1, t.size(0) + 1, t.options()) * 1.7 + 0.5)).requires_grad_(true);
+    };
+    try {
+      TapeCut cut_m;
+      cut_m.i_par = ip;
+      Tensor lm = tape_replay_cut(c.all, in3(c, move(p), move(psi), x), &cut_m)[0];
+      bool same = lm.sizes() == lj.sizes() && cut_m.wide.size() == cut.wide.size() && at::isfinite(lm).all().item<bool>();
+      for (size_t b = 0; same && b < cut.wide.size(); ++b) same = cut_m.wide[b].sizes() == cut.wide[b].sizes();
+      if (!same) return;
+      m0 = grad(lm.sum(), cut_m.wide, false, true);
+      m1 = grad((lm * wn).sum(), cut_m.wide, false, true);
+      m2 = grad((lm * wq).sum(), cut_m.wide, false, true);
+    } catch (const std::exception&) {
+      m0.clear();  // the moved point lies outside the model: go on with what the start gives
     }
-    Tensor known = at::logical_and(ok, bad.logical_not());
-    int64_t n_ok = ok.sum().item<int64_t>(), n_known = known.sum().item<int64_t>();
-    bool ok_weak = n_ok == 0 || n_known * 2 >= n_ok;
-    Tensor cell = at::where(known, (un.round() - 1) * Q + (nd.round() - 1), at::zeros_like(a0)).to(at::kLong);
-    bool placed = false;
-    // An element with a zero derivative (a masked row) has no cell of its own, so the cells followed the data and no two chunks
-    // could share them. When the tensor is laid out [unit, node, ...] and every other element sits in the cell of its place, take
-    // the cell of the place for all elements: equal chunks then keep one copy (review M2).
-    if (ok_weak) {
-      const auto S = cut.wide[b].sizes();
-      if (S.size() >= 2 && S[0] == n && S[1] == Q) {
-        Tensor pos = at::arange(a0.numel(), cell.options()).div(a0.numel() / (n * Q), "floor");
-        if (!at::logical_and(known, cell.ne(pos)).any().item<bool>()) {
-          cell = pos;
-          placed = true;
+  };
+  for (size_t b = 0; b < cut.wide.size(); ++b) {
+    Tensor cell;
+    for (int pt = 0; pt < 2; ++pt) {
+      Tensor a0 = g0[b].flatten(), a1 = g1[b].flatten(), a2 = g2[b].flatten();
+      if (pt == 1) {
+        Tensor q0 = m0[b].flatten();
+        Tensor use = at::logical_and(blank_of(a0), blank_of(q0).logical_not());
+        a0 = at::where(use, q0, a0);
+        a1 = at::where(use, m1[b].flatten(), a1);
+        a2 = at::where(use, m2[b].flatten(), a2);
+      }
+      Tensor blank = blank_of(a0), ok = blank.logical_not(), den = at::where(ok, a0, at::ones_like(a0));
+      Tensor un = a1 / den, nd = a2 / den;
+      Tensor off = at::where(ok, (un - un.round()).abs() + (nd - nd.round()).abs(), at::zeros_like(a0));
+      // A derivative that is tiny beside the others is what is left of a cancellation (y - sigmoid(eta) far in a tail), so
+      // its two ratios carry no digits. Such an element is weak: it does not fail the test, and it is placed by its position below.
+      Tensor bad = off.gt(1e-6), weak = at::logical_and(ok, a0.abs().le(1e-4 * a0.abs().max()));
+      if (at::logical_and(bad, weak.logical_not()).any().item<bool>()) {
+        c.rows_why = "an element of a tensor that carries psi enters more than one unit or node";
+        return false;
+      }
+      Tensor known = at::logical_and(ok, bad.logical_not());
+      int64_t n_ok = ok.sum().item<int64_t>(), n_known = known.sum().item<int64_t>();
+      bool ok_weak = n_ok == 0 || n_known * 2 >= n_ok;
+      cell = at::where(known, (un.round() - 1) * Q + (nd.round() - 1), at::zeros_like(a0)).to(at::kLong);
+      bool placed = false;
+      // An element with a zero derivative (a masked row) has no cell of its own, so the cells followed the data and no two chunks
+      // could share them. When the tensor is laid out [unit, node, ...] and every other element sits in the cell of its place, take
+      // the cell of the place for all elements: equal chunks then keep one copy (review M2).
+      if (ok_weak) {
+        const auto S = cut.wide[b].sizes();
+        if (S.size() >= 2 && S[0] == n && S[1] == Q) {
+          Tensor pos = at::arange(a0.numel(), cell.options()).div(a0.numel() / (n * Q), "floor");
+          if (!at::logical_and(known, cell.ne(pos)).any().item<bool>()) {
+            cell = pos;
+            placed = true;
+          }
         }
       }
-    }
-    if (!placed && bad.any().item<bool>()) {
-      c.rows_why = "an element with a very small derivative could not be placed in a unit and node";
-      return false;
+      if (!placed && pt == 0 && blank.any().item<bool>()) {
+        take_moved();
+        if (!m0.empty()) continue;
+      }
+      // an exact zero at both points is a masked row; rounding error that has no place is not
+      if (!placed && at::logical_or(bad, at::logical_and(blank, a0.ne(0))).any().item<bool>()) {
+        c.rows_why = "an element with a very small derivative could not be placed in a unit and node";
+        return false;
+      }
+      break;
     }
     // d(pre)/d(psi): must not depend on p or psi
     const Tensor& pre = cut.pre[b];

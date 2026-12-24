@@ -1,5 +1,9 @@
 # lumos 0.9.0 (development)
 
+- The row-by-row Hessian no longer stops with "index out of range in self" when derivatives vanish at the starting
+  values, as with binomial data of an even number of trials and all starting values at 0. The unit and node of an element
+  came from ratios of derivatives that were only rounding error. Such elements are now placed at a moved point. In other
+  cases the same fault was caught by the built-in check and the fit went on with the slower general Hessian.
 - `t_betainc()`, `t_gammainc()`, `t_gammaincc()` and `t_stdtr()` now work inside the function transforms of lumos.
   `lumos_grad()`, `lumos_jvp()`, `lumos_hessian()`, `lumos_jacfwd()` and `lumos_vmap(lumos_grad(f))` through any of
   them used to stop with "cannot use C++ torch::autograd::Function with functorch transforms", and `lumos_vmap()`
