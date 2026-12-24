@@ -63,8 +63,6 @@ std::vector<std::string> core_um_rows_why(void* h, int ip);
 std::vector<std::string> core_um_take_msgs();
 void core_cvi_tri_fwd(const int* col_ptr, const int* row_idx, const double* L_val,
                       const double* Z, double* delta, int q, int S);
-void core_cvi_tri_bwd(const int* col_ptr, const int* row_idx, const double* L_val,
-                      const double* delta, const double* G_psi, double* gL, int q, int S, int nnz);
 struct CviBatchOut {
   double f_mean = 0.0;
   std::vector<double> gp_mean;
@@ -563,17 +561,6 @@ SEXP lumos_cvi_tri_fwd(SEXP col_ptr, SEXP row_idx, SEXP L_val, SEXP Z) {
   return out;
 }
 
-SEXP lumos_cvi_tri_bwd(SEXP col_ptr, SEXP row_idx, SEXP L_val, SEXP delta, SEXP G_psi) {
-  SEXP dim = Rf_getAttrib(delta, R_DimSymbol);
-  if (Rf_length(dim) != 2) Rf_error("lumos: delta must be a q x S matrix");
-  int q = INTEGER(dim)[0], S = INTEGER(dim)[1];
-  int nnz = Rf_length(L_val);
-  SEXP out = PROTECT(Rf_allocVector(REALSXP, nnz));
-  core_cvi_tri_bwd(INTEGER(col_ptr), INTEGER(row_idx), REAL(L_val), REAL(delta), REAL(G_psi), REAL(out), q, S, nnz);
-  UNPROTECT(1);
-  return out;
-}
-
 SEXP lumos_cvi_batch(SEXP handles, SEXP p_sexp, SEXP mu_perm_sexp, SEXP col_ptr, SEXP row_idx, SEXP L_val,
                      SEXP perm_sexp, SEXP inv_perm_sexp, SEXP Z_sexp, SEXP want_H_sexp, SEXP rflag_sexp,
                      SEXP sparse_i_sexp, SEXP sparse_j_sexp, SEXP threads_sexp) {
@@ -677,7 +664,6 @@ static const R_CallMethodDef call_methods[] = {
     {"lumos_um_rows_why", (DL_FUNC)&lumos_um_rows_why, 2},
     {"lumos_um_sparse_hess", (DL_FUNC)&lumos_um_sparse_hess, 8},
     {"lumos_cvi_tri_fwd", (DL_FUNC)&lumos_cvi_tri_fwd, 4},
-    {"lumos_cvi_tri_bwd", (DL_FUNC)&lumos_cvi_tri_bwd, 5},
     {"lumos_cvi_batch", (DL_FUNC)&lumos_cvi_batch, 14},
     {"lumos_fwad_enter", (DL_FUNC)&lumos_fwad_enter, 0},
     {"lumos_fwad_exit", (DL_FUNC)&lumos_fwad_exit, 1},

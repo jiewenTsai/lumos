@@ -1895,32 +1895,6 @@ void core_cvi_tri_fwd(const int* col_ptr, const int* row_idx, const double* L_va
   }
 }
 
-// Sparse lower-triangular CSC VJP backward: solve L u = G_psi (q x S), accumulate g_L[p] = -sum_s delta(i,s) * u(j,s).
-void core_cvi_tri_bwd(const int* col_ptr, const int* row_idx, const double* L_val,
-                      const double* delta, const double* G_psi, double* gL, int q, int S, int nnz) {
-  std::vector<double> u(G_psi, G_psi + (size_t)q * S);
-  for (int j = 0; j < q; ++j) {
-    int p0 = col_ptr[j], p1 = col_ptr[j + 1];
-    double inv_d = 1.0 / L_val[p0];
-    for (int s = 0; s < S; ++s) {
-      double* ucol = u.data() + (size_t)s * q;
-      double uj = ucol[j] * inv_d;
-      ucol[j] = uj;
-      for (int p = p0 + 1; p < p1; ++p) ucol[row_idx[p]] -= L_val[p] * uj;
-    }
-  }
-  for (int p = 0; p < nnz; ++p) gL[p] = 0.0;
-  for (int j = 0; j < q; ++j) {
-    int p0 = col_ptr[j], p1 = col_ptr[j + 1];
-    for (int p = p0; p < p1; ++p) {
-      int i = row_idx[p];
-      double acc = 0.0;
-      for (int s = 0; s < S; ++s) acc -= delta[i + (size_t)s * q] * u[j + (size_t)s * q];
-      gL[p] = acc;
-    }
-  }
-}
-
 struct CviBatchOut {
   double f_mean = 0.0;
   std::vector<double> gp_mean;
