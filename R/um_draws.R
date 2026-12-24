@@ -5,8 +5,106 @@
 #   2. 每條鏈各自維護獨立的眾數快取（避免多條鏈互相覆蓋 Comp::u 與 ψ 層暖啟動起點）。C++ 引擎只錄一次帶：
 #      第 1 條鏈建引擎，其餘用 lumos_unit_marginal_clone() 複製（共用步驟與資料，各自一份快取）。
 #   3. 引擎最小化負對數目標 f，傳給 MALA 時取反為對數後驗 lp = -f、梯度 grad = -g；跨出 lower/upper 邊界時回傳 -Inf 拒絕。
-#   4. 單位層若需抽樣（units = TRUE），在抽出的外層參數上以現成節點權重做一次重要性重抽樣（SIR），不對每個單位跑 MCMC。
-#      有 ψ 層時先從條件後驗 ψ | φ ~ N(ψ̂(φ), H_ψ(φ)^{-1}) 抽 ψ（Cholesky），再在抽出的 ψ 上做 SIR。
+#   4. 單位層若需抽樣（units = TRUE），在抽出的外層參數上從每個單位的連續後驗抽一個值（um_draw_units()），不是抽求積節點。
+#      有 ψ 層時先從條件後驗 ψ | φ ~ N(ψ̂(φ), H_ψ(φ)^{-1}) 抽 ψ（Cholesky），再在抽出的 ψ 上抽單位。
+
+# 單位的抽樣。一維：眾數附近 25 點 z = sinh(-3.84, ..., 3.84) 上的對數密度，點間用受限的三次式內插，反 CDF（um_draw_grid()，
+# C++ 的 draw_grid_inverse() 是同一套步驟）。二維以上：以眾數為中心、Laplace 尺度的 t（自由度 4）提議 K 個候選，
+# 獨立 Metropolis 鏈走完 K 個，最後的狀態就是抽到的值。t 的尾比常態先驗厚，權重有上界，誤差隨 K 幾何下降
+um_draw_z <- function() sinh(0.32 * (-12:12))
+um_draw_k <- function(d) if (d <= 3L) 20L else 40L
+# 亂數：一維 [n]（均勻），二維以上 [n, K, d + 1]（t 的候選與接受用的 log 均勻）
+um_draw_random <- function(n, d) {
+  if (d == 1L) return(torch_rand(n, dtype = dt64()))
+  k <- um_draw_k(d)
+  # 自由度 4 的卡方是 -2 log(u1 u2)
+  chi <- torch_rand(c(n, k, 2L), dtype = dt64())$log()$sum(dim = 3L, keepdim = TRUE) * (-2)
+  torch_cat(list(torch_randn(c(n, k, d), dtype = dt64()) * (4 / chi)$sqrt(), torch_rand(c(n, k, 1L), dtype = dt64())$log()), dim = 3L)
+}
+# lf [n, 25] 的對數密度與 n 個均勻數 -> z
+um_draw_grid <- function(lf, u) {
+  z <- um_draw_z()
+  g <- length(z)
+  n <- nrow(lf)
+  parts <- 3L
+  lf[!is.finite(lf)] <- -Inf
+  v <- lf - apply(lf, 1L, max)
+  j <- seq_len(g - 1L)
+  s1 <- (v[, j + 1L, drop = FALSE] - v[, j, drop = FALSE]) / rep(diff(z), each = n)
+  i <- 2:(g - 1L)
+  D <- (s1[, i, drop = FALSE] - s1[, i - 1L, drop = FALSE]) / rep(z[i + 1L] - z[i - 1L], each = n)
+  a <- D[, c(1L, 1:(g - 2L)), drop = FALSE]
+  b <- D[, c(1:(g - 2L), g - 2L), drop = FALSE]
+  off <- !is.finite(a) | !is.finite(b) | a * b <= 0
+  a[off] <- 0
+  b[off] <- 0
+  cap <- 3 * pmin(abs(a), abs(b))
+  za <- z[pmax(j - 1L, 1L)]
+  zb <- z[pmin(j + 2L, g)]
+  dead <- !is.finite(v[, j, drop = FALSE]) | !is.finite(v[, j + 1L, drop = FALSE]) | pmax(v[, j, drop = FALSE], v[, j + 1L, drop = FALSE]) < -40
+  h <- diff(z) / parts
+  at_s <- function(s) {
+    if (s == parts) return(v[, j + 1L, drop = FALSE])
+    x <- z[j] + h * s
+    cc <- (a * rep(zb - x, each = n) + b * rep(x - za, each = n)) / rep(zb - za, each = n)
+    cc <- pmin(pmax(cc, -cap), cap)
+    v[, j, drop = FALSE] + (v[, j + 1L, drop = FALSE] - v[, j, drop = FALSE]) * s / parts + rep((x - z[j]) * (x - z[j + 1L]), each = n) * cc
+  }
+  M <- E <- array(0, c(n, g - 1L, parts))
+  l0 <- v[, j, drop = FALSE]
+  for (s in seq_len(parts)) {
+    l1 <- at_s(s)
+    e <- l1 - l0
+    m <- rep(h, each = n) * exp(l0) * ifelse(abs(e) < 1e-8, 1 + 0.5 * e, expm1(e) / e)
+    m[dead] <- 0
+    e[dead] <- 0
+    M[, , s] <- m
+    E[, , s] <- e
+    l0 <- l1
+  }
+  vapply(seq_len(n), function(r) {
+    m <- as.numeric(t(M[r, , ]))
+    if (!all(is.finite(m)) || sum(m) <= 0) return(NA_real_)
+    cs <- cumsum(m)
+    want <- u[r] * cs[length(cs)]
+    k <- which(cs >= want & m > 0)[1L]
+    if (is.na(k)) k <- max(which(m > 0))
+    f <- min(max((want - (cs[k] - m[k])) / m[k], 0), 1)
+    cell <- (k - 1L) %/% parts + 1L
+    s <- (k - 1L) %% parts
+    e <- E[r, cell, s + 1L]
+    z[cell] + h[cell] * (s + if (abs(e) < 1e-8) f else log1p(f * expm1(e)) / e)
+  }, numeric(1))
+}
+# R 引擎的一批單位：e 是 um_solve() 的結果（c 眾數、A 尺度），M 是 um_draw_random() 的那一批
+um_draw_units <- function(lj, par, e, dat, M) with_no_grad({
+  cc <- e$c$detach()
+  A <- e$A$detach()
+  n <- cc$shape[1L]
+  d <- cc$shape[2L]
+  if (d == 1L) {
+    z <- um_t(um_draw_z())
+    x <- cc$unsqueeze(2L) + z$reshape(c(1L, -1L, 1L)) * A$reshape(c(n, 1L, 1L))
+    lf <- as.matrix(lj(par, x, dat)$cpu())
+    step <- um_draw_grid(matrix(lf, n), as.numeric(M))
+    return(list(draw = matrix(as.numeric(cc) + step * as.numeric(A), n), accept = rep(1, n)))
+  }
+  k <- M$shape[2L]
+  z <- M$narrow(3L, 1L, d)
+  x <- cc$unsqueeze(2L) + torch_einsum("nsj,nkj->nsk", list(z, A))
+  lw <- as.matrix((lj(par, x, dat) + (z$pow(2)$sum(dim = 3L) / 4)$log1p() * (0.5 * (4 + d)))$cpu())
+  lu <- matrix(as.numeric(M$narrow(3L, d + 1L, 1L)$reshape(c(n, k))$cpu()), n)
+  xs <- as.array(x$cpu())
+  cur <- rep(1L, n)
+  acc <- numeric(n)
+  for (s in seq_len(k)[-1L]) {
+    now <- lw[cbind(seq_len(n), cur)]
+    ok <- is.finite(lw[, s]) & (!is.finite(now) | lu[, s] < lw[, s] - now)
+    cur[ok] <- s
+    acc <- acc + ok
+  }
+  list(draw = matrix(xs[cbind(rep(seq_len(n), d), rep(cur, d), rep(seq_len(d), each = n))], n), accept = acc / (k - 1L))
+})
 
 lumos_draws <- function(fit, sampler = c("chees_hmc", "mala"), n_chains = 16L, n_warmup = 100L, n_samples = 100L,
                       step_size = 0.25, target_accept = NULL, precond = NULL, init_sd = 0.2,
@@ -289,7 +387,7 @@ lumos_draws <- function(fit, sampler = c("chees_hmc", "mala"), n_chains = 16L, n
     )
   }
 
-  # 單位層後驗抽樣（SIR：在抽出的外層參數上依節點權重做一次重抽樣；有 ψ 層時先解條件眾數 ψ̂(φ)）
+  # 單位層後驗抽樣：在抽出的外層參數上從每個單位的連續後驗抽一個值；有 ψ 層時先解條件眾數 ψ̂(φ)
   unit_out <- NULL
   if (isTRUE(units)) {
     if (spec$d == 0L) stop("lumos_draws: units = TRUE requires unit-level latent variables (d >= 1)", call. = FALSE)
@@ -305,19 +403,14 @@ lumos_draws <- function(fit, sampler = c("chees_hmc", "mala"), n_chains = 16L, n
     has_psi <- length(psi) > 0L
     q_psi_u <- if (has_psi) length(lumos_pack(fit$par[psi])) else 0L
     psi_draws <- if (has_psi) matrix(NA_real_, nrow = M_u, ncol = q_psi_u) else NULL
-    pu <- isTRUE(nd$per_unit)
+    accept <- numeric(n)
+    n_ok <- 0L
     e1 <- chain_eng[[1L]]
     # the chains ran one thread each (cross-chain batch); the unit loop is one engine at a time, so it gets the threads
     if (use_batch && identical(e1$backend, "lumos_cpp")) e1 <- make_one(batch = FALSE)
-    # Laplace (one node at the mode): resampling one node would give the mode itself. Draw from the Gaussian
-    # approximation instead, u = mode + A eps (the R path below)
-    lap_draw <- !pu && nd$K == 1L && spec$d > 0L
-    sir_cpp <- if (!lap_draw && identical(e1$backend, "lumos_cpp") && is.function(e1$um_fn) && is.function(e1$vec) && "unit_sir" %in% names(um_modes) &&
-      isTRUE(getOption("lumos.unit_cpp", TRUE))) {
-      function(cur, U) e1$um_fn("unit_sir", e1$vec(cur[e1$th]), if (length(e1$psi)) e1$vec(cur[e1$psi]), U)[[1L]]
+    draw_cpp <- if (identical(e1$backend, "lumos_cpp") && is.function(e1$um_fn) && is.function(e1$vec) && isTRUE(getOption("lumos.unit_cpp", TRUE))) {
+      function(cur, U) e1$um_fn("unit_draw", e1$vec(cur[e1$th]), if (length(e1$psi)) e1$vec(cur[e1$psi]), U)
     }
-    z_g <- if (!pu) nd$z$reshape(c(nd$K, spec$d))
-    lw_g <- if (!pu) nd$logw$reshape(-1L)
     um_with_seed(as.integer(seed) + 777L, {
       torch::torch_manual_seed(as.integer(seed) + 777L)
       psi_cur <- if (has_psi) lapply(fit$par[psi], \(t) t$detach()$clone()) else NULL
@@ -352,48 +445,38 @@ lumos_draws <- function(fit, sampler = c("chees_hmc", "mala"), n_chains = 16L, n
           cur[psi] <- lumos_unpack(psi_vec, fit$par[psi])
           psi_draws[idx_m, ] <- psi_vec
         }
-        # C++ 引擎（節點就是 nd）："unit_sir" 在 C++ 多執行緒裡解每個單位的眾數、放節點、依權重抽一個。
-        # 均勻亂數照 R 路徑的順序（每塊一次 torch_rand(c(len, 1))）先抽好，抽到的節點和 R 路徑相同；出錯時退回 R
-        U <- NULL
-        if (!is.null(sir_cpp)) {
-          U <- torch_cat(lapply(seq(1L, n, by = chunk), \(a) torch_rand(c(min(chunk, n - a + 1L), 1L), dtype = dt64())), dim = 1L)$reshape(-1L)
-          r_sir <- tryCatch(sir_cpp(cur, U), error = \(e) NULL)
-          if (!is.null(r_sir)) {
-            u_draws[idx_m, , ] <- as.matrix(r_sir$cpu())
+        # C++ 引擎在多執行緒裡解每個單位的眾數並抽樣（"unit_draw"）。亂數先抽好，R 路徑用同一批，所以兩邊抽到的值相同；
+        # 出錯時退回 R
+        U <- um_draw_random(n, spec$d)
+        if (!is.null(draw_cpp)) {
+          r_cpp <- tryCatch(draw_cpp(cur, U), error = \(e) NULL)
+          if (!is.null(r_cpp)) {
+            u_draws[idx_m, , ] <- as.matrix(r_cpp[[1L]]$cpu())
+            accept <- accept + as.numeric(r_cpp[[2L]]$cpu())
+            n_ok <- n_ok + 1L
             next
           }
-          sir_cpp <- NULL
+          draw_cpp <- NULL
           warning("lumos_draws: the C++ unit draws failed; using the R path", call. = FALSE)
         }
         for (a in seq(1L, n, by = chunk)) {
           len <- min(chunk, n - a + 1L)
+          r <- a:(a + len - 1L)
           dat_c <- lapply(data, \(t) t$narrow(1L, a, len))
           e <- with_enable_grad(um_solve(lj, cur, torch_zeros(c(len, spec$d), dtype = dt64()), dat_c, k = 0L))
-          if (lap_draw) {
-            eps <- torch_randn(c(len, spec$d), dtype = dt64())
-            u_draws[idx_m, a:(a + len - 1L), ] <- as.matrix((e$c$detach() + torch_einsum("nj,nkj->nk", list(eps, e$A$detach())))$cpu())
-            next
-          }
-          torch::with_no_grad({
-            if (pu) {
-              ndc <- if (isTRUE(nd$lazy)) um_nodes_at(nd, a:(a + len - 1L)) else list(z = nd$z$narrow(1L, a, len), logw = nd$logw$narrow(1L, a, len))
-              x <- e$c$detach()$unsqueeze(2L) + torch_einsum("nsj,nkj->nsk", list(ndc$z$reshape(c(len, nd$K, spec$d)), e$A$detach()))
-              lw <- ndc$logw$reshape(c(len, nd$K))
-            } else {
-              x <- e$c$detach()$unsqueeze(2L) + torch_einsum("sj,nkj->nsk", list(z_g, e$A$detach()))
-              lw <- lw_g
-            }
-            w <- nnf_softmax(lj(cur, x, dat_c) + lw, dim = 2L)
-            # 逐單位依權重抽 1 個節點（SIR）
-            cdf <- w$cumsum(dim = 2L)
-            u_r <- if (is.null(U)) torch_rand(c(len, 1L), dtype = dt64()) else U$narrow(1L, a, len)$unsqueeze(2L)
-            chosen <- (cdf < u_r)$to(dtype = torch_long())$sum(dim = 2L)$clamp(max = nd$K - 1L) + 1L
-            idx_g <- chosen$unsqueeze(2L)$unsqueeze(3L)$expand(c(len, 1L, spec$d))
-            u_draws[idx_m, a:(a + len - 1L), ] <- as.matrix(x$gather(2L, idx_g)$squeeze(2L)$cpu())
-          })
+          dw <- um_draw_units(lj, cur, e, dat_c, U$narrow(1L, a, len))
+          u_draws[idx_m, r, ] <- dw$draw
+          accept[r] <- accept[r] + dw$accept
         }
+        n_ok <- n_ok + 1L
       }
     })
+    accept <- accept / max(n_ok, 1L)
+    if (any(accept < 0.1)) {
+      warning(sprintf(paste0("lumos_draws: for %d of %d units the unit draws accepted less than 10%% of their proposals ",
+        "(lowest %.2f). Their posterior is far from the normal shape around its mode, for example it has two modes, and their ",
+        "draws may be inaccurate; see `$units$accept`"), sum(accept < 0.1), n, min(accept)), call. = FALSE)
+    }
     if (has_psi && n_bad_psi > 0L) {
       warning(sprintf("lumos_draws: %d of %d psi draws failed (no conditional mode or Hessian not positive definite); they are NA",
         n_bad_psi, M_u), call. = FALSE)
@@ -401,7 +484,8 @@ lumos_draws <- function(fit, sampler = c("chees_hmc", "mala"), n_chains = 16L, n
     unit_out <- list(
       draws = u_draws,
       mean = apply(u_draws, c(2L, 3L), mean, na.rm = TRUE),
-      sd = apply(u_draws, c(2L, 3L), stats::sd, na.rm = TRUE)
+      sd = apply(u_draws, c(2L, 3L), stats::sd, na.rm = TRUE),
+      accept = accept
     )
     if (has_psi) {
       psi_nm <- unlist(lapply(psi, \(nm) {

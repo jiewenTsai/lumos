@@ -1,5 +1,11 @@
 # lumos 0.9.0 (development)
 
+- `lumos_draws(units = TRUE)` draws every unit from its continuous posterior. Up to now a draw was one of the quadrature
+  nodes, so the draws of a unit took a few values only (the Kolmogorov distance to the exact posterior was 0.18 or more
+  with 7 nodes) and their quantiles were wrong; means and SDs were right. One latent dimension: inverse CDF of the
+  interpolated log density. More dimensions: independence Metropolis with t proposals around the mode; `$units$accept`
+  has the share of accepted proposals and a warning names low ones. This also replaces the Gaussian approximation used
+  with one node (`points = 1`). New mode `"unit_draw"` of `lumos_unit_marginal_data()`; `"unit_sir"` stays.
 - `logLik()` returns the element `loglik` of a fit that has one: the log-likelihood at a posterior mode, without the
   priors. The MAP fits of jaba.torch have it, so their `AIC()` and `BIC()` no longer count the priors.
 - `lumos_cvi()` uses the coloured sparse Hessian for more designs: also with more than 24 colours, when the colours are at
