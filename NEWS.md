@@ -21,7 +21,7 @@
   the functions that need the engine stop with the reason. The operators of lumos used to be registered in libtorch
   while the library was being loaded, before any check could run. New `lumos_sitrep()` prints the build, the
   installed torch and the state of the engine. `?lumos_grad` describes the checks and what they cannot see.
-- lumos was tested with torch 0.16.3 (libtorch 2.7.1). With a newer torch the engine is not loaded and fits run on the
+- The C++ engine works with torch 0.17.0 (libtorch 2.8.0) as well as 0.16.3 (libtorch 2.7.1). With a newer torch the engine is not loaded and fits run on the
   R engine, until lumos has been tested with it; `LUMOS_UNTESTED_TORCH=1` turns the engine on anyway.
 - All the code that uses internals of libtorch and lantern is in `src/lumos_shim.h` and `src/lumos_shim.cpp`.
 - The copy of JSON for Modern C++ in `src/vendor` is gone (984K). No file of lumos used it and the libtorch
@@ -34,7 +34,7 @@
 - `torch_internal_fn()` says, when a function is missing from torch, which version of torch is installed and which
   one lumos was tested with; `torch_internal_check()` returns a `message` that lists what is missing.
 - `.github/workflows/R-CMD-check.yaml` builds and checks lumos on Linux and macOS, with the engine and without it.
-  It uses R 4.5, because torch 0.16.3 does not compile with R 4.6; R 4.6 with torch 0.17.0 is a trial job.
+  It checks torch 0.16.3 with R 4.5 (that torch does not compile with R 4.6) and torch 0.17.0 with the current R.
 
 - `print()` of a fit adds a note when the objective is nearly flat in one direction (smallest eigenvalue of the
   scaled outer Hessian below 0.001) and names the parameters involved. A 2PL with free slopes and a free standard

@@ -11,12 +11,11 @@ new_impl <- list(
       })
   })
 
-test_that("outer helpers reproduce the pre-move results exactly", {
+test_that("outer helpers reproduce the pre-move results", {
   skip_if_no_torch()
-  # bit for bit where the stored results were made (Linux x86-64); elsewhere R's nlminb and the BLAS differ in the
-  # last digits (seen: 1e-16 to 1e-15 on arm64 macOS)
-  same <- if (identical(Sys.info()[["sysname"]], "Linux") && identical(R.version$arch, "x86_64")) expect_identical else
-    function(object, expected, ...) expect_equal(object, expected, tolerance = 1e-10, ...)
+  # not bit for bit: R's nlminb and the BLAS differ in the last digits between machines (seen: 1e-16 to 1e-15 on arm64
+  # macOS, and between two Linux x86-64 machines)
+  same <- function(object, expected, ...) expect_equal(object, expected, tolerance = 1e-10, ...)
   old <- readRDS(test_path("fixtures", "outer_old.rds"))
   # nlminb 在 NaN 的問題上會警告「NA/NaN function evaluation」，新舊都一樣
   new <- suppressWarnings(outer_run_all(new_impl))

@@ -109,8 +109,9 @@ test_that("2. td_bern_cloglog: values at normal/tail points and 1st/2nd autograd
   expect_true(out$dtype == dt)
   expect_true(all(is.finite(as.numeric(out))))
 
-  # RTMB::logspace_sub 參考值（同 R/densities.R 的 dbern_cloglog）
-  ref <- x * RTMB::logspace_sub(0 * eta, -exp(eta)) - (1 - x) * exp(eta)
+  # reference in base R: log(1 - exp(-m)), by the formula that keeps the digits on each side of log(2)
+  log1mexp <- function(m) ifelse(m > log(2), log1p(-exp(-m)), log(-expm1(-m)))
+  ref <- x * log1mexp(exp(eta)) - (1 - x) * exp(eta)
   rel <- max(abs(as.numeric(out) - ref) / pmax(abs(ref), 1e-12))
   expect_lte(rel, 1e-12)
 
@@ -411,9 +412,13 @@ test_that("7. td_mnorm_rows: shared and batched Cholesky [R, m] values and 1st/2
   out_shared <- td_mnorm_rows(x_mat, mu_vec, a0)
   expect_true(out_shared$dtype == dt)
   expect_identical(as.integer(out_shared$shape), r_cnt)
+  # reference in base R: the multivariate normal log density by solve() and determinant(), not by a Cholesky factor
+  ref_dmvnorm <- function(v, mu, s) {
+    -0.5 * (length(v) * log(2 * pi) + as.numeric(determinant(s)$modulus) + sum((v - mu) * solve(s, v - mu)))
+  }
   ref_shared <- vapply(
     seq_len(r_cnt),
-    function(i) as.numeric(RTMB::dmvnorm(x_mat[i, ], mu_vec, sigma0, log = TRUE)),
+    function(i) ref_dmvnorm(x_mat[i, ], mu_vec, sigma0),
     numeric(1)
   )
   expect_lte(max(abs(as.numeric(out_shared) - ref_shared) / pmax(abs(ref_shared), 1e-12)), 1e-12)
@@ -427,7 +432,7 @@ test_that("7. td_mnorm_rows: shared and batched Cholesky [R, m] values and 1st/2
     sig_i <- crossprod(raw_i) + diag(m_dim) * 0.6
     li <- t(chol(sig_i))
     chol_arr[i, , ] <- li
-    ref_batch[i] <- as.numeric(RTMB::dmvnorm(x_mat[i, ], mu_mat[i, ], sig_i, log = TRUE))
+    ref_batch[i] <- ref_dmvnorm(x_mat[i, ], mu_mat[i, ], sig_i)
   }
   out_batch <- td_mnorm_rows(x_mat, mu_mat, chol_arr)
   expect_true(out_batch$dtype == dt)

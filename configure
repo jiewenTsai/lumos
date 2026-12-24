@@ -98,10 +98,17 @@ if [ -f "${INC}/c10/util/strong_type.h" ] && ! compiles "${HDR_SRC}" "${HDR_INC}
     echo "lumos: a libtorch header does not compile with this compiler; the build may fail (set LUMOS_CXXFLAGS, or LUMOS_NO_AD=1)"
   fi
 fi
+# libtorch 2.8: a functorch header includes <nlohmann/json.hpp>, which R torch does not ship (src/compat has the reason
+# why declarations are enough). A copy that comes with torch is always preferred.
+COMPAT_INC=""
+if grep -q 'nlohmann/json.hpp' "${INC}/ATen/functorch/Interpreter.h" 2>/dev/null && [ ! -f "${INC}/nlohmann/json.hpp" ]; then
+  COMPAT_INC=" -Icompat"
+  echo "lumos: the libtorch headers include <nlohmann/json.hpp> without shipping it; using the declarations in src/compat"
+fi
 echo "lumos: building the C++ engine against torch ${TORCH_R_VERSION}, libtorch ${TORCH_VERSION} (${TORCH_HOME})"
 [ -z "${LUMOS_CXXFLAGS}" ] || echo "lumos: extra compiler flags from LUMOS_CXXFLAGS: ${LUMOS_CXXFLAGS}"
 write_build_h 1 "${TORCH_VERSION}" "${TORCH_R_VERSION}" ""
-CPPFLAGS="-I\"${INC}\" -I\"${INC}/torch/csrc/api/include\" -D_GLIBCXX_USE_CXX11_ABI=1"
+CPPFLAGS="-I\"${INC}\" -I\"${INC}/torch/csrc/api/include\" -D_GLIBCXX_USE_CXX11_ABI=1${COMPAT_INC}"
 LIBS="-L\"${LIB}\" -llantern -ltorch_cpu -lc10 -Wl,-rpath,\"${LIB}\""
 sed -e "s|@LUMOS_ENGINE@|lumos_engine.so|" \
     -e "s|@LUMOS_CPPFLAGS@|${CPPFLAGS}|" \

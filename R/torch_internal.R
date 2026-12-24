@@ -5,7 +5,7 @@
 .torch_internal_cache <- new.env(parent = emptyenv())
 # The newest version of the R package torch that the tests of lumos were run with. The C++ engine is not used with a
 # newer one (R/zzz.R). It is not an upper bound in DESCRIPTION, because then lumos would not load at all.
-.torch_tested <- "0.16.3"
+.torch_tested <- "0.17.0"
 
 # 單一內部符號查詢入口：先查 torch 是否已匯出，再回退至 utils::getFromNamespace()
 torch_internal_fn <- function(name) {
