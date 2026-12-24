@@ -34,7 +34,7 @@
 - `torch_internal_fn()` says, when a function is missing from torch, which version of torch is installed and which
   one lumos was tested with; `torch_internal_check()` returns a `message` that lists what is missing.
 - `.github/workflows/R-CMD-check.yaml` builds and checks lumos on Linux and macOS, with the engine and without it.
-  It has not run yet.
+  It uses R 4.5, because torch 0.16.3 does not compile with R 4.6; R 4.6 with torch 0.17.0 is a trial job.
 
 - `print()` of a fit adds a note when the objective is nearly flat in one direction (smallest eigenvalue of the
   scaled outer Hessian below 0.001) and names the parameters involved. A 2PL with free slopes and a free standard
