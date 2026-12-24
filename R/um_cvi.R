@@ -593,6 +593,7 @@ um_cvi_solve <- function(eng, par, th, psi, chol_pattern = NULL, nz_pattern = NU
   list(
     par = par_out,
     value = as.numeric(f_final),
+    grad = as.numeric(r_cur$gp),
     convergence = if (converged) 0L else 1L,
     counts = c(fg_both = n_fg, fgh = n_fgh, rounds = length(elbo_hist)),
     H = H_prof,
