@@ -1,5 +1,7 @@
 # lumos 0.9.0 (development)
 
+- `logLik()` returns the element `loglik` of a fit that has one: the log-likelihood at a posterior mode, without the
+  priors. The MAP fits of jaba.torch have it, so their `AIC()` and `BIC()` no longer count the priors.
 - `lumos_cvi()` uses the coloured sparse Hessian for more designs: also with more than 24 colours, when the colours are at
   most a quarter of the elements of the shared layer. With 300 elements and 31 colours a fit went from 10.0 to 5.6
   seconds (Apple M4, 4 threads). The results agree to 1e-11.

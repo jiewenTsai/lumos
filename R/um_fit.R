@@ -997,17 +997,21 @@ nobs.lumos_fit <- function(object, type = c("auto", "units", "rows"), ...) {
 }
 
 # 只有純 MML（邊際概似、沒有先驗與 Jacobian）的目標值才是對數概似。MAP 含先驗、ELBO／IWAE／Laplace 是近似或下界：
-# 照樣回傳但發警告，丟進 AIC()／BIC()／LRT 要自己負責
+# 照樣回傳但發警告，丟進 AIC()／BIC()／LRT 要自己負責。MAP 的配適物件帶著 loglik（估計值上不含先驗的對數概似，
+# jaba.torch 會算）時就用它，不警告
 logLik.lumos_fit <- function(object, ...) {
   if (is.null(object$value) || !is.finite(object$value)) {
     warning("logLik: the fit has no finite objective value (e.g. IWVI without the Newton refinement); returning NA", call. = FALSE)
     return(structure(NA_real_, df = NA_integer_, nobs = nobs(object), class = "logLik"))
   }
   md <- object$spec$module
-  if (isTRUE(md$bayes) || !identical(object$spec$objective, "mml") || identical(object$spec$psi_method, "cvi")) {
+  ll <- object$loglik
+  has_ll <- is.numeric(ll) && length(ll) == 1L && is.finite(ll)
+  bound <- !identical(object$spec$objective, "mml") || identical(object$spec$psi_method, "cvi")
+  if (bound || (isTRUE(md$bayes) && !has_ll)) {
     warning("logLik: fit is penalized (MAP) or variational bound (ELBO/CVI), not pure marginal log-likelihood", call. = FALSE)
   }
-  val <- -as.numeric(object$value)
+  val <- if (has_ll) ll else -as.numeric(object$value)
   df <- length(lumos_pack(object$par[setdiff(names(object$par), object$spec$psi)])) - length(object$records$fixed)
   structure(val, df = df, nobs = nobs(object), class = "logLik")
 }
