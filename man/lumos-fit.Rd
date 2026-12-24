@@ -79,7 +79,8 @@ lumos_callback(name, ...)
 
 lumos_callback_log(every = 10L)
 
-lumos_callback_quad_check(extra = 2L, warn_se = 0.5, warn_f = 0.05, warn = TRUE)
+lumos_callback_quad_check(extra = 2L, warn_se = 0.5, warn_f = 0.05, warn = TRUE,
+  refine = NULL)
 
 lumos_callback_mode_check(spread = 2, mass = 1e-3, chunk = 1000L)
 
@@ -120,7 +121,7 @@ lumos_callback_mode_check(spread = 2, mass = 1e-3, chunk = 1000L)
 \item{k_tol}{Per-parameter SE stopping tolerance for Halton node doubling.}
 \item{k_max}{Maximum Halton node count.}
 \item{k_units}{Node count for unit-level posterior summaries.}
-\item{refine}{Post-IWVI Newton refinement (\code{"one_step"} or \code{"none"}).}
+\item{refine}{For \code{lumos_setup()}: what follows IWVI. \code{"one_step"} takes up to 3 Newton steps towards the maximum of the marginal likelihood, and stops when the next step would move no parameter by more than 0.05 SE; when more than 0.1 SE is left, the optimizer finishes the fit. \code{"none"} keeps the IWVI estimates.}
 \item{iwvi}{Named list of IWVI hyperparameters (\code{batch}, \code{steps}, \code{lr}, \code{k_mle}).}
 \item{hessian}{Outer Hessian method: \code{"auto"} (default), \code{"fixed"}, or \code{"exact"}.}
 \item{node_scale}{Positive scalar scale for shifted-Halton normal nodes (default \code{1.3}).}
@@ -163,6 +164,11 @@ lumos_callback_mode_check(spread = 2, mass = 1e-3, chunk = 1000L)
 \item{name}{Callback name.}
 \item{every}{Logging interval in evaluations.}
 \item{extra}{Extra quadrature points per dimension for \code{lumos_callback_quad_check()}.}
+
+\item{refine}{For \code{lumos_callback_quad_check()}: optional function without arguments, for a model that integrates
+some latent variables inside each unit's log density with nodes of its own (the specific factors of a bifactor model).
+It returns \code{list(module, label)}: the same model with more of these nodes, and the words for the warning, such as
+\code{"11 points for `s`"}. The check then refines both at once.}
 
 \item{warn_se}{\code{lumos_callback_quad_check()} warns when the estimates would move by more than this many standard errors.}
 

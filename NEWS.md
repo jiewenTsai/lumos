@@ -1,5 +1,12 @@
 # lumos 0.9.0 (development)
 
+- `print()` and `summary()` of a fit show the lines in `fit$records$methods` when there are any (jaba.torch writes them:
+  the method of each latent variable, the priors in use). `summary()` then has the class `"summary.lumos_fit"` and is
+  still a data.frame.
+- `lumos_callback_quad_check(refine = )` takes a function that returns the same model with more points inside the
+  integrand, for latent variables that the model sums over at fixed points.
+- The help says that `refine = "one_step"` takes up to 3 Newton steps after IWVI and that the value of a variational fit
+  is an estimate of a bound.
 - `lumos_draws(units = TRUE)` draws every unit from its continuous posterior. Up to now a draw was one of the quadrature
   nodes, so the draws of a unit took a few values only (the Kolmogorov distance to the exact posterior was 0.18 or more
   with 7 nodes) and their quantiles were wrong; means and SDs were right. One latent dimension: inverse CDF of the
