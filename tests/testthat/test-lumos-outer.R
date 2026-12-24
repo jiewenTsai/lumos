@@ -149,7 +149,8 @@ test_that("lumos_auto_threads and lumos_device work cleanly across CPU and CUDA 
     inner_auto <<- torch::torch_get_num_threads()
   }
   f_auto()
-  expect_equal(inner_auto, th_def)
+  # where the number of threads of libtorch is fixed (macOS), lumos leaves it alone
+  expect_equal(inner_auto, if (lumos:::lumos_threads_settable()) th_def else old)
   expect_equal(torch::torch_get_num_threads(), old)
 
   expect_null(lumos_device(NULL))

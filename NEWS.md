@@ -21,11 +21,12 @@
   the functions that need the engine stop with the reason. The operators of lumos used to be registered in libtorch
   while the library was being loaded, before any check could run. New `lumos_sitrep()` prints the build, the
   installed torch and the state of the engine. `?lumos_grad` describes the checks and what they cannot see.
-- The C++ engine works with torch 0.17.0 (libtorch 2.8.0) as well as 0.16.3 (libtorch 2.7.1). With a newer torch the engine is not loaded and fits run on the
-  R engine, until lumos has been tested with it; `LUMOS_UNTESTED_TORCH=1` turns the engine on anyway.
+- The C++ engine works with torch 0.17.0 (libtorch 2.8.0) and torch 0.16.3 (libtorch 2.7.1). With a newer torch the
+  engine is not loaded and fits run on the R engine, until lumos has been tested with it; `LUMOS_UNTESTED_TORCH=1`
+  turns the engine on anyway.
 - All the code that uses internals of libtorch and lantern is in `src/lumos_shim.h` and `src/lumos_shim.cpp`.
-- The copy of JSON for Modern C++ in `src/vendor` is gone (984K). No file of lumos used it and the libtorch
-  headers that lumos includes do not need it.
+- The copy of JSON for Modern C++ in `src/vendor` is gone (984K). A header of libtorch 2.8 includes its main file,
+  which R torch does not ship; lumos calls nothing that needs the library, so `src/compat` only declares two names.
 - A build without the engine (no libtorch at install time, Windows, or `LUMOS_NO_AD=1`) now works: `lumos_fit()`
   with the R engine stopped with "the tensors of this object are gone", `lumos_save()` gave every tensor the same
   key, and `td_norm_cens()` stopped. Every function that needs the engine says so. `tools/check-no-engine.sh`

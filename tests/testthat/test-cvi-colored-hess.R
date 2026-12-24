@@ -110,7 +110,9 @@ test_that("CVI gets the same average Hessian from the coloured and the dense pat
   }
   a <- first(FALSE)
   b <- first(TRUE)
+  # psi_mean is where L-BFGS-B stops (factr = 1e6). A change of 1e-15 in its input moves it by 1e-12 as a rule and by up to
+  # 5e-8 in one of five runs, and machines differ by as much. The wrong path was off by 7e-3.
   expect_equal(a$H_psi, b$H_psi, tolerance = 1e-9)
-  expect_equal(a$psi_mean, b$psi_mean, tolerance = 1e-9)
+  expect_equal(a$psi_mean, b$psi_mean, tolerance = 1e-6)
   expect_equal(a$elbo, b$elbo, tolerance = 1e-9)
 })

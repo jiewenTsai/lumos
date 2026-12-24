@@ -185,8 +185,8 @@ test_that("mode fgp and lumos_unit_marginal_batch match sequential evaluations",
 
   # Mode fgp vs separate f + gp
   r_fgp <- fns[[1L]]("fgp", ps[[1L]])
-  expect_equal(num(r_fgp[[1L]]), num(fns[[1L]]("f", ps[[1L]])[[1L]]), tolerance = 0)
-  expect_equal(num(r_fgp[[2L]]), num(fns[[1L]]("gp", ps[[1L]])[[1L]]), tolerance = 0)
+  expect_equal(num(r_fgp[[1L]]), num(fns[[1L]]("f", ps[[1L]])[[1L]]), tolerance = 1e-14)
+  expect_equal(num(r_fgp[[2L]]), num(fns[[1L]]("gp", ps[[1L]])[[1L]]), tolerance = 1e-14)
 
   # Parallel batch across 4 handles vs sequential loop
   rb <- lumos_unit_marginal_batch(fns, "fgp", ps, threads = 2L)

@@ -28,7 +28,9 @@ test_that("t_betainc matches pbeta on a log grid of shapes from 1e-3 to 1e10", {
   expect_lt(max(within(err, cond)[keep]), 1)         # measured 0.32
   # the upper tail, where it is not 1 minus a number near 1
   up <- pbeta(b$x, b$a, b$b, lower.tail = FALSE)
-  expect_lt(max(rel(1 - I, up)[up > 0.01 & cond < 450]), 1e-12)
+  # 1 - I has the absolute error of I, so its relative error may be larger by I / (1 - I)
+  k <- up > 0.01 & cond < 450
+  expect_lt(max(within(rel(1 - I, up), cond)[k] / pmax(1, ref / up)[k]), 1)
 })
 
 test_that("t_gammainc and t_gammaincc match pgamma on a log grid of shapes from 1e-3 to 1e10", {
@@ -70,8 +72,29 @@ test_that("the cases that used to be wrong: large shapes near the mode, mixed si
     expect_lt(max(rel(P, pgamma(x, a))), 1e-11)
     x <- qbeta(pm, a, a)
     expect_no_warning(I <- as.numeric(t_betainc(f64(a), f64(a), f64(x))))
-    expect_lt(max(rel(I, pbeta(x, a, a))), 1e-11)
+    # pbeta() computes a - (a + b) x with a rounded product where the compiler does not fuse it (x86-64). At a = 1e12 that
+    # alone is a relative error of 1.8e-10, so pbeta() is only a rough reference here; the next test has the accurate one.
+    expect_lt(max(rel(I, pbeta(x, a, a))), 1e-7)
   }
+})
+
+test_that("values and derivatives match a high-precision reference that does not depend on the machine", {
+  L <- strsplit(grep("^#", readLines(test_path("fixtures", "special_reference.txt")), invert = TRUE, value = TRUE), " ")
+  num <- function(k) do.call(rbind, lapply(L[vapply(L, `[`, "", 1L) == k], function(z) as.numeric(z[-1L])))
+  worst <- function(v, r) max(abs(v / r - 1))
+  check <- function(M, k, f) {
+    P <- f64(M[, seq_len(k)])
+    expect_lt(worst(as.numeric(lumos_vmap(f)(P)), M[, k + 1L]), 1e-12)                           # measured 1.4e-13
+    expect_lt(worst(as.array(lumos_vmap(lumos_grad(f))(P)), M[, k + 1L + seq_len(k)]), 2e-12)     # measured 1.4e-13
+    H <- as.array(lumos_vmap(lumos_jacrev(lumos_grad(f)))(P))
+    ij <- which(upper.tri(diag(k), TRUE), arr.ind = TRUE)
+    ij <- ij[order(ij[, 1L], ij[, 2L]), , drop = FALSE]
+    for (m in seq_len(nrow(ij))) expect_lt(worst(H[, ij[m, 1L], ij[m, 2L]], M[, 2L * k + 1L + m]), 1e-10)   # measured 6.1e-12
+  }
+  check(num("b"), 3L, function(p) t_betainc(p[1L], p[2L], p[3L]))
+  check(num("g"), 2L, function(p) t_gammainc(p[1L], p[2L]))
+  s <- num("s")
+  expect_lt(worst(as.numeric(t_betainc(f64(s[, 1L]), f64(s[, 1L]), f64(s[, 2L]))), s[, 3L]), 1e-12)   # a = b up to 1e15: 1.7e-13
 })
 
 test_that("gradients in the shapes match central differences over the grid", {
