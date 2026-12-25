@@ -61,7 +61,9 @@ fitting.
 
 The precision is updated by the fixed point \eqn{Q = E_q[\nabla^2_\psi f]} (Opper and Archambeau, 2009) rather
 than by differentiating the sampled bound, so the reported bound is not guaranteed to increase from round to
-round; convergence is judged by the projected gradient of the outer parameters.
+round; convergence is judged by the projected gradient of the outer parameters. The reported value is an estimate from
+\code{S} draws of \code{psi} and the quadrature of each unit, so it is not itself guaranteed to lie below the
+log-likelihood.
 
 When the graph of \code{psi} is sparse, the average Hessian is computed from Hessian-vector products with a
 distance-2 colouring of the graph (Curtis, Powell and Reid, 1974), one product per colour, in place of the dense

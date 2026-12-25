@@ -97,12 +97,14 @@ lumos_callback_log <- function(every = 10L) {
 # 沒有 SE 時（se = FALSE，或訊息矩陣不正定）不再靜默跳過：記下目標值的變化，資訊矩陣不正定時一定提醒（E14：
 # 稀疏資料的 MML 把鑑別度估到 10，21 點只準到 0.16，那時正好沒有 SE，檢查什麼都沒說）
 # 提醒的門檻：移動超過 warn_se 個 SE，或沒有 SE 時目標值變化超過 warn_f
-lumos_callback_quad_check <- function(extra = 2L, warn_se = 0.5, warn_f = 0.05, warn = TRUE) {
+lumos_callback_quad_check <- function(extra = 2L, warn_se = 0.5, warn_f = 0.05, warn = TRUE, refine = NULL) {
   lumos_callback("quad_check", on_fit_end = function(ctx) {
     sp <- ctx$spec
     if (sp$d == 0L || sp$embedding != "solved" || sp$objective != "mml" || identical(sp$psi_method, "cvi")) return(invisible())
     V <- ctx$vcov_th
-    r2 <- ctx$make_more(extra)$eval(ctx$fit$par, grad = !is.null(V))
+    # refine()：list(module, label)，單位內部另外用固定節點積掉的潛在變項，節點加多之後的模式
+    fine <- if (is.function(refine)) refine()
+    r2 <- ctx$make_more(extra, mod = fine$module)$eval(ctx$fit$par, grad = !is.null(V))
     dval <- r2$f - ctx$fit$value
     why_no_se <- if (is.null(V)) (if (isTRUE(ctx$se_asked)) "not positive definite" else "not computed (se = FALSE)")
     rec <- list(nodes = ctx$node_kind, points = c(ctx$node_count(), ctx$node_count(extra)), value = c(ctx$fit$value, r2$f),
@@ -119,6 +121,10 @@ lumos_callback_quad_check <- function(extra = 2L, warn_se = 0.5, warn_f = 0.05, 
       rec$shift_maha <- sqrt(max(sum(dg * as.numeric(V %*% dg)), 0))
     }
     pts <- if (identical(ctx$node_kind, "halton")) sprintf("%d nodes", rec$points[2]) else sprintf("%d points", rec$points[2])
+    if (!is.null(fine$label)) {
+      rec$refined <- fine$label
+      pts <- paste0(pts, " and ", fine$label)
+    }
     msg <- if (!is.null(V) && rec$shift_se > warn_se) {
       sprintf("with %s the estimates would move by %.2f SE (objective %+.4f): the integral may need more points", pts, rec$shift_se, dval)
     } else if (identical(why_no_se, "not positive definite")) {
@@ -334,7 +340,15 @@ lumos_fit <- function(spec, data, chunk = 1000L, maxit = 500L, callbacks = list(
       "\n  Set backend = \"r\" to choose the R engine without this warning.", call. = FALSE)
   }
   # 統一的介面：eval(par, grad) 回傳 f、g（外層參數，向量）、par（ψ 已更新）、H（ψ 的 Hessian）。hess(par) 只在沒有 ψ 時有
-  make <- function(points = NULL, obj = spec$objective, be = backend, nd = NULL) {
+  # mod：同一個模式、同樣的參數，但單位內部的積分（例如摺疊掉的特定因素）節點較多的版本，給 quad_check 用
+  make <- function(points = NULL, obj = spec$objective, be = backend, nd = NULL, mod = NULL) {
+    if (!is.null(mod)) {
+      lj <- mod$lj
+      data <- lapply(mod$data, \(x) if (inherits(x, "torch_tensor")) x else um_t(x))
+      chunk <- max(1L, as.integer(chunk %/% 3L))  # 每個單位的節點多兩倍多，一塊的單位少一些，記憶體才不變大
+    }
+    force(lj)
+    force(data)
     if (spec$d == 0L) {
       eng <- um_engine_d0(lj = lj, data = data, prior = prior, n_unit = n, nz_pattern = spec$nz_pattern)
       if (length(psi)) return(c(um_psi(eng, psi, hess = "exact"), list(th = th, backend = "r")))
@@ -408,7 +422,7 @@ lumos_fit <- function(spec, data, chunk = 1000L, maxit = 500L, callbacks = list(
   ctx$make <- make
   ctx$node_kind <- node_kind
   # 節點加多之後的引擎：格點是每一維加 extra 個點，halton 是 K 加倍（同一個點集的前 K 個不變）
-  ctx$make_more <- function(extra) if (halton_mml) make(2L * K_now) else make(spec$points + extra)
+  ctx$make_more <- function(extra, mod = NULL) if (halton_mml) make(2L * K_now, mod = mod) else make(spec$points + extra, mod = mod)
   ctx$node_count <- function(extra = NULL) if (halton_mml) (if (is.null(extra)) K_now else 2L * K_now) else spec$points + (extra %||% 0L)
   ctx$records <- list()
   ctx$se_asked <- isTRUE(se) || isTRUE(units)
@@ -842,7 +856,7 @@ lumos_natural <- function(fit) {
     for (nm in intersect(names(tr$shapes), names(shapes))) shapes[[nm]] <- tr$shapes[[nm]]
   }
   ord <- if (is.character(tr$order)) tr$order else "row"
-  list(est = est, vcov = if (has_v) Jall %*% fit$vcov %*% t(Jall), var = c(nc$var, unlist(lapply(psi, \(nm) rep(nm, fit$par[[nm]]$numel())))), shape = shapes, order = ord)
+  list(est = est, vcov = if (has_v) Jall %*% fit$vcov %*% t(Jall), jacobian = if (has_v) Jall, var = c(nc$var, unlist(lapply(psi, \(nm) rep(nm, fit$par[[nm]]$numel())))), shape = shapes, order = ord)
 }
 
 # 自然尺度的報告：估計值、標準誤（delta method，Jacobian 用自動微分）、區間。需要 lumos_fit(se = TRUE)
@@ -911,7 +925,8 @@ print.lumos_fit <- function(x, digits = 4L, ...) {
   cat(sprintf("lumos_fit (%s / %s%s, d = %d, backend = %s): obj = %.4f, conv = %d\n",
     x$spec$embedding, obj_lbl, psi_lbl, x$spec$d, x$backend,
     if (is.finite(x$value)) x$value else NA_real_, as.integer(x$convergence)))
-  tab <- summary(x)
+  um_print_methods(x$records$methods)
+  tab <- as.data.frame(summary(x))
   print(utils::head(tab, 20L), digits = digits, row.names = FALSE)
   if (nrow(tab) > 20L) cat(sprintf("... (%d more parameters; use summary() or lumos_report())\n", nrow(tab) - 20L))
   if (is.null(x$vcov)) cat("(refit with se = TRUE for standard errors and intervals)\n")
@@ -947,12 +962,35 @@ um_flat_direction <- function(fit, tol = 1e-3, top = 5L) {
 
 # 有 vcov：完整報告（估計值、SE、區間）。沒有：自然尺度的點估計，se／lower／upper 為 NA（欄位與有 vcov 時相同）
 summary.lumos_fit <- function(object, level = 0.95, ...) {
-  if (!is.null(object$vcov)) return(lumos_report(object, level = level))
-  out <- um_natural_est(object)
-  out$se <- NA_real_
-  out$lower <- NA_real_
-  out$upper <- NA_real_
+  if (!is.null(object$vcov)) {
+    out <- lumos_report(object, level = level)
+  } else {
+    out <- um_natural_est(object)
+    out$se <- NA_real_
+    out$lower <- NA_real_
+    out$upper <- NA_real_
+  }
+  # records$methods：呼叫端（jaba.torch）說明每個潛在變項用的方法與生效的先驗，印在表的前面
+  if (length(object$records$methods)) {
+    attr(out, "methods") <- object$records$methods
+    class(out) <- c("summary.lumos_fit", "data.frame")
+  }
   out
+}
+um_print_methods <- function(x) {
+  for (l in x) cat(strwrap(l, width = max(getOption("width"), 60L), indent = 2L, exdent = 4L), sep = "\n")
+}
+#' @export
+print.summary.lumos_fit <- function(x, ...) {
+  um_print_methods(attr(x, "methods"))
+  print(as.data.frame(x), ...)
+  invisible(x)
+}
+#' @export
+as.data.frame.summary.lumos_fit <- function(x, ...) {
+  attr(x, "methods") <- NULL
+  class(x) <- "data.frame"
+  x
 }
 
 # natural = TRUE：自然尺度的點估計（不論有沒有 vcov，名稱與長度一致）。FALSE：未受限尺度的參數向量

@@ -79,7 +79,8 @@ lumos_callback(name, ...)
 
 lumos_callback_log(every = 10L)
 
-lumos_callback_quad_check(extra = 2L, warn_se = 0.5, warn_f = 0.05, warn = TRUE)
+lumos_callback_quad_check(extra = 2L, warn_se = 0.5, warn_f = 0.05, warn = TRUE,
+  refine = NULL)
 
 lumos_callback_mode_check(spread = 2, mass = 1e-3, chunk = 1000L)
 
@@ -120,7 +121,7 @@ lumos_callback_mode_check(spread = 2, mass = 1e-3, chunk = 1000L)
 \item{k_tol}{Per-parameter SE stopping tolerance for Halton node doubling.}
 \item{k_max}{Maximum Halton node count.}
 \item{k_units}{Node count for unit-level posterior summaries.}
-\item{refine}{Post-IWVI Newton refinement (\code{"one_step"} or \code{"none"}).}
+\item{refine}{For \code{lumos_setup()}: what follows IWVI. \code{"one_step"} takes up to 3 Newton steps towards the maximum of the marginal likelihood, and stops when the next step would move no parameter by more than 0.05 SE; when more than 0.1 SE is left, the optimizer finishes the fit. \code{"none"} keeps the IWVI estimates.}
 \item{iwvi}{Named list of IWVI hyperparameters (\code{batch}, \code{steps}, \code{lr}, \code{k_mle}).}
 \item{hessian}{Outer Hessian method: \code{"auto"} (default), \code{"fixed"}, or \code{"exact"}.}
 \item{node_scale}{Positive scalar scale for shifted-Halton normal nodes (default \code{1.3}).}
@@ -135,7 +136,7 @@ lumos_callback_mode_check(spread = 2, mass = 1e-3, chunk = 1000L)
 \item{optimizer}{Outer optimizer of \code{lumos_fit()}: \code{"lbfgsb"} (default, \code{optim()} L-BFGS-B) or \code{"nlminb"} (PORT). Both honour the module's bounds. nlminb needed fewer evaluations on the larger models we timed (DSEM, longitudinal CCREM) and more on small ones; the end points agreed. The result keeps the optimizer's \code{counts}.}
 \item{callbacks}{List of callback objects from \code{lumos_callback()}.}
 \item{se}{Logical: compute standard errors.}
-\item{units}{Logical: compute unit-level posterior summaries / SIR draws.}
+\item{units}{Logical: compute unit-level posterior summaries (\code{lumos_fit()}) or draw every unit's latent values (\code{lumos_draws()}). The draws come from the continuous posterior of the unit at the drawn outer parameters, not from the quadrature nodes, so their quantiles can be used and they are plausible values. One latent dimension: the inverse of the CDF, with the log density interpolated between 25 points around the mode. More dimensions: 20 steps (40 from four dimensions on) of independence Metropolis with \eqn{t_4} proposals around the mode, with the share of accepted proposals of every unit in \code{$units$accept}.}
 \item{threads}{Number of C++ worker threads (\code{NULL} = automatic physical cores).}
 \item{fixed}{Optional named list of outer parameter elements fixed on the unconstrained scale (\code{NA} for free elements).}
 \item{nodes}{For \code{lumos_setup()}: \code{"auto"}, \code{"grid"} or \code{"halton"}. For \code{lumos_um_engine()} and \code{lumos_units()}: a node object from \code{lumos_nodes()}.}
@@ -157,12 +158,17 @@ lumos_callback_mode_check(spread = 2, mass = 1e-3, chunk = 1000L)
 \item{precond}{Optional preconditioning covariance matrix (defaults to \code{fit$vcov}).}
 \item{init_sd}{Initial whitened chain jitter SD around \code{fit$par}.}
 \item{natural}{Logical: also transform draws to natural parameter scale. For \code{vcov()}: \code{FALSE} (default) is the covariance on the unconstrained scale the fit works on; \code{TRUE} is the covariance of the outer parameters on the natural scale (delta method), with the names of \code{coef()}. \code{confint()} is always on the natural scale and equals the \code{lower} and \code{upper} columns of \code{summary()}.}
-\item{unit_draws}{Number of outer draws used for SIR unit resampling when \code{units = TRUE}.}
+\item{unit_draws}{Number of outer draws at which every unit is drawn once when \code{units = TRUE}.}
 \item{trace}{Logical: print sampler progress.}
 \item{level}{Confidence / credible interval level.}
 \item{name}{Callback name.}
 \item{every}{Logging interval in evaluations.}
 \item{extra}{Extra quadrature points per dimension for \code{lumos_callback_quad_check()}.}
+
+\item{refine}{For \code{lumos_callback_quad_check()}: optional function without arguments, for a model that integrates
+some latent variables inside each unit's log density with nodes of its own (the specific factors of a bifactor model).
+It returns \code{list(module, label)}: the same model with more of these nodes, and the words for the warning, such as
+\code{"11 points for `s`"}. The check then refines both at once.}
 
 \item{warn_se}{\code{lumos_callback_quad_check()} warns when the estimates would move by more than this many standard errors.}
 
@@ -176,7 +182,7 @@ It always warns when the information matrix is not positive definite, since the 
 \item{mass}{Relative Laplace mass threshold for flagging secondary modes.}
 \item{per_unit, kind, scale}{Node layout for \code{lumos_nodes()}: per-unit node sets, \code{"rnorm"} or \code{"halton"} nodes, and the node scale.}
 \item{lj}{Function \code{(par, u, data)} returning the joint log-density of each unit at the nodes \code{u}.}
-\item{prior}{Optional function \code{(par)} returning the scalar log-prior (with Jacobian).}
+\item{prior}{Optional function \code{(par)} returning the scalar that is added to the objective: minus the log prior density (with the Jacobian, if wanted).}
 \item{rows, embed, allow_unbounded}{Engine options: row-wise psi derivatives, solved or learned embeddings, and whether an unbounded learned objective is allowed.}
 \item{eng}{Engine from \code{lumos_um_engine()} or an R engine.}
 \item{lst, x, like}{\code{lumos_pack()} flattens the list of tensors \code{lst} to a numeric vector; \code{lumos_unpack()} puts the vector \code{x} back into the layout of \code{like}.}

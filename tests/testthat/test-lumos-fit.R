@@ -143,3 +143,41 @@ test_that("lumos_fit(optimizer = \"nlminb\") reaches the same optimum as L-BFGS-
   }
   expect_error(lumos_fit(lumos_setup(m$mod, backend = "r"), optimizer = "bfgs"), "should be one of")
 })
+
+test_that("quad_check(refine = ) also refines nodes inside the integrand; records$methods is printed", {
+  skip_if_no_torch()
+  dt <- torch::torch_float64()
+  torch::torch_set_num_threads(1L)
+  set.seed(6)
+  n <- 80L
+  y <- matrix(0.5 + rnorm(n, 0, sqrt(1 + 1.5^2)) + rnorm(n * 3L, 0, 0.7), n)
+  # 每個單位有 u（外面的求積）和 1.5 e（自己的 q 個固定節點）
+  mod <- function(q) {
+    gh <- elgm_gh(q)
+    z <- torch::torch_tensor(gh$x * sqrt(2), dtype = dt)
+    lw <- torch::torch_tensor(log(gh$w / sqrt(pi)), dtype = dt)
+    list(par = list(mu = torch::torch_zeros(1L, dtype = dt)), d = 1L, points = 11L, n_unit = n, data = list(y = torch::torch_tensor(y, dtype = dt)),
+      lj = function(par, u, dat) {
+        r <- dat$y$unsqueeze(2L)$unsqueeze(4L) - par$mu - u$unsqueeze(4L) - z$reshape(c(1L, 1L, 1L, -1L)) * 1.5
+        lp <- (r$pow(2) * (-0.5 / 0.49) - log(0.7) - 0.5 * log(2 * pi))$sum(dim = 3L) + lw
+        lp$logsumexp(dim = 3L) - 0.5 * u$squeeze(3L)^2 - 0.5 * log(2 * pi)
+      })
+  }
+  S <- diag(0.49, 3L) + 1 + 1.5^2
+  exact <- function(mu) sum(0.5 * colSums(backsolve(chol(S), t(y - mu), transpose = TRUE)^2)) + n * (sum(log(diag(chol(S)))) + 1.5 * log(2 * pi))
+  fit <- function(q, ...) lumos_fit(lumos_setup(mod(q), backend = "r"), se = TRUE, threads = 1L, callbacks = list(lumos_callback_quad_check(...)))
+  more <- function() list(module = mod(81L), label = "81 points for `e`")
+  # 只加外面的節點看不出來
+  expect_no_warning(fit(3L))
+  expect_warning(f <- fit(3L, refine = more), "13 points and 81 points for `e`")
+  v <- f$records$quad_check$value
+  expect_equal(v[2], exact(coef(f)[[1L]]), tolerance = 1e-6)
+  expect_gt(abs(v[1] - v[2]), 1)
+  expect_false(suppressWarnings(fit(61L, refine = more))$records$quad_check$warned)
+  f$records$methods <- c("`u`: adaptive quadrature(11)", "a second line")
+  expect_output(print(f), "`u`: adaptive quadrature(11)", fixed = TRUE)
+  s <- summary(f)
+  expect_s3_class(s, c("summary.lumos_fit", "data.frame"), exact = TRUE)
+  expect_output(print(s), "a second line", fixed = TRUE)
+  expect_identical(class(as.data.frame(s)), "data.frame")
+})

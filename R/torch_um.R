@@ -204,7 +204,7 @@ um_live <- function(h, make, ref) {
 }
 
 um_modes <- c(f = 0L, fg = 1L, fgh = 2L, outer = 3L, cross = 4L, gp = 5L, hess = 6L, hess_fixed = 7L, fgp = 8L,
-  laplace_psi = 9L, laplace_psi_f = 10L, unit_post = 11L, unit_sir = 12L, fg_both = 13L)
+  laplace_psi = 9L, laplace_psi_f = 10L, unit_post = 11L, unit_sir = 12L, fg_both = 13L, unit_draw = 14L)
 
 um_rows_flag <- function(rows) {
   if (identical(rows, "fixed")) return(48L)

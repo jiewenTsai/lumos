@@ -27,6 +27,7 @@
 #include <condition_variable>
 #include <exception>
 #include <functional>
+#include <limits>
 #include <thread>
 #include <cmath>
 #include <cstdio>
@@ -1757,6 +1758,75 @@ static Vec um_solve_psi_laplace(Marginal* m, int rows_flag, const Tensor& p, con
   return {f_lap.detach(), (a[0] - cr[0]).detach(), s.detach(), H.detach()};
 }
 
+// One-dimensional inverse-CDF draws (mode 14, "unit_draw"). The log density of a unit is known at the 25 points
+// z = sinh(-3.84, -3.52, ..., 3.84) of the Laplace scale. Between two points it is interpolated by the cubic through the four
+// nearest ones (exact for a normal) on 3 equal parts, each log-linear, and the CDF of that is inverted at the uniform
+// number. The cubic is a line plus a weighted mean of the curvatures of the two neighbouring triples. Where these differ
+// in sign or by more than a factor of 3 (a cliff), the smaller one limits it, so it cannot overshoot. A cell with a zero
+// density at an end gets no mass. The R path (um_draw_grid() in um_draws.R) does the same steps.
+constexpr int DRAW_G = 25, DRAW_P = 3;
+static const double* draw_grid() {
+  static const std::vector<double> z = [] {
+    std::vector<double> v(DRAW_G);
+    for (int j = 0; j < DRAW_G; ++j) v[j] = std::sinh(-3.84 + 0.32 * j);
+    return v;
+  }();
+  return z.data();
+}
+static double draw_grid_inverse(const double* lf, double u) {
+  constexpr int G = DRAW_G, P = DRAW_P;
+  const double* z = draw_grid();
+  const double inf = std::numeric_limits<double>::infinity(), nan = std::numeric_limits<double>::quiet_NaN();
+  double top = -inf;
+  for (int j = 0; j < G; ++j)
+    if (std::isfinite(lf[j])) top = std::max(top, lf[j]);
+  if (!std::isfinite(top)) return nan;
+  double v[G], D[G], dl[(G - 1) * P], m[(G - 1) * P], tot = 0;
+  for (int j = 0; j < G; ++j) v[j] = std::isfinite(lf[j]) ? lf[j] - top : -inf;
+  D[0] = D[G - 1] = nan;
+  for (int j = 1; j < G - 1; ++j)
+    D[j] = ((v[j + 1] - v[j]) / (z[j + 1] - z[j]) - (v[j] - v[j - 1]) / (z[j] - z[j - 1])) / (z[j + 1] - z[j - 1]);
+  for (int j = 0; j < G - 1; ++j) {
+    double* mj = m + j * P;
+    if (!std::isfinite(v[j]) || !std::isfinite(v[j + 1]) || std::max(v[j], v[j + 1]) < -40) {
+      for (int s = 0; s < P; ++s) mj[s] = dl[j * P + s] = 0;
+      continue;
+    }
+    double a = D[j], b = D[j + 1], h = (z[j + 1] - z[j]) / P, cap = inf;
+    if (j == 0) a = b;
+    if (j == G - 2) b = a;
+    if (!std::isfinite(a) || !std::isfinite(b) || a * b <= 0) a = b = 0;
+    cap = 3 * std::min(std::fabs(a), std::fabs(b));
+    double za = z[std::max(j - 1, 0)], zb = z[std::min(j + 2, G - 1)], l0 = v[j];
+    for (int s = 1; s <= P; ++s) {
+      double x = z[j] + h * s, l1 = v[j + 1];
+      if (s < P) {
+        double c = ((zb - x) * a + (x - za) * b) / (zb - za);
+        c = std::min(std::max(c, -cap), cap);
+        l1 = v[j] + (v[j + 1] - v[j]) * s / P + (x - z[j]) * (x - z[j + 1]) * c;
+      }
+      double e = l1 - l0;
+      dl[j * P + s - 1] = e;
+      mj[s - 1] = h * std::exp(l0) * (std::fabs(e) < 1e-8 ? 1 + 0.5 * e : std::expm1(e) / e);
+      tot += mj[s - 1];
+      l0 = l1;
+    }
+  }
+  double r = u * tot;
+  int at = -1;
+  for (int i = 0; i < (G - 1) * P; ++i) {
+    if (m[i] <= 0) continue;
+    at = i;
+    if (r <= m[i]) break;
+    r -= m[i];
+  }
+  if (at < 0) return nan;
+  double f = std::min(std::max(r / m[at], 0.0), 1.0), e = dl[at];
+  double t = std::fabs(e) < 1e-8 ? f : std::log1p(f * std::expm1(e)) / e;
+  int j = at / P;
+  return z[j] + (z[j + 1] - z[j]) * (at % P + t) / P;
+}
+
 // Posterior mean and SD of every unit's latent values at (p, psi) (mode 11, "unit_post"). The nodes of the integral are
 // placed at each unit's mode, x = u + L^-T z (L L^T = minus the Hessian there, as in log_integral), and weighted by
 // softmax(log joint + log w). plugin (or a chunk without nodes): the mode and the SDs of (-H)^-1 (Laplace). Chunks run on
@@ -1765,8 +1835,16 @@ static Vec um_solve_psi_laplace(Marginal* m, int rows_flag, const Tensor& p, con
 // U defined (mode 12, "unit_sir"): U [N] holds one uniform number per unit, and each unit draws one node with
 // probability equal to its weight (sampling importance resampling: the first node whose cumulative weight reaches U).
 // Returns {draw [N, d]}.
-static Vec um_unit_post(Marginal* m, const Tensor& p, const Tensor& psi, bool plugin, const Tensor& U, int threads) {
-  bool sir = U.defined();
+// cont (mode 14, "unit_draw"): a draw from the continuous posterior of every unit instead of one of its nodes. U [N]
+// (d = 1): uniform numbers for the inverse CDF, see draw_grid_inverse(). U [N, K, d + 1]: K proposals z of a t
+// distribution with 4 df around the mode (x = u + L^-T z) and the log of a uniform number; an independence Metropolis
+// chain runs through them from the first one, and its last state is the draw. Returns {draw [N, d], accepted share [N] (1 for d = 1)}.
+static Vec um_unit_post(Marginal* m, const Tensor& p, const Tensor& psi, bool plugin, const Tensor& U, int threads, bool cont = false) {
+  bool sir = U.defined() && !cont;
+  int64_t n_units = 0;
+  for (auto& c : m->chunks) n_units += c.n;
+  if (cont && (!U.defined() || (U.dim() != 1 && U.dim() != 3) || U.size(0) != n_units))
+    throw std::runtime_error("unit marginal: unit_draw needs M as [N] or [N, K, d + 1]");
   int n = (int)m->chunks.size();
   std::vector<Vec> res(n);
   std::atomic<int> next{0};
@@ -1778,7 +1856,7 @@ static Vec um_unit_post(Marginal* m, const Tensor& p, const Tensor& psi, bool pl
         Chunk& c = m->chunks[i];
         if (c.comps.size() != 1 || c.comps[0].n_class != 1 || c.wm.defined())
           throw std::runtime_error("unit marginal: unit_post needs one component and one node set");
-        ChunkNodes nodes_now(c);
+        std::unique_ptr<ChunkNodes> nodes_now(cont ? nullptr : new ChunkNodes(c));
         Comp& q = c.comps[0];
         Tensor H, ud;
         {
@@ -1796,21 +1874,55 @@ static Vec um_unit_post(Marginal* m, const Tensor& p, const Tensor& psi, bool pl
                                    " units the point found is not a maximum of the log joint density");
         Tensor L = std::get<0>(ch);
         if (sir && c.z.size(2) == 0) throw std::runtime_error("unit marginal: unit_sir needs nodes");
-        if (!sir && (plugin || c.z.size(2) == 0)) {
+        auto lj_at = [&](const Tensor& x) {
+          if (q.all) return tape_replay(q.all, in3(q, p, psi, x))[0];
+          Vec cols;
+          for (int64_t k = 0; k < x.size(0); ++k) cols.push_back(tape_replay(q.one, in3(q, p, psi, x.narrow(0, k, 1)))[0]);
+          return at::cat(cols, 1);
+        };
+        if (cont) {
+          int64_t nu = ud.size(0), d = ud.size(1);
+          Tensor acc = at::ones({nu}, ud.options());
+          Tensor r = U.narrow(0, c.start, c.n);
+          if (U.dim() == 1) {
+            if (d != 1) throw std::runtime_error("unit marginal: unit_draw with M [N] needs one latent dimension");
+            Tensor zg = at::from_blob(const_cast<double*>(draw_grid()), {DRAW_G, 1, 1}, at::kDouble).to(ud.options());
+            Tensor scale = L.reciprocal().reshape({1, nu, 1});
+            Tensor lj = lj_at(ud.unsqueeze(0) + zg * scale).to(at::kCPU, at::kDouble).contiguous();
+            Tensor rc = r.to(at::kCPU, at::kDouble).contiguous(), out = at::empty({nu}, at::TensorOptions(at::kDouble));
+            for (int64_t i = 0; i < nu; ++i)
+              out.data_ptr<double>()[i] = draw_grid_inverse(lj.data_ptr<double>() + i * DRAW_G, rc.data_ptr<double>()[i]);
+            res[i] = {ud + out.to(ud.options()).unsqueeze(1) * scale.squeeze(0), acc};
+          } else {
+            if (r.size(2) != d + 1) throw std::runtime_error("unit marginal: unit_draw needs M as [N, K, d + 1]");
+            int64_t K = r.size(1);
+            Tensor z = r.narrow(2, 0, d);  // [n, K, d]
+            Tensor x = ud.unsqueeze(0) + at::linalg_solve_triangular(L.mT(), z.mT(), true).permute({2, 0, 1});
+            Tensor lw = lj_at(x) + 0.5 * (4 + d) * (z.pow(2).sum(2) / 4).log1p();
+            lw = lw.to(at::kCPU, at::kDouble).contiguous();
+            Tensor lu = r.select(2, d).to(at::kCPU, at::kDouble).contiguous();
+            Tensor at_k = at::zeros({nu}, at::kLong), ac = at::zeros({nu}, at::kDouble);
+            for (int64_t i = 0; i < nu; ++i) {
+              const double *w = lw.data_ptr<double>() + i * K, *l = lu.data_ptr<double>() + i * K;
+              int64_t cur = 0, n_ac = 0;
+              for (int64_t k = 1; k < K; ++k)
+                if (std::isfinite(w[k]) && (!std::isfinite(w[cur]) || l[k] < w[k] - w[cur])) {
+                  cur = k;
+                  ++n_ac;
+                }
+              at_k.data_ptr<int64_t>()[i] = cur;
+              ac.data_ptr<double>()[i] = K > 1 ? double(n_ac) / double(K - 1) : 1.0;
+            }
+            Tensor idx = at_k.to(ud.device()).view({nu, 1, 1}).expand({nu, 1, d});
+            res[i] = {x.permute({1, 0, 2}).gather(1, idx).squeeze(1), ac.to(ud.options())};
+          }
+        } else if (!sir && (plugin || c.z.size(2) == 0)) {
           Tensor eye = at::eye(ud.size(1), ud.options()).expand_as(L);
           Tensor A = at::linalg_solve_triangular(L, eye, false).mT();  // L^-T
           res[i] = {ud, A.pow(2).sum(2).clamp_min(0).sqrt()};
         } else {
           Tensor x = ud.unsqueeze(0) + at::linalg_solve_triangular(L.mT(), c.z, true).permute({2, 0, 1});  // [Q, n, d]
-          Tensor lj;
-          if (q.all) {
-            lj = tape_replay(q.all, in3(q, p, psi, x))[0];
-          } else {
-            Vec cols;
-            for (int64_t k = 0; k < x.size(0); ++k) cols.push_back(tape_replay(q.one, in3(q, p, psi, x.narrow(0, k, 1)))[0]);
-            lj = at::cat(cols, 1);
-          }
-          Tensor w = at::softmax(lj + c.logw, 1);  // [n, Q]
+          Tensor w = at::softmax(lj_at(x) + c.logw, 1);  // [n, Q]
           if (sir) {
             Tensor u_c = U.narrow(0, c.start, c.n).unsqueeze(1);
             Tensor k = (w.cumsum(1) < u_c).to(at::kLong).sum(1).clamp_max(x.size(0) - 1);  // [n]
@@ -1868,6 +1980,7 @@ std::vector<void*> core_um_eval(void* h, int mode, void* p_, void* psi_, void* m
   int base_mode = mode & 15;
   Vec tot = base_mode == 11 ? um_unit_post(m, p, psi, M.defined() && M.numel() > 0 && M.item<double>() > 0, Tensor(), threads)
     : base_mode == 12 ? um_unit_post(m, p, psi, false, M, threads)
+    : base_mode == 14 ? um_unit_post(m, p, psi, false, M, threads, true)
     : (base_mode == 9 || base_mode == 10)
     ? um_solve_psi_laplace(m, mode & 48, p, psi, threads, base_mode == 9)
     : um_eval_vec(m, mode, p, psi, M, threads);
