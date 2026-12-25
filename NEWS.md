@@ -78,7 +78,9 @@
 - The standard errors of collapsed variational inference are more accurate. The inner solve used to stop too early
   for the finite differences. Against a tightly converged reference in 8 models with 16 draws, the largest error was 33
   percent in a model with a wide latent distribution (the intercept: 0.71 for 0.53), 9 percent in a 2PL and between 1
-  and 12 percent in the others; they are now within 0.4 percent. Compute standard errors from earlier versions again.
+  and 12 percent in the others. In a later check two intercepts were much further off: 0.43 for 0.17 in a model for
+  counts, and 0.34 for 0.82 in a model with a shared layer of two levels. They are now within 0.4 percent. Compute
+  standard errors from earlier versions again.
 - `print()` of a fit adds a note when the objective is nearly flat in one direction (smallest eigenvalue of the
   scaled outer Hessian below 0.001) and names the parameters involved. A 2PL with free slopes and a free standard
   deviation of the latent variable is reported this way; it used to print finite standard errors and nothing else.

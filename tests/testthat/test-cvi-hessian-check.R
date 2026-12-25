@@ -59,6 +59,16 @@ test_that("a fit from far away does not keep a Hessian that was accurate at the 
   expect_false(h$cheap)
 })
 
+test_that("going over to the exact Hessian on the way does not use up a round", {
+  skip_if_no_torch()
+  skip_if_not(lumos_ad_available())
+  skip_if_not_installed("Matrix")
+  # needs 10 rounds; the switch used to count as one more
+  f <- lumos_cvi(steep_model(), S = 16L, warm_start = "cold", se = FALSE, threads = 1L, seed = 1L, max_rounds = 10L)
+  expect_false(f$records$cvi$hessian$cheap)
+  expect_equal(f$convergence, 0L)
+})
+
 test_that("the end is checked after a fit that did not converge and with every outer parameter fixed", {
   skip_if_no_torch()
   skip_if_not(lumos_ad_available())

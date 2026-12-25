@@ -723,8 +723,13 @@ um_cvi_solve <- function(eng, par, th, psi, chol_pattern = NULL, nz_pattern = NU
         if (max(abs(p_cur - p_chk)) > 0.5) {
           p_chk <- p_cur
           if (isFALSE(hess_holds(p_cur, mu_cur, L_cur))) {
+            # 這次平衡不另外算一輪，不然會少走一輪，停在還沒收斂的地方
             if (!resettle()) break
-            next
+            gn_inf <- max(abs(g_cur))
+            if (gn_inf < tol_g) {
+              converged <- TRUE
+              break
+            }
           }
         }
         # 停在界限上、梯度往外推的參數這一步不動，其他參數的步也不含它的份（否則整步被擋，停在起點）
