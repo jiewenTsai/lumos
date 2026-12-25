@@ -73,6 +73,13 @@ designs (each unit reads two elements of \code{psi}, 5 quadrature points, 16 dra
 1.1, 2.4, 6.8 and 3.2 times faster at 30, 60, 200 and 500 elements, with identical estimates. Holding the
 quadrature nodes fixed in the Hessian is checked for accuracy the first time each chunk is evaluated, as in the
 dense path; where it is off by more than 1e-3 of the scale the exact Hessian is used.
+
+The fast versions of the average Hessian (7 quadrature points for stacked draws, nodes held fixed) are compared with
+the exact one at the start, when an outer parameter has moved by more than 0.5, and at the end of the fit. Each element
+is compared relative to its own two diagonal elements. Where the difference could move an estimate by about 0.002
+standard errors or more, the fit goes on from there with the exact Hessian, which takes longer.
+\code{fit$records$cvi$hessian} has the differences found (\code{gap}) and whether the fast version was kept
+(\code{cheap}).
 }
 \value{
 \code{lumos_cvi()} returns a \code{lumos_fit}. \code{fit$records$cvi} has the draws \code{S}, the rounds, the

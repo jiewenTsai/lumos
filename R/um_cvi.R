@@ -335,6 +335,29 @@ cvi_stack <- function(mk, S, len, threads) {
     x[pos] <- X
     lumos_tensor(x)
   }
+  at <- function(e, p, X, i, j, fixed, verify) {
+    pat <- list(i = as.integer(pos[i, ]), j = as.integer(pos[j, ]))
+    r <- lumos_unit_marginal_sparse_hess(e$um_fn, lumos_tensor(p), long(X), pat, fixed = fixed, verify = verify, threads = threads)
+    if (!isTRUE(as.logical(r$used_cpr))) return(NULL)
+    n <- q * S
+    if (is.null(st$at)) st$at <- match((pmin(pat$i, pat$j) - 1) * n + pmax(pat$i, pat$j), (r$i - 1) * n + r$j)
+    h <- r$x[st$at]
+    dim(h) <- c(length(i), S)
+    rowMeans(h)
+  }
+  check <- function(p, X, i, j) {
+    first <- is.null(st$cheap)
+    st$cheap <- FALSE
+    h <- at(eng, p, X, i, j, FALSE, TRUE)
+    if (is.null(h)) return(NULL)
+    if (first) st$eng <- tryCatch(mk(S, 7L), error = \(e) NULL)
+    hc <- if (!is.null(st$eng)) tryCatch(at(st$eng, p, X, i, j, TRUE, FALSE), error = \(e) NULL)
+    gap <- if (is.null(hc)) Inf else cvi_hess_gap(hc, h, i, j)
+    st$gap <- c(st$gap, gap)
+    st$cheap <- gap <= cvi_gap_limit(q)
+    if (!st$cheap) st$eng <- NULL
+    if (st$cheap) hc else h
+  }
   list(
     fg = function(p, X) {
       r <- eng$um_fn("fg_both", lumos_tensor(p), long(X))
@@ -342,35 +365,36 @@ cvi_stack <- function(mk, S, len, threads) {
       dim(g) <- dim(pos)
       list(f = as.numeric(r[[1L]]) / S, gp = as.numeric(r[[2L]]) / S, g = rowMeans(g))
     },
-    # 平均 Hessian 在 (i, j)。q 的精度用不到和目標一樣細的節點：先試 7 點、節點固定的算法，第一次和精確的（同樣點數、
-    # 節點跟著眾數動）比，差在最大元素的 1e-4 以內才用，否則一直用精確的
+    # 平均 Hessian 在 (i, j)。q 的精度用不到和目標一樣細的節點：便宜的算法用 7 點、節點固定，和精確的（同樣點數、
+    # 節點跟著眾數動）合得來才用。check() 在一個點上比，不合就從此用精確的；第一次叫 hess() 時一定先比
     hess = function(p, X, i, j) {
-      pat <- list(i = as.integer(pos[i, ]), j = as.integer(pos[j, ]))
-      p <- lumos_tensor(p)
-      x <- long(X)
-      at <- function(e, fixed, verify) {
-        r <- lumos_unit_marginal_sparse_hess(e$um_fn, p, x, pat, fixed = fixed, verify = verify, threads = threads)
-        if (!isTRUE(as.logical(r$used_cpr))) return(NULL)
-        n <- q * S
-        if (is.null(st$at)) st$at <- match((pmin(pat$i, pat$j) - 1) * n + pmax(pat$i, pat$j), (r$i - 1) * n + r$j)
-        h <- r$x[st$at]
-        dim(h) <- c(length(i), S)
-        rowMeans(h)
-      }
-      if (is.null(st$cheap)) {
-        h <- at(eng, FALSE, TRUE)
-        if (is.null(h)) return(NULL)
-        st$eng <- tryCatch(mk(S, 7L), error = \(e) NULL)
-        hc <- if (!is.null(st$eng)) tryCatch(at(st$eng, TRUE, FALSE), error = \(e) NULL)
-        st$gap <- if (is.null(hc)) Inf else max(abs(hc - h)) / max(abs(h))
-        st$cheap <- is.finite(st$gap) && st$gap <= 1e-4
-        if (!st$cheap) st$eng <- NULL
-        return(h)
-      }
-      if (st$cheap) at(st$eng, TRUE, FALSE) else at(eng, FALSE, FALSE)
+      if (is.null(st$cheap)) return(check(p, X, i, j))
+      if (st$cheap) at(st$eng, p, X, i, j, TRUE, FALSE) else at(eng, p, X, i, j, FALSE, FALSE)
     },
+    check = function(p, X, i, j) check(p, X, i, j),
+    exact = function() st$cheap <- FALSE,
     info = function() list(cheap = isTRUE(st$cheap), gap = st$gap)
   )
+}
+
+# 兩個 Hessian 差多少：每個元素除以自己兩個對角元素的幾何平均，所以和各變項的尺度無關（除以全部裡最大的元素時，
+# 一個很精確的變項會蓋掉其他變項的誤差）。i、j 含全部的對角元素
+cvi_hess_gap <- function(h, ref, i, j) {
+  d <- numeric(max(i, j))
+  on <- i == j
+  d[i[on]] <- abs(ref[on])
+  g <- max(abs(h - ref) / sqrt(d[i] * d[j]))
+  if (is.finite(g)) g else Inf
+}
+# 容許的差。q 個變項的精度都差 g 時，變異參數的估計值約差 sqrt(q / 2) g 個 SE（量到：q = 20 時差 3.8e-2 移動 0.11 SE，
+# 5.7e-3 移動 0.023 SE；SE 的相對誤差不超過這個大小），所以這裡是 0.002 個 SE
+cvi_gap_limit <- function(q) 2e-3 / sqrt(q / 2)
+
+# records$cvi$stacked_why 的一句話。jaba.torch 與 lumos 自己的訊息照用；libtorch 的訊息是張量的形狀和幾十行的呼叫紀錄，
+# 使用者用不上
+cvi_stack_why <- function(msg) {
+  first <- sub("\n.*", "", msg)
+  if (grepl("^(jaba|lumos)", first)) first else "the model reads the shared layer in a way that only works for one draw at a time"
 }
 
 # Core Opper-Archambeau CVI solver on a C++ lumos_um_engine with psi layer.
@@ -379,7 +403,7 @@ um_cvi_solve <- function(eng, par, th, psi, chol_pattern = NULL, nz_pattern = NU
                          tol_p = 5e-4, tol_L = 1e-4, warm_start = c("auto", "laplace", "coarse", "cold"),
                          se = TRUE, se_eps = 1e-4, se_side = c("forward", "central"),
                          lower = -Inf, upper = Inf, free = NULL, threads = 1L, seed = 1L,
-                         on_eval = NULL, stack = NULL) {
+                         on_eval = NULL, stack = NULL, check_end = TRUE) {
   warm_start <- match.arg(warm_start)
   se_side <- match.arg(se_side)
   damp <- max(0.05, min(1.0, as.numeric(damp)))
@@ -422,11 +446,14 @@ um_cvi_solve <- function(eng, par, th, psi, chol_pattern = NULL, nz_pattern = NU
   diag_pos <- as.integer(cp$diag_pos)
   Z <- cvi_antithetic_Z(q, S, seed = seed)
 
-  batch_each <- function(p_vec, mu_p, L_v, want_H = 0L) {
+  # 逐組求值的 Hessian：旗標 16 是引擎第一次求值時比過就把節點固定住，0 是精確的
+  sep_rows <- as.integer(attr(eng$um_fn, "um_rows_flag", exact = TRUE) %||% 16L)
+  sep_gap <- numeric()
+  batch_each <- function(p_vec, mu_p, L_v, want_H = 0L, rows = sep_rows) {
     wk <- workers_of()
     .Call(C_lumos_cvi_batch, wk$handles, as.numeric(p_vec), as.numeric(mu_p),
       col_ptr, row_idx0, as.numeric(L_v), wk$perm0, wk$inv_perm0, Z,
-      as.integer(want_H), wk$rflag, si0, sj0, threads)
+      as.integer(want_H), rows, si0, sj0, threads)
   }
   # 疊起來求值：模組支援、而且第一次和逐組求值相同才用（records$cvi$stacked 記下用了沒有與原因）
   stk <- NULL
@@ -434,7 +461,7 @@ um_cvi_solve <- function(eng, par, th, psi, chol_pattern = NULL, nz_pattern = NU
   stk_hess <- FALSE
   if (!is.null(stack)) {
     stk <- tryCatch(cvi_stack(stack, S, vapply(par[psi], \(t) as.integer(t$numel()), 1L), threads), error = \(e) {
-      stk_why <<- conditionMessage(e)
+      stk_why <<- cvi_stack_why(conditionMessage(e))
       NULL
     })
     # 沒有稀疏型樣時全部元素對都要：q 小才划算
@@ -448,8 +475,21 @@ um_cvi_solve <- function(eng, par, th, psi, chol_pattern = NULL, nz_pattern = NU
     if (is.null(stk)) return(batch_each(p_vec, mu_p, L_v, want_H))
     X <- draws_at(mu_p, L_v)
     if (want_H == 0L) {
-      r <- tryCatch(stk$fg(p_vec, X), error = \(e) NULL)
-      if (is.null(r) || !is.finite(r$f)) return(if (stk_checked) list() else batch_each(p_vec, mu_p, L_v))
+      msg <- "the stacked evaluation is not finite at the starting values"
+      r <- tryCatch(stk$fg(p_vec, X), error = \(e) {
+        msg <<- cvi_stack_why(conditionMessage(e))
+        NULL
+      })
+      if (is.null(r) || !is.finite(r$f)) {
+        if (stk_checked) return(list())
+        # 第一次就不行：逐組求值算得出來時，是疊的寫法不適用；兩種都算不出來時是這一點的問題，下次再試
+        ref <- batch_each(p_vec, mu_p, L_v)
+        if (length(ref) >= 3L && is.finite(ref[[1L]])) {
+          stk <<- NULL
+          stk_why <<- msg
+        }
+        return(ref)
+      }
       out <- list(r$f, r$gp, r$g[cp$perm])
       if (!stk_checked) {
         ref <- batch_each(p_vec, mu_p, L_v)
@@ -476,6 +516,24 @@ um_cvi_solve <- function(eng, par, th, psi, chol_pattern = NULL, nz_pattern = NU
       stk_hess <<- FALSE
     }
     batch_each(p_vec, mu_p, L_v, want_H)
+  }
+  # 便宜的 Hessian 在這一點還合不合。不合時從此用精確的，回傳 FALSE（呼叫的人要重新平衡 q）。q 的精度就是這個 Hessian，
+  # 目標、對外層參數的梯度、標準誤都跟著它，所以不能只憑起點那一次比對就說收斂。NA：精確的在這一點算不出來，沒辦法比
+  hess_holds <- function(p_vec, mu_p, L_v) {
+    if (!is.null(stk) && stk_hess) {
+      if (!stk$info()$cheap) return(TRUE)
+      tryCatch(stk$check(p_vec, draws_at(mu_p, L_v), h_i, h_j), error = \(e) stk$exact())
+      return(stk$info()$cheap)
+    }
+    if (sep_rows != 16L) return(TRUE)
+    h <- lapply(c(16L, 0L), \(r) batch_each(p_vec, mu_p, L_v, 1L, rows = r))
+    if (length(h[[2L]]) < 2L) return(NA)
+    ij <- if (!is.null(nz_pairs)) nz_pairs else list(i = as.vector(row(h[[2L]][[2L]])), j = as.vector(col(h[[2L]][[2L]])))
+    gap <- if (length(h[[1L]]) < 2L) Inf else cvi_hess_gap(as.vector(h[[1L]][[2L]]), as.vector(h[[2L]][[2L]]), ij$i, ij$j)
+    sep_gap <<- c(sep_gap, gap)
+    if (gap <= cvi_gap_limit(q)) return(TRUE)
+    sep_rows <<- 0L
+    FALSE
   }
 
   # Stage 1: Warm start
@@ -521,7 +579,7 @@ um_cvi_solve <- function(eng, par, th, psi, chol_pattern = NULL, nz_pattern = NU
     t_l0 <- proc.time()[3]
     r0 <- tryCatch(suppressWarnings(um_cvi_solve(eng, par, th, psi, chol_pattern = cp, nz_pattern = nz_pattern, S = 16L, max_rounds = max_rounds,
       inner_maxit = inner_maxit, damp = damp, tol_p = max(tol_p, 5e-3), tol_L = max(tol_L, 1e-3), warm_start = "cold", se = FALSE,
-      lower = lo, upper = hi, free = free, threads = threads, seed = seed, stack = stack)), error = \(e) NULL)
+      lower = lo, upper = hi, free = free, threads = threads, seed = seed, stack = stack, check_end = FALSE)), error = \(e) NULL)
     if (!is.null(r0) && is.finite(r0$value)) {
       p_cur <- as.numeric(lumos_pack(r0$par[th]))
       mu_cur <- r0$cvi$mu_perm
@@ -628,96 +686,129 @@ um_cvi_solve <- function(eng, par, th, psi, chol_pattern = NULL, nz_pattern = NU
   if (is.function(on_eval)) on_eval(r_cur$f, n_fg)
 
   B_inv <- NULL
-  if (P_free == 0L) {
-    converged <- isTRUE(r_cur$ok)
-  } else {
+  if (P_free > 0L) {
     g_cur <- proj_grad(p_cur[i_free], r_cur$gp[i_free])
     tol_g <- max(5e-4, tol_p)
     has_B <- !is.null(B_inv_init)
     B_inv <- if (has_B) B_inv_init else diag(min(0.25, 0.3 / max(1, max(abs(g_cur)))), P_free)
     n_outer <- max_rounds
+  }
+  p_chk <- p_cur
+  # 換成精確的 Hessian 之後，在現在的外層參數上重新平衡 q，梯度也重算。FALSE：平衡不了
+  resettle <- function() {
+    r <- equilibrate_q(p_cur, mu_cur, L_cur, NULL, n_lr = 4L, maxit_mu = 15L, tol_L_in = tol_L)
+    if (!isTRUE(r$ok)) {
+      if (P_free > 0L) g_cur <<- rep(Inf, P_free)
+      return(FALSE)
+    }
+    r_cur <<- r
+    mu_cur <<- r$mu
+    L_cur <<- r$L
+    if (!is.null(r$H)) H_cur <<- r$H
+    if (P_free > 0L) g_cur <<- proj_grad(p_cur[i_free], r$gp[i_free])
+    TRUE
+  }
 
-    for (it in seq_len(n_outer)) {
-      gn_inf <- max(abs(g_cur))
-      if (gn_inf < tol_g) {
-        converged <- TRUE
-        break
-      }
-      # 停在界限上、梯度往外推的參數這一步不動，其他參數的步也不含它的份（否則整步被擋，停在起點）
-      held <- abs(g_cur) == 0 & r_cur$gp[i_free] != 0
-      step <- -as.numeric(B_inv %*% g_cur)
-      if (any(held) && !all(held)) {
-        B_f <- B_inv[!held, !held, drop = FALSE] - B_inv[!held, held, drop = FALSE] %*% solve(B_inv[held, held, drop = FALSE], B_inv[held, !held, drop = FALSE])
-        step[] <- 0
-        step[!held] <- -as.numeric(B_f %*% g_cur[!held])
-      }
-      # Ensure descent alignment with projected gradient
-      if (!all(is.finite(step)) || sum(step * g_cur) >= 0) {
-        sc0 <- min(0.2, 0.25 / max(1, gn_inf))
-        B_inv <- diag(sc0, P_free)
-        has_B <- FALSE
-        step <- -sc0 * g_cur
-      }
-      # Trust-region step cap
-      max_s <- max(abs(step))
-      if (max_s > 0.8) step <- step * (0.8 / max_s)
-
-      gn2_cur <- sqrt(sum(g_cur^2))
-      accepted <- FALSE
-      for (alpha in c(1.0, 0.5, 0.25, 0.125, 0.05)) {
-        pf_try <- pmin(pmax(p_cur[i_free] + alpha * step, lo_free), hi_free)
-        if (max(abs(pf_try - p_cur[i_free])) < 1e-12) next
-        pv_try <- expand_p(pf_try)
-        r_try <- equilibrate_q(pv_try, mu_cur, L_cur, H_cur, n_lr = 3L, maxit_mu = min(12L, inner_maxit), tol_L_in = tol_L)
-        if (!isTRUE(r_try$ok)) next
-        g_try <- proj_grad(pf_try, r_try$gp[i_free])
-        gn2_try <- sqrt(sum(g_try^2))
-        if (gn2_try <= 0.995 * gn2_cur || max(abs(g_try)) < tol_g || (alpha <= 0.05 && gn2_try <= 1.25 * gn2_cur)) {
-          s_v <- pf_try - p_cur[i_free]
-          y_v <- g_try - g_cur
-          sy <- sum(s_v * y_v)
-          sn <- sqrt(sum(s_v^2))
-          yn <- sqrt(sum(y_v^2))
-          if (sy > 1e-10 * sn * yn) {
-            if (!has_B) {
-              # Nocedal-Wright initial scaling before first BFGS update
-              B_inv <- diag(sy / max(yn^2, 1e-12), P_free)
-              has_B <- TRUE
-            }
-            rho <- 1.0 / sy
-            V_m <- diag(P_free) - rho * tcrossprod(s_v, y_v)
-            B_inv <- V_m %*% B_inv %*% t(V_m) + rho * tcrossprod(s_v)
-            B_inv <- 0.5 * (B_inv + t(B_inv))
+  # 收斂之後在終點再比一次便宜的 Hessian；不合就用精確的接著做
+  repeat {
+    converged <- P_free == 0L && isTRUE(r_cur$ok)
+    if (P_free > 0L) {
+      for (it in seq_len(n_outer)) {
+        gn_inf <- max(abs(g_cur))
+        if (gn_inf < tol_g) {
+          converged <- TRUE
+          break
+        }
+        # 走遠了：便宜的 Hessian 在新的位置再比一次，不合就在原地改用精確的重新平衡
+        if (max(abs(p_cur - p_chk)) > 0.5) {
+          p_chk <- p_cur
+          if (isFALSE(hess_holds(p_cur, mu_cur, L_cur))) {
+            if (!resettle()) break
+            next
           }
-          p_cur <- pv_try
-          mu_cur <- r_try$mu
-          L_cur <- r_try$L
-          if (!is.null(r_try$H)) H_cur <- r_try$H
-          r_cur <- r_try
-          g_cur <- g_try
-          elbo_hist <- c(elbo_hist, -r_cur$f)
-          if (is.function(on_eval)) on_eval(r_cur$f, n_fg)
-          accepted <- TRUE
-          if (max(abs(s_v)) < tol_p && max(abs(g_cur)) < 5 * tol_g) converged <- TRUE
+        }
+        # 停在界限上、梯度往外推的參數這一步不動，其他參數的步也不含它的份（否則整步被擋，停在起點）
+        held <- abs(g_cur) == 0 & r_cur$gp[i_free] != 0
+        step <- -as.numeric(B_inv %*% g_cur)
+        if (any(held) && !all(held)) {
+          B_f <- B_inv[!held, !held, drop = FALSE] - B_inv[!held, held, drop = FALSE] %*% solve(B_inv[held, held, drop = FALSE], B_inv[held, !held, drop = FALSE])
+          step[] <- 0
+          step[!held] <- -as.numeric(B_f %*% g_cur[!held])
+        }
+        # Ensure descent alignment with projected gradient
+        if (!all(is.finite(step)) || sum(step * g_cur) >= 0) {
+          sc0 <- min(0.2, 0.25 / max(1, gn_inf))
+          B_inv <- diag(sc0, P_free)
+          has_B <- FALSE
+          step <- -sc0 * g_cur
+        }
+        # Trust-region step cap
+        max_s <- max(abs(step))
+        if (max_s > 0.8) step <- step * (0.8 / max_s)
+
+        gn2_cur <- sqrt(sum(g_cur^2))
+        accepted <- FALSE
+        for (alpha in c(1.0, 0.5, 0.25, 0.125, 0.05)) {
+          pf_try <- pmin(pmax(p_cur[i_free] + alpha * step, lo_free), hi_free)
+          if (max(abs(pf_try - p_cur[i_free])) < 1e-12) next
+          pv_try <- expand_p(pf_try)
+          r_try <- equilibrate_q(pv_try, mu_cur, L_cur, H_cur, n_lr = 3L, maxit_mu = min(12L, inner_maxit), tol_L_in = tol_L)
+          if (!isTRUE(r_try$ok)) next
+          g_try <- proj_grad(pf_try, r_try$gp[i_free])
+          gn2_try <- sqrt(sum(g_try^2))
+          if (gn2_try <= 0.995 * gn2_cur || max(abs(g_try)) < tol_g || (alpha <= 0.05 && gn2_try <= 1.25 * gn2_cur)) {
+            s_v <- pf_try - p_cur[i_free]
+            y_v <- g_try - g_cur
+            sy <- sum(s_v * y_v)
+            sn <- sqrt(sum(s_v^2))
+            yn <- sqrt(sum(y_v^2))
+            if (sy > 1e-10 * sn * yn) {
+              if (!has_B) {
+                # Nocedal-Wright initial scaling before first BFGS update
+                B_inv <- diag(sy / max(yn^2, 1e-12), P_free)
+                has_B <- TRUE
+              }
+              rho <- 1.0 / sy
+              V_m <- diag(P_free) - rho * tcrossprod(s_v, y_v)
+              B_inv <- V_m %*% B_inv %*% t(V_m) + rho * tcrossprod(s_v)
+              B_inv <- 0.5 * (B_inv + t(B_inv))
+            }
+            p_cur <- pv_try
+            mu_cur <- r_try$mu
+            L_cur <- r_try$L
+            if (!is.null(r_try$H)) H_cur <- r_try$H
+            r_cur <- r_try
+            g_cur <- g_try
+            elbo_hist <- c(elbo_hist, -r_cur$f)
+            if (is.function(on_eval)) on_eval(r_cur$f, n_fg)
+            accepted <- TRUE
+            if (max(abs(s_v)) < tol_p && max(abs(g_cur)) < 5 * tol_g) converged <- TRUE
+            break
+          }
+        }
+        if (converged) break
+        if (!accepted) {
+          if (max(abs(g_cur)) < 5e-3) converged <- TRUE
           break
         }
       }
-      if (converged) break
-      if (!accepted) {
-        if (max(abs(g_cur)) < 5e-3) converged <- TRUE
-        break
-      }
+      if (!converged && max(abs(g_cur)) < tol_g) converged <- TRUE
     }
-    if (!converged && max(abs(g_cur)) < tol_g) converged <- TRUE
-  }
 
-  # Final tight equilibration at converged p_cur for accurate ELBO & Profiled SE base point
-  r_fin <- equilibrate_q(p_cur, mu_cur, L_cur, H_cur, n_lr = 4L, maxit_mu = 15L, factr_mu = 1e5, tol_L_in = tol_L_fin)
-  if (isTRUE(r_fin$ok)) {
-    mu_cur <- r_fin$mu
-    L_cur <- r_fin$L
-    if (!is.null(r_fin$H)) H_cur <- r_fin$H
-    r_cur <- r_fin
+    # Final tight equilibration at converged p_cur for accurate ELBO & Profiled SE base point
+    r_fin <- equilibrate_q(p_cur, mu_cur, L_cur, H_cur, n_lr = 4L, maxit_mu = 15L, factr_mu = 1e5, tol_L_in = tol_L_fin)
+    if (isTRUE(r_fin$ok)) {
+      mu_cur <- r_fin$mu
+      L_cur <- r_fin$L
+      if (!is.null(r_fin$H)) H_cur <- r_fin$H
+      r_cur <- r_fin
+    }
+    holds <- !check_end || hess_holds(p_cur, mu_cur, L_cur)
+    if (isTRUE(holds)) break
+    if (is.na(holds) || !resettle()) {
+      converged <- FALSE
+      break
+    }
   }
   f_final <- r_cur$f
 
@@ -790,9 +881,9 @@ um_cvi_solve <- function(eng, par, th, psi, chol_pattern = NULL, nz_pattern = NU
       nz_pairs = nz_pairs,
       fallback = attr(L_cur, "fallback") %||% cp$fallback %||% NULL,
       jitter = attr(L_cur, "jitter") %||% 0,
-      stacked = !is.null(stk),
+      stacked = !is.null(stk) && stk_checked,
       stacked_why = stk_why,
-      hessian = if (!is.null(stk)) stk$info(),
+      hessian = if (!is.null(stk) && stk_hess) stk$info() else list(cheap = sep_rows != 0L, gap = sep_gap),
       se_kind = if (!is.null(vcov_out)) "CVI profiled linear response"
     )
   )

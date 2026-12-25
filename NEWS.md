@@ -66,13 +66,19 @@
   4.0 s with 60 shared variables, 151 to 55 s with 960). The draws are stacked and evaluated in one pass, which a
   module supports with a function `prior_stacked(S)` and by reading the data column `draw__`; the first evaluation is
   compared with the separate one, and `records$cvi$stacked` and `stacked_why` tell what was used. The mean of the
-  Gaussian is solved by Newton steps. The average Hessian uses 7 nodes held fixed where that agrees with the exact
-  one to 1e-4 of its scale. New `warm_start = "coarse"`.
+  Gaussian is solved by Newton steps. The average Hessian uses 7 nodes held fixed where that is accurate. New
+  `warm_start = "coarse"`.
+- Collapsed variational inference compares its fast Hessian with the exact one again at the end of the fit, and on the
+  way when the estimates have moved far. Where they differ too much, it goes on with the exact one, which takes longer.
+  The comparison used to be made only where the fit starts. A model with a wide latent distribution (SD 4) and few
+  quadrature points (7) could end 0.09 standard errors away from the solution with `convergence = 0`.
+  `records$cvi$hessian` has the differences.
 - Collapsed variational inference converges when an estimate ends on its bound. The steps of the other parameters
   were blocked, and the fit returned its starting values with `convergence = 1`.
 - The standard errors of collapsed variational inference are more accurate. The inner solve used to stop too early
-  for the finite differences: against a tightly converged reference the errors were up to 4.5 percent in a design
-  with 6 shared variables, and are now below 0.3 percent.
+  for the finite differences. Against a tightly converged reference in 8 models with 16 draws, the largest error was 33
+  percent in a model with a wide latent distribution (the intercept: 0.71 for 0.53), 9 percent in a 2PL and between 1
+  and 12 percent in the others; they are now within 0.4 percent. Compute standard errors from earlier versions again.
 - `print()` of a fit adds a note when the objective is nearly flat in one direction (smallest eigenvalue of the
   scaled outer Hessian below 0.001) and names the parameters involved. A 2PL with free slopes and a free standard
   deviation of the latent variable is reported this way; it used to print finite standard errors and nothing else.
