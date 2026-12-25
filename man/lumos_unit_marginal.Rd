@@ -114,6 +114,10 @@ A function of `(mode, p, psi = NULL, M = NULL)` returning a list of tensors. `mo
     \item{`"unit_sir"`}{one draw of each unit's latent values, \code{list(draw [N, d])}: with \code{M} a vector of
       \code{N} uniform numbers, each unit takes the first of its nodes whose cumulative weight reaches its number
       (sampling importance resampling).}
+    \item{`"unit_draw"`}{one draw of each unit's latent values from its continuous posterior,
+      \code{list(draw [N, d], accepted [N])}. With one latent dimension \code{M} is a vector of \code{N} uniform numbers
+      for the inverse CDF. With more, \code{M} is \code{[N, K, d + 1]}: \code{K} standard \eqn{t_4} proposals and the log
+      of a uniform number for each, the steps of an independence Metropolis chain.}
   }
   It stops with an error when a unit has no mode or the Hessian at the mode is not negative definite. The recording
   itself fails when the function reads the value of a tensor in R; see [lumos_tape()].
