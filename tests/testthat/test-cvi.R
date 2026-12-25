@@ -164,6 +164,18 @@ test_that("lumos_cvi end-to-end (warm vs cold start, Profiled SE, fixed params, 
   expect_equal(diag(fit_fix$vcov)[1L], 0.0)
   expect_true(all(diag(fit_fix$vcov)[2:3] > 0))
 
+  # 3b) A parameter that ends on its bound: the others are where they are when it is fixed there
+  mod_b <- mod
+  mod_b$lower <- c(1, -Inf, -Inf)
+  mod_b$upper <- rep(Inf, 3L)
+  mod_b$par$b0 <- lumos::lumos_tensor(1)
+  fit_b <- lumos::lumos_cvi(mod_b, S = 16L, warm_start = "laplace", se = FALSE, threads = 2L, seed = 11L)
+  fit_1 <- lumos::lumos_cvi(mod, S = 16L, warm_start = "laplace", se = FALSE, threads = 2L, seed = 11L, fixed = list(b0 = 1))
+  expect_equal(fit_b$convergence, 0L)
+  expect_equal(as.numeric(fit_b$par$b0), 1)
+  expect_equal(as.numeric(lumos::lumos_pack(fit_b$par[c("lsd_th", "lsd_r")])), as.numeric(lumos::lumos_pack(fit_1$par[c("lsd_th", "lsd_r")])),
+    tolerance = 5e-3)
+
   # 4) psi_check callback on a Laplace fit (laplace_to_cvi diagnostic)
   st_lap <- lumos::lumos_setup(mod, psi_method = "laplace")
   fit_lap <- lumos::lumos_fit(
