@@ -643,7 +643,14 @@ um_cvi_solve <- function(eng, par, th, psi, chol_pattern = NULL, nz_pattern = NU
         converged <- TRUE
         break
       }
+      # 停在界限上、梯度往外推的參數這一步不動，其他參數的步也不含它的份（否則整步被擋，停在起點）
+      held <- abs(g_cur) == 0 & r_cur$gp[i_free] != 0
       step <- -as.numeric(B_inv %*% g_cur)
+      if (any(held) && !all(held)) {
+        B_f <- B_inv[!held, !held, drop = FALSE] - B_inv[!held, held, drop = FALSE] %*% solve(B_inv[held, held, drop = FALSE], B_inv[held, !held, drop = FALSE])
+        step[] <- 0
+        step[!held] <- -as.numeric(B_f %*% g_cur[!held])
+      }
       # Ensure descent alignment with projected gradient
       if (!all(is.finite(step)) || sum(step * g_cur) >= 0) {
         sc0 <- min(0.2, 0.25 / max(1, gn_inf))

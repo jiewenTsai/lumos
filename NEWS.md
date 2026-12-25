@@ -68,6 +68,8 @@
   compared with the separate one, and `records$cvi$stacked` and `stacked_why` tell what was used. The mean of the
   Gaussian is solved by Newton steps. The average Hessian uses 7 nodes held fixed where that agrees with the exact
   one to 1e-4 of its scale. New `warm_start = "coarse"`.
+- Collapsed variational inference converges when an estimate ends on its bound. The steps of the other parameters
+  were blocked, and the fit returned its starting values with `convergence = 1`.
 - The standard errors of collapsed variational inference are more accurate. The inner solve used to stop too early
   for the finite differences: against a tightly converged reference the errors were up to 4.5 percent in a design
   with 6 shared variables, and are now below 0.3 percent.
